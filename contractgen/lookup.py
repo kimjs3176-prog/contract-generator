@@ -1,0 +1,221 @@
+"""계약서에 넣을 특허·사업자 정보 조회.
+
+- 특허: KIPRIS Plus (특허청·한국특허정보원) — plus.kipris.or.kr
+    · 출원번호 → 서지 상세정보(getBibliographyDetailInfoSearch): 발명의 명칭·등록번호·등록상태
+    · 등록번호 → 전체검색(getAdvancedSearch, registerNumber): 출원번호를 찾아 위와 같이
+- 사업자: 공공데이터포털 (같은 인증키로 둘 다 활용신청)
+    · 국세청 사업자등록정보 상태조회(api.odcloud.kr …/status, POST JSON): 계속사업자·휴업·폐업
+    · 금융위원회 기업기본정보(getCorpOutline_V2): 상호·대표자·주소 (법인만, 개인사업자는 직접 입력)
+
+네트워크·키 오류는 LookupError(사람이 읽을 이유)로 알린다. 조회 결과는 사람이 확인하고 고칠 수 있는 '초안 값'이다.
+"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+
+KIPRIS = "http://plus.kipris.or.kr/kipo-api/kipi/patUtiModInfoSearchSevice"
+NTS_STATUS = "https://api.odcloud.kr/api/nts-businessman/v1/status"
+CORP_OUTLINE = "https://apis.data.go.kr/1160100/service/GetCorpBasicInfoService_V2/getCorpOutline_V2"
+TIMEOUT = 15
+
+
+class LookupError(RuntimeError):     # noqa: A001 — 화면에 그대로 보여 줄 오류
+    pass
+
+
+# ---------------------------------------------------------------- 번호 꼴
+def digits(s: str) -> str:
+    return re.sub(r"\D", "", s or "")
+
+
+def format_application(no: str) -> str:
+    """1020200123456 → 10-2020-0123456"""
+    d = digits(no)
+    return f"{d[:2]}-{d[2:6]}-{d[6:]}" if len(d) == 13 else (no or "").strip()
+
+
+def format_registration(no: str) -> str:
+    """1023456780000 / 1023456780 / 10-2345678 → 10-2345678"""
+    d = digits(no)
+    if len(d) == 13 and d.endswith("0000"):
+        d = d[:9]
+    elif len(d) == 10 and d.endswith("0"):          # 10 + 7자리 + 0 꼴
+        d = d[:9]
+    return f"{d[:2]}-{d[2:]}" if len(d) == 9 else (no or "").strip()
+
+
+def kipris_register_number(no: str) -> str:
+    """KIPRIS 등록번호 꼴(13자리): 10-2345678 → 1023456780000"""
+    d = digits(no)
+    if len(d) == 9:
+        d = d + "0000"
+    return d
+
+
+def format_bizno(no: str) -> str:
+    d = digits(no)
+    return f"{d[:3]}-{d[3:5]}-{d[5:]}" if len(d) == 10 else (no or "").strip()
+
+
+# ---------------------------------------------------------------- HTTP
+def _get(url: str, params: dict) -> bytes:
+    q = urllib.parse.urlencode(params, safe="%")
+    req = urllib.request.Request(f"{url}?{q}", headers={"User-Agent": "contract-generator"})
+    return _open(req)
+
+
+def _open(req) -> bytes:
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다. [설정]의 키를 확인하세요.") from e
+        raise LookupError(f"조회 서버 오류 ({e.code}). 잠시 뒤 다시 시도하세요.") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise LookupError("조회 서버에 연결하지 못했습니다. 인터넷·사내 방화벽을 확인하세요.") from e
+
+
+def _service_key(key: str) -> str:
+    """공공데이터포털 키는 인코딩된 키·디코딩된 키 둘 다 받는다 (이미 % 인코딩이면 그대로)."""
+    key = (key or "").strip()
+    return key if "%" in key else urllib.parse.quote(key, safe="")
+
+
+# ---------------------------------------------------------------- 특허
+@dataclass
+class Patent:
+    application_number: str = ""     # 10-2020-0123456
+    register_number: str = ""        # 10-2345678 (등록 전이면 빈칸)
+    title: str = ""
+    status: str = ""                 # 등록·공개·거절·소멸 …
+    applicants: list[str] = field(default_factory=list)
+
+    def number_text(self) -> str:
+        """계약서 문구: 특허등록 제10-2345678호(제10-2020-0123456호) / 특허출원 제10-2020-0123456호"""
+        if self.register_number:
+            return f"특허등록 제{self.register_number}호(제{self.application_number}호)"
+        return f"특허출원 제{self.application_number}호"
+
+
+def _xml_items(data: bytes) -> ET.Element:
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise LookupError("특허 조회 응답을 읽지 못했습니다.") from e
+    code = root.findtext(".//resultCode") or root.findtext(".//successYN")
+    msg = root.findtext(".//resultMsg") or ""
+    if code not in (None, "00", "Y", "0") and "NORMAL" not in msg.upper():
+        if "KEY" in msg.upper() or code in ("30", "31", "20", "22"):
+            raise LookupError("KIPRIS 인증키가 올바르지 않거나 사용 기간이 지났습니다. [설정]의 키를 확인하세요.")
+        raise LookupError(f"KIPRIS 조회 오류: {msg or code}")
+    return root
+
+
+def number_kind(number: str) -> str:
+    """'출원' / '등록'. 10-2020-0123456(하이픈 2개)·숫자 13자리(끝이 0000 아님)는 출원, 10-2345678·숫자 9자리는 등록."""
+    s = (number or "").strip()
+    if s.count("-") >= 2:
+        return "출원"
+    if s.count("-") == 1:
+        return "등록"
+    d = digits(s)
+    return "출원" if len(d) == 13 and not d.endswith("0000") else "등록"
+
+
+def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -> Patent:
+    """출원번호(10-2020-0123456)나 등록번호(10-2345678)로 특허 정보를 찾는다. kind: '출원'/'등록' (없으면 번호 꼴로)."""
+    if not key:
+        raise LookupError("KIPRIS Plus 인증키가 없습니다. [설정]에 키를 넣으세요.")
+    fetch = opener or _get
+    d = digits(number)
+    if len(d) not in (9, 10, 13):
+        raise LookupError("특허번호는 출원번호 13자리(10-2020-0123456)나 등록번호(10-2345678)로 넣으세요.")
+    if (kind or number_kind(number)) == "출원":
+        app = d
+    else:                                              # 등록번호 → 출원번호
+        root = _xml_items(fetch(f"{KIPRIS}/getAdvancedSearch",
+                                {"registerNumber": kipris_register_number(number), "ServiceKey": key,
+                                 "patent": "true", "utility": "true", "numOfRows": "5", "pageNo": "1"}))
+        item = root.find(".//item")
+        if item is None or not item.findtext("applicationNumber"):
+            raise LookupError(f"등록번호 {number} 로 찾은 특허가 없습니다. 출원번호로 다시 조회해 보세요.")
+        app = digits(item.findtext("applicationNumber"))
+    root = _xml_items(fetch(f"{KIPRIS}/getBibliographyDetailInfoSearch", {"applicationNumber": app, "ServiceKey": key}))
+    info = root.find(".//biblioSummaryInfo")
+    if info is None:
+        raise LookupError(f"출원번호 {format_application(app)} 의 서지 정보가 없습니다.")
+    reg = (info.findtext("registerNumber") or "").strip()
+    return Patent(application_number=format_application(info.findtext("applicationNumber") or app),
+                  register_number=format_registration(reg) if reg else "",
+                  title=(info.findtext("inventionTitle") or "").strip(),
+                  status=(info.findtext("registerStatus") or "").strip(),
+                  applicants=[a.findtext("name") or "" for a in root.iter("applicantInfo") if a.findtext("name")])
+
+
+# ---------------------------------------------------------------- 사업자
+@dataclass
+class Business:
+    bizno: str = ""          # 000-00-00000
+    name: str = ""           # 상호
+    ceo: str = ""            # 대표자
+    address: str = ""
+    status: str = ""         # 계속사업자 / 휴업자 / 폐업자
+    tax_type: str = ""
+    notes: list[str] = field(default_factory=list)   # 사람이 확인할 점
+
+
+def _post_json(url: str, params: dict, body: dict) -> bytes:
+    q = urllib.parse.urlencode(params, safe="%")
+    req = urllib.request.Request(f"{url}?{q}", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "Accept": "application/json",
+                                          "User-Agent": "contract-generator"})
+    return _open(req)
+
+
+def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=None) -> Business:
+    """사업자등록번호로 상태(국세청)와 상호·대표자·주소(금융위 기업기본정보, 법인만)를 찾는다."""
+    if not key:
+        raise LookupError("공공데이터포털 인증키가 없습니다. [설정]에 키를 넣으세요.")
+    d = digits(bizno)
+    if len(d) != 10:
+        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")
+    get, post = get or _get, post or _post_json
+    biz = Business(bizno=format_bizno(d))
+    skey = _service_key(key)
+    try:
+        st = json.loads(post(NTS_STATUS, {"serviceKey": skey, "returnType": "JSON"}, {"b_no": [d]}))
+        row = (st.get("data") or [{}])[0]
+        biz.status = row.get("b_stt") or ""
+        biz.tax_type = row.get("tax_type") or ""
+        if row.get("b_stt_cd") in ("02", "03"):
+            biz.notes.append(f"국세청 상태가 '{biz.status}'입니다. 계약 가능한지 확인하세요.")
+        elif not row.get("b_stt_cd"):
+            biz.notes.append("국세청에 등록되지 않은 사업자등록번호입니다. 번호를 확인하세요.")
+    except (ValueError, KeyError, IndexError):
+        biz.notes.append("국세청 상태조회 응답을 읽지 못했습니다.")
+    params = {"serviceKey": skey, "resultType": "json", "numOfRows": "20", "pageNo": "1", "bzno": d}
+    if name_hint:
+        params["corpNm"] = name_hint
+    rows = []
+    try:
+        data = json.loads(get(CORP_OUTLINE, params))
+        items = ((data.get("response") or {}).get("body") or {}).get("items") or {}
+        rows = items.get("item") or []
+        rows = rows if isinstance(rows, list) else [rows]
+    except (ValueError, AttributeError):
+        biz.notes.append("기업기본정보 응답을 읽지 못했습니다.")
+    rows = [r for r in rows if digits(str(r.get("bzno", ""))) == d] or []
+    if rows:                    # 같은 법인이 여러 행이면 가장 최근 변경분
+        r = max(rows, key=lambda x: str(x.get("fssCorpChgDtm") or x.get("basDt") or ""))
+        biz.name = (r.get("corpNm") or "").strip()
+        biz.ceo = (r.get("enpRprFnm") or "").strip()
+        biz.address = " ".join(x for x in ((r.get("enpBsadr") or "").strip(), (r.get("enpDtadr") or "").strip()) if x)
+    else:
+        biz.notes.append("기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 상호·대표자·주소를 직접 입력하세요.")
+    return biz

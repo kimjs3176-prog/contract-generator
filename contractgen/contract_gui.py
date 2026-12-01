@@ -1,0 +1,843 @@
+"""기술이전(통상실시권) 계약서 만들기 창.
+
+양식(HWPX) 두 가지(제품 1개 / 여러 개)를 한 번 골라 두면, 실시권자·특허·실시기간·제품만 넣어 계약서를 만든다.
+사업자등록번호·특허번호의 [조회]는 공공데이터포털·KIPRIS Plus 로 값을 채우고, 사람이 확인하고 고칠 수 있다.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+from pathlib import Path
+
+from PySide6.QtCore import QDate, Qt
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget,
+                               QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                               QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from .contract import ContractInput, PatentRow, Product, fill_contract, won
+from .contract_batch import read_contracts, run_batch, template_xlsx
+from .keystore import get_secret, secret_source, set_secret
+from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
+from .verify import verify
+
+PRODUCT_COLS = ["실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "예정 실시료"]
+PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭"]
+TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
+
+
+def _num(text: str, kind=float):
+    t = (text or "").replace(",", "").replace("%", "").strip()
+    try:
+        return kind(float(t)) if t else kind(0)
+    except ValueError:
+        return kind(0)
+
+
+BUILTIN_DIR = ("assets", "contract_templates")
+
+
+def builtin_templates() -> list[dict]:
+    """프로그램에 들어 있는 기본 서식 (assets/contract_templates/*.hwpx, 파일 이름이 서식 이름)."""
+    from .store import resource_path
+    d = resource_path(*BUILTIN_DIR)
+    return [{"name": f.stem, "path": str(f), "builtin": True} for f in sorted(d.glob("*.hwpx"))] if d.exists() else []
+
+
+def templates(lib) -> list[dict]:
+    """쓸 수 있는 계약서 서식 [{name, path, builtin?}]: 기본 서식 + 사용자가 등록한 서식.
+    같은 이름이면 사용자가 등록한 서식이 앞선다. 예전 버전의 '제품 1개/여러 개 양식' 설정은 옮겨 온다."""
+    cfg = lib.config()
+    return [t for t in builtin_templates() if t["name"] not in {u["name"] for u in user_templates(lib)}] + \
+        user_templates(lib)
+
+
+def user_templates(lib) -> list[dict]:
+    cfg = lib.config()
+    items = list(cfg.get("contract_templates") or [])
+    for key, name in (("contract_tpl_single", "제품 1개 양식"), ("contract_tpl_multi", "제품 여러 개 양식")):
+        if cfg.get(key) and not any(t["path"] == cfg[key] for t in items):
+            items.append({"name": name, "path": cfg[key]})
+    return items
+
+
+def template_name(path: str) -> str:
+    """서식 이름 기본값: 문서 제목(첫 줄) — 없으면 파일 이름."""
+    try:
+        from .hwpxio import HwpxPackage, local, para_text, parse_xml
+        pkg = HwpxPackage.open(path)
+        root = parse_xml(pkg.files[pkg.section_paths()[0]])
+        first = next((para_text(p).strip() for p in root if local(p) == "p" and para_text(p).strip()), "")
+        if first:
+            return first.replace("“", "").replace("”", "").replace('"', "")[:40]
+    except Exception:  # noqa: BLE001
+        pass
+    return Path(path).stem
+
+
+def contract_qss() -> str:
+    """파란 톤(연회색 바탕 + 흰 카드 + 파란 강조, 문서의달인과 같은 디자인)으로 구역을 카드로 나눈다."""
+    from .ui import BG, BLUE, BLUE_SOFT, CARD, LINE, SUB, TEXT
+    return f"""
+    QDialog#contractWin {{ background: {BG}; }}
+    QWidget#contractBody, QScrollArea, QScrollArea > QWidget > QWidget {{ background: {BG}; }}
+    QFrame#ccard {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 16px; }}
+    QFrame#ccard QLabel {{ background: transparent; }}
+    QFrame#ccard QLabel#badge {{ background: {BLUE}; color: white; border-radius: 11px; min-width: 22px; max-width: 30px;
+                    min-height: 22px; max-height: 22px; font-size: 12px; font-weight: 700; padding: 0 4px; }}
+    QFrame#ccard QLabel#ctitle {{ font-size: 15px; font-weight: 700; color: {TEXT}; }}
+    QFrame#ccard QLabel#total {{ background: {BLUE_SOFT}; color: {BLUE}; border-radius: 10px; padding: 8px 12px;
+                    font-size: 15px; font-weight: 700; }}
+    QFrame#ccard QLineEdit, QFrame#ccard QComboBox, QFrame#actionBar QComboBox {{ padding: 6px 10px; }}
+    QFrame#actionBar {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 16px; }}
+    QListWidget#tplList {{ background: {BG}; border: none; border-radius: 10px; padding: 4px; }}
+    QListWidget#tplList::item {{ border-radius: 8px; padding: 3px 6px; }}
+    QListWidget#tplList::item:selected {{ background: {BLUE_SOFT}; color: {BLUE}; }}
+    QPushButton#small {{ padding: 6px 12px; font-size: 13px; }}
+    QTabWidget#contractTabs::pane {{ border: none; background: transparent; }}
+    QTabWidget#contractTabs QTabBar::tab {{ background: transparent; color: {SUB}; padding: 8px 16px; margin-right: 4px;
+                                             font-size: 14px; font-weight: 600; border-bottom: 3px solid transparent; }}
+    QTabWidget#contractTabs QTabBar::tab:selected {{ color: {BLUE}; border-bottom: 3px solid {BLUE}; }}
+    QTabWidget#contractTabs QTabBar::tab:hover {{ color: {TEXT}; }}
+    QFrame#ccard QTableWidget {{ border: 1px solid {LINE}; border-radius: 8px; gridline-color: {LINE};
+                                 background: {CARD}; selection-background-color: {BLUE_SOFT}; selection-color: {TEXT}; }}
+    QFrame#ccard QHeaderView::section {{ background: {BG}; border: none; border-right: 1px solid {LINE};
+                                         padding: 6px; font-weight: 600; color: {SUB}; }}
+    """
+
+
+class ContractDialog(QDialog):
+    def __init__(self, lib, parent=None):
+        super().__init__(parent)
+        from .ui import CARD, Worker, hline, label
+        self._Worker, self._label = Worker, label
+        self.lib = lib
+        self.workers = []
+        self.setWindowTitle("기술이전 계약서 만들기")
+        # 대화 상자가 아니라 일반 창처럼: 최소화·최대화·크기 조절
+        self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(760, 560)
+        self.resize(1000, 860)
+        cfg = lib.config()
+
+        self.setObjectName("contractWin")
+        self.setStyleSheet(contract_qss())
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 18, 24, 16)
+        outer.setSpacing(10)
+        head = QHBoxLayout()
+        htxt = QVBoxLayout()
+        htxt.setSpacing(2)
+        htxt.addWidget(label("기술이전 계약서 만들기", "h2"))
+        htxt.addWidget(label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub"))
+        head.addLayout(htxt, 1)
+        keys = QPushButton("인증키 설정…")
+        keys.setToolTip("KIPRIS Plus·공공데이터포털 인증키 확인·바꾸기")
+        keys.clicked.connect(self._edit_keys)
+        head.addWidget(keys, 0, Qt.AlignTop)
+        outer.addLayout(head)
+
+        # 등록한 서식 (모든 탭 공통)
+        tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식")
+        trow = QHBoxLayout()
+        self.tpl_list = QListWidget()
+        self.tpl_list.setObjectName("tplList")
+        self.tpl_list.setFixedHeight(118)           # 기본 서식 4줄이 다 보이게
+        trow.addWidget(self.tpl_list, 1)
+        tbtn = QVBoxLayout()
+        tbtn.setSpacing(6)
+        for text, fn in (("서식 추가…", self._add_template), ("이름 바꾸기", self._rename_template),
+                         ("목록에서 빼기", self._remove_template)):
+            b_ = QPushButton(text)
+            b_.setObjectName("small")
+            b_.clicked.connect(fn)
+            tbtn.addWidget(b_)
+        tbtn.addStretch(1)
+        trow.addLayout(tbtn)
+        tl.addLayout(trow)
+        self.unify = QCheckBox("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞추기 (함초롬바탕, 본문 10pt, 제목 17pt)")
+        self.unify.setChecked(cfg.get("contract_unify", True))
+        self.unify.toggled.connect(lambda v: self.lib.set_config(contract_unify=v))
+        tl.addWidget(self.unify)
+        outer.addWidget(tcard)
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("contractTabs")
+        outer.addWidget(self.tabs, 1)
+        single = QWidget()
+        single_lay = QVBoxLayout(single)
+        single_lay.setContentsMargins(0, 10, 0, 0)
+        single_lay.setSpacing(10)
+        self.tabs.addTab(single, "한 건 만들기")
+        self.tabs.addTab(self._build_batch(), "엑셀로 여러 건 만들기")
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        body.setObjectName("contractBody")
+        # 넓은 창에서는 두 열(왼쪽: 실시권자·특허 / 오른쪽: 실시기간·제품)로 한 화면에, 좁으면 한 열로
+        self._cols = QBoxLayout(QBoxLayout.TopToBottom, body)
+        self._cols.setContentsMargins(0, 0, 4, 0)
+        self._cols.setSpacing(12)
+        left, right = QVBoxLayout(), QVBoxLayout()
+        for col in (left, right):
+            col.setSpacing(12)
+            self._cols.addLayout(col, 1)
+        area.setWidget(body)
+        single_lay.addWidget(area, 1)
+
+        # ① 실시권자
+        c1, l1 = self._card("1", "실시권자", "서문·서명란에 들어가요")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.bizno = QLineEdit()
+        self.bizno.setPlaceholderText("000-00-00000")
+        self.biz_btn = QPushButton("조회")
+        self.biz_btn.setObjectName("soft")
+        self.biz_btn.clicked.connect(self._lookup_business)
+        self.company = QLineEdit()
+        self.ceo = QLineEdit()
+        self.ceo_title = QComboBox()
+        self.ceo_title.setEditable(True)
+        self.ceo_title.addItems(["대표이사", "대표", "공동대표이사"])
+        self.address = QLineEdit()
+        self.biz_status = label("", "faint", wrap=True)
+        grid.addWidget(label("사업자등록번호", "field"), 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(self.bizno, 1)
+        row.addWidget(self.biz_btn)
+        grid.addLayout(row, 0, 1)
+        grid.addWidget(label("상호", "field"), 1, 0)
+        grid.addWidget(self.company, 1, 1)
+        grid.addWidget(label("대표자", "field"), 2, 0)
+        r2 = QHBoxLayout()
+        r2.addWidget(self.ceo, 1)
+        r2.addWidget(self.ceo_title)
+        grid.addLayout(r2, 2, 1)
+        grid.addWidget(label("주소", "field"), 3, 0)
+        grid.addWidget(self.address, 3, 1)
+        grid.setColumnStretch(1, 1)
+        l1.addLayout(grid)
+        l1.addWidget(self.biz_status)
+        left.addWidget(c1)
+
+        # ② 특허
+        c2, l2 = self._card("2", "계약 특허", "제1조 — 특허가 여럿이면 줄을 더하세요")
+        prow = QHBoxLayout()
+        self.pat_no = QLineEdit()
+        self.pat_no.setPlaceholderText("출원번호 10-2020-0123456 또는 등록번호 10-2345678")
+        self.pat_kind = QComboBox()
+        self.pat_kind.addItems(["번호 꼴로 판단", "출원번호", "등록번호"])
+        self.pat_btn = QPushButton("조회해서 추가")
+        self.pat_btn.setObjectName("soft")
+        self.pat_btn.clicked.connect(self._lookup_patent)
+        prow.addWidget(self.pat_no, 1)
+        prow.addWidget(self.pat_kind)
+        prow.addWidget(self.pat_btn)
+        l2.addLayout(prow)
+        self.patents = self._table(PATENT_COLS, [150, 120])
+        l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
+        l2.addLayout(self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", ""])))
+        self.pat_status = label("", "faint", wrap=True)
+        l2.addWidget(self.pat_status)
+        left.addWidget(c2, 1)
+
+        # ③ 실시기간·실시료
+        c3, l3 = self._card("3", "실시기간·실시료", "제2조 — 제품마다 한 줄")
+        drow = QHBoxLayout()
+        self.start = QDateEdit(QDate.currentDate())
+        self.start.setCalendarPopup(True)
+        self.start.setDisplayFormat("yyyy. M. d.")
+        self.years = QSpinBox()
+        self.years.setRange(1, 20)
+        self.years.setValue(3)
+        self.years.setSuffix("년간")
+        self.period = label("", "sub")
+        drow.addWidget(label("실시 시작일", "field"))
+        drow.addWidget(self.start)
+        drow.addWidget(self.years)
+        drow.addWidget(self.period, 1)
+        l3.addLayout(drow)
+        self.products = self._table(PRODUCT_COLS, [160, 100, 50, 110, 70, 70, 90])
+        self.products.itemChanged.connect(lambda *_: self._recalc())
+        l3.addWidget(self.products, 1)
+        l3.addLayout(self._row_buttons(self.products, lambda: self._add_row(
+            self.products, ["", "", "개", "", "", "3", "100", ""])))
+        self.total = label("", "total")
+        l3.addWidget(self.total)
+        l3.addWidget(label("예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (원 단위 아래 버림)",
+                           "faint", wrap=True))
+        right.addWidget(c3, 1)
+
+        # ④ 계약일
+        c4, l4 = self._card("4", "계약일·특약사항", "비워 두면 양식 그대로 (날짜 빈칸, 특약 '없음')")
+        crow = QHBoxLayout()
+        self.use_date = QCheckBox("계약일 넣기")
+        self.cdate = QDateEdit(QDate.currentDate())
+        self.cdate.setCalendarPopup(True)
+        self.cdate.setDisplayFormat("yyyy년 M월 d일")
+        self.cdate.setEnabled(False)
+        self.use_date.toggled.connect(self.cdate.setEnabled)
+        crow.addWidget(self.use_date)
+        crow.addWidget(self.cdate)
+        crow.addStretch(1)
+        l4.addLayout(crow)
+        l4.addWidget(label("특약사항 — 여러 줄이면 줄마다 한 문단으로 들어가요", "field"))
+        self.special = QPlainTextEdit()
+        self.special.setPlaceholderText("예) 1. 실시권자는 계약 후 3개월 안에 기술지도를 1회 받는다.\n    2. 실시료는 두 번에 나누어 낸다.")
+        self.special.setFixedHeight(84)
+        l4.addWidget(self.special)
+        right.addWidget(c4)
+
+        self.start.dateChanged.connect(lambda *_: self._recalc())
+        self.years.valueChanged.connect(lambda *_: self._recalc())
+        self._add_row(self.products, ["", "", "개", "", "", "3", "100", ""])
+
+        # 아래 고정 줄: 쓸 서식 + 만들기
+        bar = QFrame()
+        bar.setObjectName("actionBar")
+        btns = QHBoxLayout(bar)
+        btns.setContentsMargins(16, 10, 10, 10)
+        btns.addWidget(label("쓸 서식", "field"))
+        self.tpl_pick = QComboBox()
+        self.tpl_pick.setMinimumWidth(320)
+        btns.addWidget(self.tpl_pick)
+        btns.addStretch(1)
+        self.pdf = self._pdf_box(cfg)
+        btns.addWidget(self.pdf)
+        make = QPushButton("이 계약서 만들기")
+        make.setObjectName("primary")
+        make.clicked.connect(self._make)
+        btns.addWidget(make)
+        self.make_btn = make
+        single_lay.addWidget(bar)
+        self._refresh_templates()
+        self._apply_key_state()
+        self._recalc()
+
+    def _pdf_box(self, cfg) -> QCheckBox:
+        """'PDF로도 저장' — 이 PC의 한글로 만든다. 한글이 없으면 꺼 둔다."""
+        from .pdf_export import available
+        box = QCheckBox("PDF로도 저장")
+        if available():
+            box.setChecked(cfg.get("contract_pdf", True))
+            box.setToolTip("이 PC의 한글로 같은 이름의 PDF 파일을 함께 만들어요")
+            box.toggled.connect(self._pdf_toggled)
+        else:
+            box.setChecked(False)
+            box.setEnabled(False)
+            box.setText("PDF로도 저장 (한글 필요)")
+            box.setToolTip("PDF는 이 PC에 설치된 한글(한컴오피스)로 만들어요. 한글이 설치된 PC에서 쓸 수 있어요.")
+        return box
+
+    def _pdf_toggled(self, v: bool):
+        self.lib.set_config(contract_pdf=v)
+        for b in (getattr(self, "pdf", None), getattr(self, "batch_pdf", None)):      # 두 탭의 선택을 같게
+            if b is not None and b.isChecked() != v:
+                b.blockSignals(True)
+                b.setChecked(v)
+                b.blockSignals(False)
+
+    def _card(self, num: str, title: str, hint: str = ""):
+        """번호 붙은 흰 카드 (구역 구분)."""
+        fr = QFrame()
+        fr.setObjectName("ccard")
+        lay = QVBoxLayout(fr)
+        lay.setContentsMargins(18, 14, 18, 16)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        badge = self._label(num, "badge")
+        badge.setAlignment(Qt.AlignCenter)
+        head.addWidget(badge)
+        head.addWidget(self._label(title, "ctitle"))
+        if hint:
+            head.addWidget(self._label(hint, "faint"))
+        head.addStretch(1)
+        lay.addLayout(head)
+        return fr, lay
+
+    WIDE = 1280             # 이 폭 이상이면 두 열
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        wide = self.width() >= self.WIDE
+        want = QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom
+        if self._cols.direction() != want:
+            self._cols.setDirection(want)
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape:            # 실수로 Esc 를 눌러 입력하던 내용이 사라지지 않게
+            e.ignore()
+            return
+        super().keyPressEvent(e)
+
+    def _apply_key_state(self):
+        """인증키가 있으면 조회, 없으면 직접 입력하게 버튼·안내를 바꾼다 (키를 바꾼 뒤에도 다시 부른다)."""
+        has_biz = bool(get_secret(self.lib, "datagokr"))
+        has_pat = bool(get_secret(self.lib, "kipris"))
+        self.biz_btn.setVisible(has_biz)
+        self.biz_status.setText("" if has_biz else
+                                "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
+                                "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
+        self.pat_btn.setText("조회해서 추가" if has_pat else "추가")
+        self.pat_no.setPlaceholderText("출원번호 10-2020-0123456 또는 등록번호 10-2345678"
+                                       + ("" if has_pat else " — 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요"))
+        self.pat_status.setText("" if has_pat else
+                                "KIPRIS Plus 인증키가 없어 특허 정보를 직접 입력해요. 표의 칸을 두 번 눌러 고치세요.")
+        any_key = has_biz or has_pat
+        self.batch_lookup.setEnabled(any_key)
+        self.batch_lookup.setChecked(any_key)
+        self.batch_lookup.setText("비어 있는 발명의 명칭·등록번호·상호·대표자·주소는 조회해서 채우기" if any_key else
+                                  "인증키가 없어 엑셀에 적은 값만 써요 (빈 칸은 '확인할 점'으로 알려 드려요)")
+
+    def _edit_keys(self):
+        if KeyDialog(self.lib, self).exec():
+            self._apply_key_state()
+
+    # ---------------------------------------------------------------- 서식 목록
+    def _templates(self) -> list[dict]:
+        return templates(self.lib)
+
+    def _user_templates(self) -> list[dict]:
+        return user_templates(self.lib)
+
+    def _save_templates(self, items):
+        self.lib.set_config(contract_templates=items, contract_tpl_single="", contract_tpl_multi="")
+        self._refresh_templates()
+
+    def _refresh_templates(self):
+        items = self._templates()
+        self.tpl_list.clear()
+        for t in items:
+            ok = Path(t["path"]).exists()
+            it = QListWidgetItem(f"{t['name']}   —   " + ("기본 서식" if t.get("builtin") else Path(t["path"]).name)
+                                 + ("" if ok else "   (파일 없음)"))
+            it.setToolTip(t["path"])
+            self.tpl_list.addItem(it)
+        names = [t["name"] for t in items]
+        for combo in (getattr(self, "tpl_pick", None), getattr(self, "batch_default", None)):
+            if combo is None:
+                continue
+            cur = combo.currentText()
+            combo.clear()
+            combo.addItems(names)
+            if cur in names:
+                combo.setCurrentText(cur)
+        if not items:
+            self.tpl_list.addItem("서식이 없어요. [서식 추가…]로 계약서 서식(HWPX)을 등록하세요.")
+
+    def _add_template(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "계약서 서식 고르기", str(Path.home()), "한글 문서 (*.hwpx)")
+        items = self._user_templates()
+        for f in files:
+            name, ok = QInputDialog.getText(self, "서식 이름", "엑셀 '서식' 칸에 적을 이름:", text=template_name(f))
+            if not ok or not name.strip():
+                continue
+            name = name.strip()
+            items = [t for t in items if t["name"] != name] + [{"name": name, "path": f}]
+        self._save_templates(items)
+
+    def _selected_user_index(self) -> int | None:
+        """목록에서 고른 서식이 사용자가 등록한 서식이면 그 번호. 기본 서식이면 알리고 None."""
+        r = self.tpl_list.currentRow()
+        allt = self._templates()
+        if not (0 <= r < len(allt)):
+            return None
+        if allt[r].get("builtin"):
+            QMessageBox.information(self, "기본 서식", "기본 서식은 바꾸거나 뺄 수 없어요. 같은 이름으로 서식을 추가하면 그 서식이 대신 쓰여요.")
+            return None
+        users = self._user_templates()
+        return next((i for i, t in enumerate(users) if t["path"] == allt[r]["path"] and t["name"] == allt[r]["name"]), None)
+
+    def _rename_template(self):
+        r = self._selected_user_index()
+        items = self._user_templates()
+        if r is None:
+            return
+        name, ok = QInputDialog.getText(self, "서식 이름 바꾸기", "새 이름:", text=items[r]["name"])
+        if ok and name.strip():
+            items[r]["name"] = name.strip()
+            self._save_templates(items)
+
+    def _remove_template(self):
+        r = self._selected_user_index()
+        items = self._user_templates()
+        if r is not None:
+            items.pop(r)
+            self._save_templates(items)
+
+    def _template_path(self, name: str) -> str:
+        return next((t["path"] for t in self._templates() if t["name"] == name), "")
+
+    # ---------------------------------------------------------------- 엑셀로 여러 건
+    def _build_batch(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 10, 0, 0)
+        lay.setSpacing(12)
+        c1, l1 = self._card("1", "엑셀 준비", "한 줄에 제품 하나, 같은 계약번호 줄은 한 계약서")
+        row = QHBoxLayout()
+        get = QPushButton("엑셀 양식 내려받기…")
+        get.clicked.connect(self._save_xlsx_template)
+        pick = QPushButton("작성한 엑셀 고르기…")
+        pick.setObjectName("soft")
+        pick.clicked.connect(self._load_xlsx)
+        row.addWidget(get)
+        row.addWidget(pick)
+        self.batch_file = self._label("", "faint")
+        row.addWidget(self.batch_file, 1)
+        l1.addLayout(row)
+        lay.addWidget(c1)
+        c2, l2 = self._card("2", "계약 목록 확인", "'서식' 칸이 빈 계약은 아래 기본 서식으로 만들어요")
+        self.batch_table = QTableWidget(0, 7)
+        self.batch_table.setHorizontalHeaderLabels(["계약번호", "상호", "서식", "특허", "제품", "총예정실시료", "확인할 점"])
+        self.batch_table.verticalHeader().setVisible(False)
+        self.batch_table.verticalHeader().setDefaultSectionSize(TABLE_ROW)
+        self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.batch_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
+        for i, wd in enumerate([90, 160, 160, 44, 44, 130]):
+            self.batch_table.setColumnWidth(i, wd)
+        l2.addWidget(self.batch_table, 1)
+        lay.addWidget(c2, 1)
+        c3, l3 = self._card("3", "만들기")
+        opt = QHBoxLayout()
+        opt.addWidget(self._label("기본 서식", "field"))
+        self.batch_default = QComboBox()
+        opt.addWidget(self.batch_default, 1)
+        l3.addLayout(opt)
+        self.batch_lookup = QCheckBox("비어 있는 발명의 명칭·등록번호·상호·대표자·주소는 조회해서 채우기")
+        self.batch_lookup.setChecked(True)
+        l3.addWidget(self.batch_lookup)
+        self.batch_pdf = self._pdf_box(self.lib.config())
+        l3.addWidget(self.batch_pdf)
+        self.batch_bar = QProgressBar()
+        self.batch_bar.hide()
+        l3.addWidget(self.batch_bar)
+        go = QHBoxLayout()
+        go.addStretch(1)
+        self.batch_go = QPushButton("모두 만들기")
+        self.batch_go.setObjectName("primary")
+        self.batch_go.setEnabled(False)
+        self.batch_go.clicked.connect(self._run_batch)
+        go.addWidget(self.batch_go)
+        l3.addLayout(go)
+        lay.addWidget(c3)
+        self.batch_items = []
+        return w
+
+    def _save_xlsx_template(self):
+        path, _ = QFileDialog.getSaveFileName(self, "엑셀 양식 저장", str(Path.home() / "계약서_일괄작성.xlsx"),
+                                              "엑셀 (*.xlsx)")
+        if path:
+            Path(path).write_bytes(template_xlsx([t["name"] for t in self._templates()]))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _load_xlsx(self):
+        path, _ = QFileDialog.getOpenFileName(self, "작성한 엑셀 고르기", str(Path.home()), "엑셀 (*.xlsx)")
+        if not path:
+            return
+        try:
+            self.batch_items = read_contracts(path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "엑셀을 읽지 못했어요", str(e))
+            return
+        self.batch_file.setText(f"{Path(path).name} — 계약 {len(self.batch_items)}건")
+        self._show_batch()
+        self.batch_go.setEnabled(bool(self.batch_items))
+
+    def _show_batch(self):
+        t = self.batch_table
+        t.setRowCount(0)
+        names = {x["name"] for x in self._templates()}
+        for it in self.batch_items:
+            r = t.rowCount()
+            t.insertRow(r)
+            notes = list(it.notes)
+            if it.template and it.template not in names:
+                notes.append(f"등록하지 않은 서식 '{it.template}'")
+            if not it.output:
+                notes += [p for p in it.data.problems() if "출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked()]
+            status = ("만듦: " + it.output) if it.output else ""
+            for c, v in enumerate([it.key, it.data.company, it.template or "(기본 서식)", str(len(it.data.patents)),
+                                   str(len(it.data.products)), f"{it.data.total_royalty:,}원",
+                                   " / ".join(x for x in [status] + notes if x)]):
+                t.setItem(r, c, QTableWidgetItem(v))
+
+    def _run_batch(self):
+        out = QFileDialog.getExistingDirectory(self, "계약서를 저장할 폴더", self.lib.config().get("save_dir") or str(Path.home()))
+        if not out:
+            return
+        tpls = {x["name"]: x["path"] for x in self._templates()}
+        default = self.batch_default.currentText()
+        kipris = get_secret(self.lib, "kipris") if self.batch_lookup.isChecked() else ""
+        datak = get_secret(self.lib, "datagokr") if self.batch_lookup.isChecked() else ""
+        items, unify = self.batch_items, self.unify.isChecked()
+        self.batch_bar.setRange(0, 0)              # 진행 중 표시 (작업은 뒤에서)
+        self.batch_bar.show()
+        self.batch_go.setEnabled(False)
+        pdf = self.batch_pdf.isChecked()
+        w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify, pdf=pdf))
+        self.workers.append(w)
+
+        def done(report):
+            self.batch_bar.hide()
+            self.batch_go.setEnabled(True)
+            self._show_batch()
+            made = sum(1 for i in items if i.ok)
+            extra = f" (PDF {sum(1 for i in items if '.pdf' in i.output)}건)" if pdf else ""
+            QMessageBox.information(self, "다 만들었어요",
+                                    f"{len(items)}건 중 {made}건을 만들었어요{extra}.\n결과와 확인할 점은 '{report.name}'에 적어 뒀어요.")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(out))
+
+        def fail(msg):
+            self.batch_bar.hide()
+            self.batch_go.setEnabled(True)
+            QMessageBox.warning(self, "만들지 못했어요", msg)
+        w.done.connect(done)
+        w.failed.connect(fail)
+        w.start()
+
+    # ---------------------------------------------------------------- 부품
+    def _table(self, cols, widths):
+        t = QTableWidget(0, len(cols))
+        t.setHorizontalHeaderLabels(cols)
+        t.verticalHeader().setVisible(False)
+        t.verticalHeader().setDefaultSectionSize(TABLE_ROW)
+        t.setSelectionBehavior(QAbstractItemView.SelectRows)
+        t.setMinimumHeight(118)                 # 3줄은 늘 보이게
+        # 표가 원하는 높이는 무시하고 남는 세로 공간만 받는다 — 창을 키우면 표가 늘고, 작으면 스크롤
+        t.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        h = t.horizontalHeader()
+        for i, w in enumerate(widths):
+            t.setColumnWidth(i, w)
+        h.setSectionResizeMode(len(cols) - 1, QHeaderView.Stretch)
+        return t
+
+    def _row_buttons(self, table, add):
+        row = QHBoxLayout()
+        a = QPushButton("＋ 줄 추가")
+        a.clicked.connect(add)
+        d = QPushButton("선택한 줄 지우기")
+        d.clicked.connect(lambda: [table.removeRow(r) for r in sorted({i.row() for i in table.selectedIndexes()},
+                                                                      reverse=True)] and self._recalc())
+        row.addWidget(a)
+        row.addWidget(d)
+        row.addStretch(1)
+        return row
+
+    def _add_row(self, table, values):
+        table.blockSignals(True)
+        r = table.rowCount()
+        table.insertRow(r)
+        for c, v in enumerate(values):
+            it = QTableWidgetItem(v)
+            if table is self.products and c == len(PRODUCT_COLS) - 1:
+                it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+            table.setItem(r, c, it)
+        table.blockSignals(False)
+        self._recalc()
+
+    def _cell(self, table, r, c) -> str:
+        it = table.item(r, c)
+        return it.text().strip() if it else ""
+
+    # ---------------------------------------------------------------- 값
+    def _products(self) -> list[Product]:
+        out = []
+        for r in range(self.products.rowCount()):
+            g = lambda c: self._cell(self.products, r, c)
+            if not any(g(c) for c in (0, 1, 3, 4)):
+                continue
+            out.append(Product(g(0), _num(g(1), int), g(2) or "개", _num(g(3), int), _num(g(4)),
+                               _num(g(5)) or 3.0, _num(g(6))))
+        return out
+
+    def _input(self) -> ContractInput:
+        pats = [PatentRow(self._cell(self.patents, r, 0), self._cell(self.patents, r, 1), self._cell(self.patents, r, 2))
+                for r in range(self.patents.rowCount()) if any(self._cell(self.patents, r, c) for c in range(3))]
+        d = self.start.date()
+        cd = self.cdate.date()
+        return ContractInput(company=self.company.text().strip(), ceo=self.ceo.text().strip(),
+                             ceo_title=self.ceo_title.currentText().strip() or "대표이사",
+                             bizno=format_bizno(self.bizno.text()), address=self.address.text().strip(), patents=pats,
+                             start=_dt.date(d.year(), d.month(), d.day()), years=self.years.value(),
+                             products=self._products(),
+                             contract_date=_dt.date(cd.year(), cd.month(), cd.day()) if self.use_date.isChecked() else None,
+                             special=self.special.toPlainText().strip() if hasattr(self, "special") else "")
+
+    def _recalc(self):
+        if not hasattr(self, "total"):
+            return
+        data = self._input()
+        self.products.blockSignals(True)
+        k = 0
+        for r in range(self.products.rowCount()):
+            if not any(self._cell(self.products, r, c) for c in (0, 1, 3, 4)):
+                continue
+            p = data.products[k]
+            k += 1
+            it = self.products.item(r, len(PRODUCT_COLS) - 1)
+            if it is not None:
+                it.setText(f"{p.royalty:,}원")
+        self.products.blockSignals(False)
+        self.total.setText(f"총예정실시료: {won(data.total_royalty)}")
+        if data.end:
+            self.period.setText(f"→ {data.end.year}. {data.end.month}. {data.end.day}.까지")
+
+    # ---------------------------------------------------------------- 조회
+    def _run(self, fn, done, btn, on_fail=None):
+        btn.setEnabled(False)
+        w = self._Worker(fn)
+        self.workers.append(w)
+
+        def finish(res):
+            btn.setEnabled(True)
+            done(res)
+
+        def fail(msg):
+            btn.setEnabled(True)
+            if on_fail:
+                on_fail(msg)
+            else:
+                QMessageBox.warning(self, "조회하지 못했어요", msg)
+        w.done.connect(finish)
+        w.failed.connect(fail)
+        w.start()
+
+    def _lookup_business(self):
+        key = get_secret(self.lib, "datagokr")
+        no, hint = self.bizno.text(), self.company.text().strip()
+
+        def done(biz):
+            self.bizno.setText(biz.bizno)
+            for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
+                if v:
+                    ed.setText(v)
+            msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + biz.notes
+            self.biz_status.setText(" · ".join(msg))
+        self._run(lambda: lookup_business(no, key or "", hint), done, self.biz_btn)
+
+    def _lookup_patent(self):
+        key = get_secret(self.lib, "kipris")
+        no = self.pat_no.text()
+        kind = {1: "출원", 2: "등록"}.get(self.pat_kind.currentIndex())
+        if not key:                                   # 키가 없으면 번호만 넣고 나머지는 직접
+            from .lookup import format_application, format_registration
+            if not no.strip():
+                self._add_row(self.patents, ["", "", ""])
+            elif (kind or number_kind(no)) == "출원":
+                self._add_row(self.patents, [format_application(no), "", ""])
+            else:
+                self._add_row(self.patents, ["", format_registration(no), ""])
+            r = self.patents.rowCount() - 1
+            self.patents.setCurrentCell(r, 2)
+            self.patents.editItem(self.patents.item(r, 2))
+            self.pat_no.clear()
+            return
+
+        def done(p):
+            self._add_row(self.patents, [p.application_number, p.register_number, p.title])
+            note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
+            if p.status and p.status not in ("등록",):
+                note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
+            self.pat_status.setText(note)
+            self.pat_no.clear()
+        self._run(lambda: lookup_patent(no, key or "", kind=kind), done, self.pat_btn)
+
+    # ---------------------------------------------------------------- 만들기
+    def _make(self):
+        data = self._input()
+        problems = data.problems()
+        if problems:
+            QMessageBox.warning(self, "입력을 확인해 주세요", "\n".join(problems))
+            return
+        tpl = self._template_path(self.tpl_pick.currentText())
+        if not tpl or not Path(tpl).exists():
+            QMessageBox.warning(self, "서식을 골라 주세요", "[서식 추가…]로 계약서 서식(HWPX)을 등록하고 '쓸 서식'에서 고르세요.")
+            return
+        try:
+            out, missing = fill_contract(tpl, data, unify=self.unify.isChecked())
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "만들지 못했어요", f"양식을 읽지 못했어요: {e}")
+            return
+        problems = verify(out)
+        default = Path(self.lib.config().get("save_dir") or Path.home()) / \
+            f"통상실시권_실시계약서_{data.company or '실시권자'}.hwpx"
+        path, _ = QFileDialog.getSaveFileName(self, "계약서 저장", str(default), "한글 문서 (*.hwpx)")
+        if not path:
+            return
+        Path(path).write_bytes(out)
+        self.lib.set_config(save_dir=str(Path(path).parent))
+        msg = f"{Path(path).name} 로 저장했어요."
+        if missing:
+            msg += "\n\n양식에서 찾지 못해 채우지 못한 자리:\n· " + "\n· ".join(missing)
+        if problems:
+            msg += "\n\n한글에서 열 때 문제가 될 수 있는 점:\n· " + "\n· ".join(problems[:5])
+        msg += "\n\n특허번호·발명의 명칭·사업자 정보와 실시료 계산을 한 번 더 확인하세요."
+        if not self.pdf.isChecked():
+            QMessageBox.information(self, "계약서를 만들었어요", msg)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+            return
+        from .pdf_export import to_pdf
+        self.make_btn.setText("PDF 만드는 중…")
+
+        def done(pdf_path):
+            self.make_btn.setText("이 계약서 만들기")
+            QMessageBox.information(self, "계약서를 만들었어요",
+                                    msg.replace(" 로 저장했어요.", f", {pdf_path.name} 로 저장했어요.", 1))
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(pdf_path)))
+
+        def fail(err):
+            self.make_btn.setText("이 계약서 만들기")
+            QMessageBox.warning(self, "PDF는 만들지 못했어요", f"{Path(path).name} (한글 파일)은 저장했어요.\n\nPDF: {err}")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        self._run(lambda: to_pdf(path), done, self.make_btn, fail)
+
+
+class KeyDialog(QDialog):
+    """조회용 인증키 확인·바꾸기. 비워 두면 프로그램에 들어 있는 키(있으면)를 쓴다."""
+    NAMES = (("kipris", "KIPRIS Plus 인증키", "특허번호로 발명의 명칭·등록번호 조회 (plus.kipris.or.kr)"),
+             ("datagokr", "공공데이터포털 인증키", "사업자 상태(국세청)·상호·대표자·주소(금융위 기업기본정보) (data.go.kr)"))
+
+    def __init__(self, lib, parent=None):
+        super().__init__(parent)
+        from .ui import label
+        from .keystore import _own_secret
+        self.lib = lib
+        self.setWindowTitle("인증키 설정")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 20, 24, 18)
+        lay.addWidget(label("인증키 설정", "h2"))
+        lay.addWidget(label("직접 넣은 키가 먼저 쓰이고, 비워 두면 프로그램에 들어 있는 키를 써요. "
+                            "조회할 때 특허번호·사업자등록번호만 보냅니다.", "sub", wrap=True))
+        self.edits = {}
+        for name, title, desc in self.NAMES:
+            lay.addWidget(label(title, "section"))
+            lay.addWidget(label(desc, "faint", wrap=True))
+            e = QLineEdit(_own_secret(lib, name) or "")
+            e.setEchoMode(QLineEdit.Password)
+            src = secret_source(lib, name)
+            e.setPlaceholderText("프로그램에 들어 있는 키를 써요" if src == "프로그램에 들어 있는 키" else
+                                 "환경변수의 키를 써요" if src == "환경변수" else "키가 없어요 — 넣지 않으면 직접 입력")
+            lay.addWidget(e)
+            self.edits[name] = e
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("닫기")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("저장")
+        save.setObjectName("primary")
+        save.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(save)
+        lay.addLayout(row)
+
+    def accept(self):
+        for name, e in self.edits.items():
+            set_secret(self.lib, name, e.text())
+        super().accept()

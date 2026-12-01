@@ -1,0 +1,107 @@
+name: 기술이전계약서 생성기 Windows 빌드
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 같은 브랜치의 실행은 차례로: main 에 연달아 머지돼도 같은 버전 릴리스를 두 번 만들지 않게
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 의존성 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest packaging
+
+      - name: 테스트
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: python -m pytest -q -rs
+
+      - name: 오픈소스 라이선스 모음
+        env:
+          PYTHONUTF8: "1"
+        run: python tools/collect_licenses.py build/notices
+
+      # 조회용 인증키는 저장소 Settings › Secrets and variables › Actions 의 KIPRIS_API_KEY, DATAGOKR_API_KEY 를
+      # 빌드할 때만 contractgen/_build_keys.py 로 만들어 exe 에 넣는다 (저장소에는 없음). PR 빌드에는 넣지 않는다.
+      - name: 조회용 인증키 넣기
+        if: github.event_name != 'pull_request'
+        env:
+          KIPRIS_API_KEY: ${{ secrets.KIPRIS_API_KEY }}
+          DATAGOKR_API_KEY: ${{ secrets.DATAGOKR_API_KEY }}
+          PYTHONUTF8: "1"
+        run: python tools/embed_keys.py
+
+      - name: exe 빌드
+        env:
+          PYTHONUTF8: "1"
+        run: pyinstaller --noconfirm contract.spec
+
+      - name: 확인 (서식·PDF·인증키)과 압축
+        env:
+          PYTHONUTF8: "1"
+        shell: pwsh
+        run: |
+          $app = "dist/기술이전계약서 생성기"
+          $exe = "$app/기술이전계약서 생성기.exe"
+          if (-not (Test-Path $exe)) { throw "exe 가 없습니다" }
+          $n = (Get-ChildItem "$app/_internal/assets/contract_templates" -Filter *.hwpx).Count
+          if ($n -lt 4) { throw "기본 서식이 $n 개뿐입니다" }
+          python tools/check_bundle.py $exe --has win32com.client
+          if ($LASTEXITCODE -ne 0) { throw "PDF 저장(pywin32)이 빠졌습니다" }
+          if (Test-Path "contractgen/_build_keys.py") {
+            python tools/check_bundle.py $exe --has contractgen._build_keys
+            if ($LASTEXITCODE -ne 0) { throw "인증키가 빠졌습니다" }
+          } else {
+            Write-Host "::warning::조회용 인증키 Secrets 가 없어 직접 입력 방식으로 빌드했습니다"
+          }
+          python -c "import keyring; b = type(keyring.get_keyring()).__module__; print(b); assert 'Windows' in b"
+          Copy-Item "build/notices/THIRD_PARTY_NOTICES.txt" "$app/"
+          Copy-Item "build/notices/licenses" "$app/licenses" -Recurse
+          if (-not (Test-Path "$app/licenses/PySide6/LGPL-3.0.txt")) { throw "LGPL 전문이 빠졌습니다" }
+          Compress-Archive -Path $app -DestinationPath "dist/contract-generator-windows.zip"
+          Remove-Item "contractgen/_build_keys.py" -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contract-generator-windows
+          path: dist/contract-generator-windows.zip
+          retention-days: 7
+
+      # 자동 릴리스: main 에 올라온 버전(contractgen/__init__.py 의 __version__)의 릴리스가 없으면 만든다.
+      - name: 릴리스
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUTF8: "1"
+        shell: pwsh
+        run: |
+          $ver = python -c "import contractgen; print(contractgen.__version__)"
+          $tag = "v$ver"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { Write-Host "릴리스 $tag 이(가) 이미 있어 건너뜁니다"; exit 0 }
+          $notes = "Windows용 기술이전계약서 생성기 $ver. 압축을 풀고 '기술이전계약서 생성기.exe' 를 실행하세요. 기관 안에서만 나눠 주세요(조회용 인증키가 들어 있습니다)."
+          gh release create $tag "dist/contract-generator-windows.zip" --target "${{ github.sha }}" `
+            --title "기술이전계약서 생성기 $ver" --notes $notes --generate-notes
+          exit $LASTEXITCODE
