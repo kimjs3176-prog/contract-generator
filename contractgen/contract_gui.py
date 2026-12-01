@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -140,16 +140,16 @@ class ContractDialog(QDialog):
         outer.addLayout(head)
 
         # 등록한 서식 (모든 탭 공통)
-        tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식")
+        tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식 ({{상호}} 같은 자리표시를 적으면 어떤 서식이든 채워요)")
         trow = QHBoxLayout()
         self.tpl_list = QListWidget()
         self.tpl_list.setObjectName("tplList")
-        self.tpl_list.setFixedHeight(118)           # 기본 서식 4줄이 다 보이게
+        self.tpl_list.setFixedHeight(150)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
         trow.addWidget(self.tpl_list, 1)
         tbtn = QVBoxLayout()
         tbtn.setSpacing(6)
         for text, fn in (("서식 추가…", self._add_template), ("이름 바꾸기", self._rename_template),
-                         ("목록에서 빼기", self._remove_template)):
+                         ("목록에서 빼기", self._remove_template), ("자리표시 안내", self._placeholder_help)):
             b_ = QPushButton(text)
             b_.setObjectName("small")
             b_.clicked.connect(fn)
@@ -454,7 +454,52 @@ class ContractDialog(QDialog):
                 continue
             name = name.strip()
             items = [t for t in items if t["name"] != name] + [{"name": name, "path": f}]
+            self._check_template(f, name)
         self._save_templates(items)
+
+    def _check_template(self, path: str, name: str):
+        """새 서식을 예시 값으로 채워 보고, 어떤 방식으로 채워지는지·못 채우는 자리를 알려 준다."""
+        from .contract import PatentRow, template_report
+        sample = ContractInput(company="예시", ceo="예시", bizno="123-45-67890", address="예시",
+                               patents=[PatentRow("10-2020-0123456", "", "예시")], start=_dt.date.today(), years=1,
+                               products=[Product("예시", 1, "개", 1, 1, 3, 100)])
+        try:
+            mode, missing = template_report(path, sample)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "서식을 읽지 못했어요", f"{Path(path).name}: {e}")
+            return
+        if mode == "자리표시":
+            msg = f"'{name}'은(는) {{{{자리표시}}}}로 채워요."
+            if missing:
+                msg += "\n\n확인할 점:\n· " + "\n· ".join(missing)
+            QMessageBox.information(self, "서식을 추가했어요", msg)
+            return
+        if missing:
+            QMessageBox.information(
+                self, "서식을 추가했어요 — 채우지 못하는 자리가 있어요",
+                f"'{name}'은(는) 기본 서식의 문구로 자리를 찾는데, 아래 자리를 찾지 못했어요:\n· " + "\n· ".join(missing)
+                + "\n\n한글에서 서식을 열어 그 자리에 {{상호}}·{{발명의 명칭}} 같은 자리표시를 적어 두면 "
+                  "문구와 상관없이 채워져요. [자리표시 안내]에서 쓸 수 있는 이름을 볼 수 있어요.")
+
+    def _placeholder_help(self):
+        from .placeholders import help_text
+        dlg = QDialog(self)
+        dlg.setWindowTitle("자리표시 안내")
+        dlg.resize(620, 640)
+        lay = QVBoxLayout(dlg)
+        box = QPlainTextEdit(help_text())
+        box.setReadOnly(True)
+        lay.addWidget(box, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        copy_btn = QPushButton("전체 복사")
+        copy_btn.clicked.connect(lambda: (QApplication.clipboard().setText(help_text()), copy_btn.setText("복사했어요")))
+        close = QPushButton("닫기")
+        close.clicked.connect(dlg.accept)
+        row.addWidget(copy_btn)
+        row.addWidget(close)
+        lay.addLayout(row)
+        dlg.exec()
 
     def _selected_user_index(self) -> int | None:
         """목록에서 고른 서식이 사용자가 등록한 서식이면 그 번호. 기본 서식이면 알리고 None."""

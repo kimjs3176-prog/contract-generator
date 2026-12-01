@@ -339,3 +339,50 @@ def test_business_lookup_ignores_stale_name_hint():
         return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
     b = lookup_business("222-22-22222", "KEY", "주식회사 첫째", get=get, post=post)
     assert b.name == "주식회사 둘째" and b.ceo == "이대표"
+
+
+def _user_template(tmp_path):
+    """기본 서식을 바탕으로 {{자리표시}} 를 적은 '사용자 서식'을 만든다 (문단 2줄 묶음 + 표 한 줄)."""
+    import copy
+    from contractgen.hwpxio import HP, HwpxPackage, cell_paragraphs, iter_cells, local, parse_xml, run_texts, set_t, \
+        tables_in, to_bytes
+    pkg = HwpxPackage.open(FORMS["many"])
+    sp = pkg.section_paths()[0]
+    root = parse_xml(pkg.files[sp])
+    paras = [p for p in root if local(p) == "p" and run_texts(p) and not tables_in(p)]
+    lines = ["계약자 {{상호}} (대표 {{ 대표자 }}, {{사업자등록번호}})", "○ {{특허번호}}", "○ 명칭: {{발명의 명칭}}",
+             "기간 {{실시기간}} 총 {{총예정실시료}} {{모르는자리}}"]
+    for p, text in zip(paras, lines):
+        ts = run_texts(p)
+        set_t(ts[0], text)
+        for t in ts[1:]:
+            set_t(t, "")
+    for p in paras[len(lines):]:                       # 나머지 본문 문단은 비워 문구 채우기와 섞이지 않게
+        for t in run_texts(p):
+            set_t(t, "")
+    tbl = next(t for p in root if local(p) == "p" for t in tables_in(p))
+    tc = next(iter_cells(tbl))
+    set_t(run_texts(cell_paragraphs(tc)[0])[0], "{{제품명}}: {{예정실시료숫자}}원")
+    pkg.files[sp] = to_bytes(root)
+    out = tmp_path / "user.hwpx"
+    out.write_bytes(pkg.to_bytes())
+    return out
+
+
+def test_user_template_placeholders(tmp_path):
+    """사용자 서식: {{자리표시}} 로 채우고 특허·제품 자리는 수만큼 되풀이, 모르는 이름은 알려 준다."""
+    from contractgen.contract import PatentRow, Product, fill_contract, template_report
+    tpl = _user_template(tmp_path)
+    data = _input(patents=[PatentRow("10-2020-0123456", "10-2345678", "첫 발명"), PatentRow("10-2021-0000001", "", "둘째 발명")],
+                  products=[Product("제품A", 1000, "개", 10000, 30, 3, 100), Product("제품B", 500, "병", 8000, 20, 3, 50)])
+    out, missing = fill_contract(str(tpl), data)
+    text = "\n".join(_text(out))
+    assert "계약자 주식회사 예시바이오 (대표 홍길동, 123-45-67890)" in text
+    assert "명칭: 첫 발명" in text and "명칭: 둘째 발명" in text and "특허출원 제10-2021-0000001호" in text
+    assert "2026. 1. 1. ~ 2028. 12. 31.(3년간)" in text and "금 102,000원" in text
+    assert "제품A: 90,000원" in text and "제품B: 12,000원" in text
+    assert "{{" not in text.replace("{{모르는자리}}", "")
+    assert len(missing) == 1 and "모르는자리" in missing[0]
+    assert verify(out) == []
+    assert template_report(str(tpl), data)[0] == "자리표시"
+    assert template_report(FORMS["many"], data) == ("문구", [])
