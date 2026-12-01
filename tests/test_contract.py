@@ -385,4 +385,4 @@ def test_user_template_placeholders(tmp_path):
     assert len(missing) == 1 and "모르는자리" in missing[0]
     assert verify(out) == []
     assert template_report(str(tpl), data)[0] == "자리표시"
-    assert template_report(FORMS["many"], data) == ("문구", [])
+    assert template_report(FORMS["many"], data) == ("자리표시", [])       # 기본 서식도 자리표시 서식
