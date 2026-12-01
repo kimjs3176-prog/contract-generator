@@ -12,7 +12,6 @@ from .store import APP_NAME
 
 
 def run(argv=None) -> int:
-    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from .contract_gui import ContractDialog
@@ -29,6 +28,4 @@ def run(argv=None) -> int:
     dlg = ContractDialog(Library())
     dlg.setWindowTitle(f"{APP_NAME} {__version__}")
     dlg.showMaximized()                     # 처음부터 크게 — 입력칸을 한 화면에서
-    if dlg.lib.config().get("check_updates", True):
-        QTimer.singleShot(1500, lambda: dlg.start_update_check(__version__))
     return app.exec()

@@ -4,4 +4,3 @@ build/
 dist/
 .pytest_cache/
 contractgen/_build_keys.py
-contractgen/_build_update.py

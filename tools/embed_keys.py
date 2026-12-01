@@ -1,6 +1,6 @@
-"""빌드 전에 조회용 인증키(contractgen/_build_keys.py)와 업데이트용 GitHub 토큰(contractgen/_build_update.py)을
-만든다 (GitHub Actions 전용). 환경변수 KIPRIS_API_KEY, DATAGOKR_API_KEY, UPDATE_GITHUB_TOKEN 을 읽어 섞은 값으로 적고,
-값이 없으면 그 파일을 만들지 않는다(그러면 조회는 직접 입력, 자동 업데이트는 꺼짐). 키 값은 화면에 찍지 않는다.
+"""빌드 전에 조회용 인증키를 contractgen/_build_keys.py 로 만든다 (GitHub Actions 전용).
+환경변수 KIPRIS_API_KEY, DATAGOKR_API_KEY 를 읽어 섞은 값으로 적고, 값이 없으면 파일을 만들지 않는다
+(그러면 조회 대신 직접 입력). 키 값은 화면에 찍지 않는다.
     python tools/embed_keys.py
 """
 import os
@@ -13,8 +13,6 @@ from contractgen.embedded_keys import scramble  # noqa: E402
 
 OUT = Path(__file__).resolve().parent.parent / "contractgen" / "_build_keys.py"
 ENV = {"kipris": "KIPRIS_API_KEY", "datagokr": "DATAGOKR_API_KEY"}
-UPDATE_OUT = OUT.with_name("_build_update.py")
-UPDATE_ENV = {"github": "UPDATE_GITHUB_TOKEN"}
 
 
 def _write(out: Path, env: dict, what: str) -> None:
@@ -32,7 +30,6 @@ def _write(out: Path, env: dict, what: str) -> None:
 
 def main() -> int:
     _write(OUT, ENV, "조회용 인증키")
-    _write(UPDATE_OUT, UPDATE_ENV, "업데이트 토큰")
     return 0
 
 

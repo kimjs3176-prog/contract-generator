@@ -133,13 +133,6 @@ class ContractDialog(QDialog):
         htxt.addWidget(label("기술이전 계약서 만들기", "h2"))
         htxt.addWidget(label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub"))
         head.addLayout(htxt, 1)
-        self.update_btn = QPushButton("")
-        self.update_btn.setObjectName("update")
-        self.update_btn.setCursor(Qt.PointingHandCursor)
-        self.update_btn.clicked.connect(self._open_update)
-        self.update_btn.hide()
-        head.addWidget(self.update_btn, 0, Qt.AlignTop)
-        self.update_info = None
         keys = QPushButton("인증키 설정…")
         keys.setToolTip("KIPRIS Plus·공공데이터포털 인증키 확인·바꾸기")
         keys.clicked.connect(self._edit_keys)
@@ -324,30 +317,6 @@ class ContractDialog(QDialog):
         self._refresh_templates()
         self._apply_key_state()
         self._recalc()
-
-    # ---------------------------------------------------------------- 새 버전 (별도 프로그램으로 실행할 때)
-    def start_update_check(self, current: str):
-        """시작할 때 뒤에서 새 버전을 확인한다. 인터넷이 막혀 있으면 조용히 넘어간다."""
-        from . import update
-        self._current = current
-        skip = self.lib.config().get("skip_version", "")
-        self._update_worker = self._Worker(lambda: update.check(current, skip=skip, app="contract"))
-        self._update_worker.done.connect(self._update_found)
-        self._update_worker.start()
-
-    def _update_found(self, rel):
-        self.update_info = rel
-        if rel:
-            self.update_btn.setText(f"새 버전 {rel['version']} 설치")
-            self.update_btn.setToolTip(f"지금 버전 {self._current} · 누르면 받아서 바꿔 끼워요")
-            self.update_btn.show()
-
-    def _open_update(self):
-        if not self.update_info:
-            return
-        from .update_ui import offer
-        if offer(self, self.update_info, "contract", self._current, self.lib) == "skip":
-            self.update_btn.hide()
 
     def _pdf_box(self, cfg) -> QCheckBox:
         """'PDF로도 저장' — 이 PC의 한글로 만든다. 한글이 없으면 꺼 둔다."""

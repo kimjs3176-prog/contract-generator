@@ -8,7 +8,7 @@
 
 [릴리스](https://github.com/kimjs3176-prog/contract-generator/releases)에서 `contract-generator-windows.zip`을 받아 압축을 풀고
 `기술이전계약서 생성기.exe`를 실행합니다. 설정·등록한 서식은 `%LOCALAPPDATA%\기술이전계약서 생성기`에 남습니다.
-배포 파일에는 조회용 인증키와 업데이트 토큰이 들어 있으니 **기관 안에서만** 나눠 주세요.
+배포 파일에는 조회용 인증키가 들어 있으니 **기관 안에서만** 나눠 주세요.
 
 ## 기능
 
@@ -29,7 +29,7 @@
 - **인증키**: 배포본에는 빌드할 때 넣은 기관 인증키가 들어 있어 따로 넣지 않아도 조회됩니다. [인증키 설정…]에서 직접 넣은 키가
   있으면 그 키를 먼저 쓰고, 키가 하나도 없으면 조회 버튼 대신 직접 입력으로 바뀝니다. 공공데이터포털에서 '국세청_사업자등록정보
   진위확인 및 상태조회 서비스'와 '금융위원회_기업기본정보'를 활용신청한 키여야 합니다. 조회할 때는 특허번호·사업자등록번호만 보냅니다.
-- 인증키 넣는 법은 아래 [관리자: 키·토큰]을 보세요.
+- 인증키 넣는 법은 아래 [관리자: 조회용 인증키]을 보세요.
 - 양식은 '문구'로 자리를 찾으므로, 같은 문구를 쓰는 양식이면 조항 번호·쪽 배치가 달라도 됩니다. 찾지 못한 자리는 저장 후 알려 줍니다.
 - **서식 등록**: 기관 계약서 서식(HWPX)을 이름을 붙여 여러 개 등록합니다(예: 국가직무발명특허권 — 제품 표 1개·여러 개·문단형,
   출원 중 직무발명). 제품 정보가 표든 문단이든, 서명란이 한 줄이든 세 줄(주소 / 사업자등록번호 / 상호·대표자)이든 채웁니다.
@@ -47,23 +47,21 @@
 - **기본 서식**: 제품 표 여러 개·1개, 국가직무발명특허권 문단형, 출원 중 직무발명 서식 4종이 기관에서 쓰는 파일 이름 그대로, 값을 비운 채 들어 있습니다
   (`assets/contract_templates/`). 기본 서식은 이름을 바꾸거나 뺄 수 없고, 다른 서식은 [서식 추가…]로 등록합니다.
 
-## 자동 업데이트
+## 업데이트
 
-켤 때 이 저장소의 최신 릴리스(`v*`)를 확인해, 새 버전이 있으면 오른쪽 위에 **새 버전 … 설치** 버튼을 띄웁니다.
-[지금 업데이트]를 누르면 새 버전을 받아 프로그램을 닫고, 프로그램 폴더를 새 파일로 바꾼 뒤 다시 엽니다.
-설정·등록한 서식은 그대로 남습니다. 프로그램 폴더에 쓸 권한이 없으면 내려받기 페이지를 엽니다.
+새 버전은 [릴리스](https://github.com/kimjs3176-prog/contract-generator/releases)에서 zip 을 받아, 기존 폴더를 지우고 새로 푼
+폴더로 바꾸면 됩니다. 등록한 서식·설정은 `%LOCALAPPDATA%` 에 있어 그대로 남습니다. (자동 업데이트는 넣지 않았습니다.)
 
-## 관리자: 키·토큰 (저장소 Settings › Secrets and variables › Actions)
+## 관리자: 조회용 인증키 (저장소 Settings › Secrets and variables › Actions)
 
 | 이름 | 쓰임 |
 |---|---|
 | `KIPRIS_API_KEY` | KIPRIS Plus 특허 조회 |
 | `DATAGOKR_API_KEY` | 공공데이터포털 사업자 조회 (국세청 상태조회·금융위 기업기본정보 활용신청) |
-| `UPDATE_GITHUB_TOKEN` | 자동 업데이트 — Fine-grained token, 이 저장소만, **Contents: Read-only** |
 
-main 빌드 때 `tools/embed_keys.py`가 섞은 값으로 `contractgen/_build_keys.py`·`_build_update.py`(저장소에 올리지 않음)를 만들어
-exe 에 넣습니다. 섞어 둔 값도 exe 를 풀면 꺼낼 수 있으므로 조회 전용 키·읽기 토큰에만 쓰고, 새면 재발급한 뒤 Secrets 를 바꿔
-다시 빌드합니다. 토큰이 만료되면 업데이트 확인이 조용히 멈추니 만료 전에 바꿔 주세요.
+main 빌드 때 `tools/embed_keys.py`가 섞은 값으로 `contractgen/_build_keys.py`(저장소에 올리지 않음)를 만들어
+exe 에 넣습니다. 섞어 둔 값도 exe 를 풀면 꺼낼 수 있으므로 조회 전용 키에만 쓰고, 새면 재발급한 뒤 Secrets 를 바꿔
+다시 빌드합니다.
 
 ## 릴리스
 
@@ -74,8 +72,8 @@ exe 에 넣습니다. 섞어 둔 값도 exe 를 풀면 꺼낼 수 있으므로 �
 ```bash
 pip install -r requirements.txt pytest pyinstaller
 python main.py                          # 화면 실행
-python -m pytest -q                     # 시험 (기본 서식 4종 채우기·엑셀·조회·특약·PDF·업데이트)
-python tools/embed_keys.py              # (선택) 환경변수의 키로 _build_*.py 만들기
+python -m pytest -q                     # 시험 (기본 서식 4종 채우기·엑셀·조회·특약·PDF)
+python tools/embed_keys.py              # (선택) 환경변수의 키로 _build_keys.py 만들기
 pyinstaller --noconfirm contract.spec   # dist/기술이전계약서 생성기/
 python tools/blank_contract_template.py <원본.hwpx> <저장.hwpx>   # 새 기본 서식의 실제 값 비우기
 ```
@@ -87,7 +85,6 @@ python tools/blank_contract_template.py <원본.hwpx> <저장.hwpx>   # 새 기�
 | `contractgen/lookup.py` | KIPRIS Plus 특허, 공공데이터포털 사업자 조회 |
 | `contractgen/contract_gui.py` · `ui.py` · `app.py` | 화면 |
 | `contractgen/pdf_export.py` | 한글 자동화로 PDF 저장 |
-| `contractgen/update.py` · `update_ui.py` | 자동 업데이트 |
 | `contractgen/keystore.py` · `embedded_keys.py` | 인증키 보관, 빌드 때 넣은 키 |
 | `assets/contract_templates/` | 기본 서식 4종 |
 

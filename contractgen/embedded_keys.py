@@ -1,9 +1,9 @@
-"""빌드할 때 넣은 조회용 인증키·업데이트 토큰.
+"""빌드할 때 넣은 조회용 인증키.
 
-키는 소스에 두지 않는다. GitHub Actions 가 저장소 Secrets(KIPRIS_API_KEY, DATAGOKR_API_KEY, UPDATE_GITHUB_TOKEN)로
-tools/embed_keys.py 를 돌려 contractgen/_build_keys.py·_build_update.py 를 만들고 exe 에 넣는다.
+키는 소스에 두지 않는다. GitHub Actions 가 저장소 Secrets(KIPRIS_API_KEY, DATAGOKR_API_KEY)로
+tools/embed_keys.py 를 돌려 contractgen/_build_keys.py 를 만들고 exe 에 넣는다.
 파일 안의 값은 섞어 두어 문자열 검색으로 바로 보이지 않을 뿐, exe 를 풀면 꺼낼 수 있다 —
-조회 전용 키·읽기 전용 토큰에만 쓰고, 새면 발급처에서 재발급한다.
+조회 전용 키에만 쓰고, 새면 발급처에서 재발급한다.
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def unscramble(text: str, pad: bytes) -> str:
 
 def embedded(name: str, module: str = MODULE) -> str | None:
     """빌드 때 넣은 키. 없으면(소스로 실행 중이거나 Secrets 없이 빌드) None.
-    module: 조회용 키는 contractgen._build_keys, 업데이트 토큰은 contractgen._build_update."""
+    module: 기본은 contractgen._build_keys."""
     try:
         mod = importlib.import_module(module)
     except ImportError:
