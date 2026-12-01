@@ -194,7 +194,10 @@ class ContractDialog(QDialog):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
         self.bizno = QLineEdit()
-        self.bizno.setPlaceholderText("000-00-00000")
+        self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요")
+        self.bizno.setMaxLength(20)
+        self.bizno.returnPressed.connect(self._bizno_enter)
+        self.bizno.editingFinished.connect(lambda: self.bizno.setText(format_bizno(self.bizno.text())))
         self.biz_btn = QPushButton("조회")
         self.biz_btn.setObjectName("soft")
         self.biz_btn.clicked.connect(self._lookup_business)
@@ -239,6 +242,8 @@ class ContractDialog(QDialog):
         self.pat_btn = QPushButton("조회해서 추가")
         self.pat_btn.setObjectName("soft")
         self.pat_btn.clicked.connect(self._lookup_patent)
+        self.pat_no.returnPressed.connect(self._lookup_patent)
+        self.pat_no.setToolTip("여러 건은 쉼표·띄어쓰기·줄바꿈으로 나눠 한꺼번에 붙여 넣을 수 있어요. Enter 로 추가돼요.")
         prow.addWidget(self.pat_no, 1)
         prow.addWidget(self.pat_kind)
         prow.addWidget(self.pat_btn)
@@ -730,6 +735,7 @@ class ContractDialog(QDialog):
                 ed.setText(v)               # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + biz.notes
             self.biz_status.setText(" · ".join(msg))
+            (self.pat_no if biz.name else self.company).setFocus()   # 다음에 입력할 칸으로
 
         def fail(msg):
             self.biz_status.setText("")
@@ -750,32 +756,80 @@ class ContractDialog(QDialog):
         self._apply_key_state()
         self.pat_no.setFocus()
 
-    def _lookup_patent(self):
-        key = get_secret(self.lib, "kipris")
-        no = self.pat_no.text()
-        kind = {1: "출원", 2: "등록"}.get(self.pat_kind.currentIndex())
-        if not key:                                   # 키가 없으면 번호만 넣고 나머지는 직접
-            from .lookup import format_application, format_registration
-            if not no.strip():
-                self._add_row(self.patents, ["", "", ""])
-            elif (kind or number_kind(no)) == "출원":
-                self._add_row(self.patents, [format_application(no), "", ""])
-            else:
-                self._add_row(self.patents, ["", format_registration(no), ""])
-            r = self.patents.rowCount() - 1
-            self.patents.setCurrentCell(r, 2)
-            self.patents.editItem(self.patents.item(r, 2))
-            self.pat_no.clear()
-            return
+    def _bizno_enter(self):
+        self.bizno.setText(format_bizno(self.bizno.text()))
+        if self.biz_btn.isVisible() and self.biz_btn.isEnabled():
+            self._lookup_business()
+        else:
+            self.company.setFocus()
 
-        def done(p):
-            self._add_row(self.patents, [p.application_number, p.register_number, p.title])
-            note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
-            if p.status and p.status not in ("등록",):
-                note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
-            self.pat_status.setText(note)
+    def _patent_numbers(self) -> set[str]:
+        """표에 이미 있는 출원·등록번호 (숫자만) — 같은 특허를 두 번 넣지 않게."""
+        from .lookup import digits
+        return {digits(self._cell(self.patents, r, c)) for r in range(self.patents.rowCount()) for c in (0, 1)} - {""}
+
+    def _lookup_patent(self):
+        import re
+        from .lookup import digits, format_application, format_registration, kipris_register_number
+        key = get_secret(self.lib, "kipris")
+        nos = [n for n in re.split(r"[,;\s]+", self.pat_no.text()) if n]
+        kind = {1: "출원", 2: "등록"}.get(self.pat_kind.currentIndex())
+        have = self._patent_numbers()
+        dup = [n for n in nos if digits(n) in have or kipris_register_number(n) in have
+               or digits(format_registration(n)) in have]
+        nos = [n for n in nos if n not in dup]
+        dup_note = f"이미 표에 있는 번호는 건너뛰었어요: {', '.join(dup)}" if dup else ""
+        if not key:                                   # 키가 없으면 번호만 넣고 나머지는 직접
+            if not nos and not dup:
+                self._add_row(self.patents, ["", "", ""])
+            for no in nos:
+                if (kind or number_kind(no)) == "출원":
+                    self._add_row(self.patents, [format_application(no), "", ""])
+                else:
+                    self._add_row(self.patents, ["", format_registration(no), ""])
+            if nos or not dup:
+                r = self.patents.rowCount() - 1
+                self.patents.setCurrentCell(r, 2)
+                self.patents.editItem(self.patents.item(r, 2))
             self.pat_no.clear()
-        self._run(lambda: lookup_patent(no, key or "", kind=kind), done, self.pat_btn)
+            self.pat_status.setText(dup_note)
+            return
+        if not nos:
+            self.pat_status.setText(dup_note or "출원번호나 등록번호를 넣으세요.")
+            return
+        self.pat_status.setText(f"조회 중… ({len(nos)}건)")
+
+        def work():
+            out = []
+            for no in nos:
+                try:
+                    out.append((no, lookup_patent(no, key or "", kind=kind), ""))
+                except LookupError as e:
+                    out.append((no, None, str(e)))
+            return out
+
+        def done(results):
+            notes, failed = [], []
+            for no, p, err in results:
+                if p is None:
+                    failed.append(no)
+                    notes.append(f"{no}: {err}")
+                    continue
+                self._add_row(self.patents, [p.application_number, p.register_number, p.title])
+                note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
+                if p.status and p.status not in ("등록",):
+                    note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
+                notes.append(note)
+            if dup_note:
+                notes.append(dup_note)
+            self.pat_status.setText("\n".join(notes))
+            self.pat_no.setText(" ".join(failed))     # 실패한 번호만 남겨 고쳐서 다시 조회
+            self.pat_no.setFocus()
+
+        def fail(msg):
+            self.pat_status.setText("")
+            QMessageBox.warning(self, "조회하지 못했어요", msg)
+        self._run(work, done, self.pat_btn, fail)
 
     # ---------------------------------------------------------------- 만들기
     def _make(self):
