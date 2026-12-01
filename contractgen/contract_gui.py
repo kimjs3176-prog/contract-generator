@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -140,16 +140,16 @@ class ContractDialog(QDialog):
         outer.addLayout(head)
 
         # 등록한 서식 (모든 탭 공통)
-        tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식")
+        tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식 ({{상호}} 같은 자리표시를 적으면 어떤 서식이든 채워요)")
         trow = QHBoxLayout()
         self.tpl_list = QListWidget()
         self.tpl_list.setObjectName("tplList")
-        self.tpl_list.setFixedHeight(118)           # 기본 서식 4줄이 다 보이게
+        self.tpl_list.setFixedHeight(150)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
         trow.addWidget(self.tpl_list, 1)
         tbtn = QVBoxLayout()
         tbtn.setSpacing(6)
         for text, fn in (("서식 추가…", self._add_template), ("이름 바꾸기", self._rename_template),
-                         ("목록에서 빼기", self._remove_template)):
+                         ("목록에서 빼기", self._remove_template), ("자리표시 안내", self._placeholder_help)):
             b_ = QPushButton(text)
             b_.setObjectName("small")
             b_.clicked.connect(fn)
@@ -194,7 +194,10 @@ class ContractDialog(QDialog):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
         self.bizno = QLineEdit()
-        self.bizno.setPlaceholderText("000-00-00000")
+        self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요")
+        self.bizno.setMaxLength(20)
+        self.bizno.returnPressed.connect(self._bizno_enter)
+        self.bizno.editingFinished.connect(lambda: self.bizno.setText(format_bizno(self.bizno.text())))
         self.biz_btn = QPushButton("조회")
         self.biz_btn.setObjectName("soft")
         self.biz_btn.clicked.connect(self._lookup_business)
@@ -209,6 +212,11 @@ class ContractDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.bizno, 1)
         row.addWidget(self.biz_btn)
+        self.biz_reset = QPushButton("초기화")
+        self.biz_reset.setObjectName("soft")
+        self.biz_reset.setToolTip("사업자등록번호·상호·대표자·주소를 비워요")
+        self.biz_reset.clicked.connect(self._reset_business)
+        row.addWidget(self.biz_reset)
         grid.addLayout(row, 0, 1)
         grid.addWidget(label("상호", "field"), 1, 0)
         grid.addWidget(self.company, 1, 1)
@@ -234,9 +242,16 @@ class ContractDialog(QDialog):
         self.pat_btn = QPushButton("조회해서 추가")
         self.pat_btn.setObjectName("soft")
         self.pat_btn.clicked.connect(self._lookup_patent)
+        self.pat_no.returnPressed.connect(self._lookup_patent)
+        self.pat_no.setToolTip("여러 건은 쉼표·띄어쓰기·줄바꿈으로 나눠 한꺼번에 붙여 넣을 수 있어요. Enter 로 추가돼요.")
         prow.addWidget(self.pat_no, 1)
         prow.addWidget(self.pat_kind)
         prow.addWidget(self.pat_btn)
+        self.pat_reset = QPushButton("초기화")
+        self.pat_reset.setObjectName("soft")
+        self.pat_reset.setToolTip("입력한 번호와 계약 특허 표를 모두 비워요")
+        self.pat_reset.clicked.connect(self._reset_patents)
+        prow.addWidget(self.pat_reset)
         l2.addLayout(prow)
         self.patents = self._table(PATENT_COLS, [150, 120])
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
@@ -439,7 +454,52 @@ class ContractDialog(QDialog):
                 continue
             name = name.strip()
             items = [t for t in items if t["name"] != name] + [{"name": name, "path": f}]
+            self._check_template(f, name)
         self._save_templates(items)
+
+    def _check_template(self, path: str, name: str):
+        """새 서식을 예시 값으로 채워 보고, 어떤 방식으로 채워지는지·못 채우는 자리를 알려 준다."""
+        from .contract import PatentRow, template_report
+        sample = ContractInput(company="예시", ceo="예시", bizno="123-45-67890", address="예시",
+                               patents=[PatentRow("10-2020-0123456", "", "예시")], start=_dt.date.today(), years=1,
+                               products=[Product("예시", 1, "개", 1, 1, 3, 100)])
+        try:
+            mode, missing = template_report(path, sample)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "서식을 읽지 못했어요", f"{Path(path).name}: {e}")
+            return
+        if mode == "자리표시":
+            msg = f"'{name}'은(는) {{{{자리표시}}}}로 채워요."
+            if missing:
+                msg += "\n\n확인할 점:\n· " + "\n· ".join(missing)
+            QMessageBox.information(self, "서식을 추가했어요", msg)
+            return
+        if missing:
+            QMessageBox.information(
+                self, "서식을 추가했어요 — 채우지 못하는 자리가 있어요",
+                f"'{name}'은(는) 기본 서식의 문구로 자리를 찾는데, 아래 자리를 찾지 못했어요:\n· " + "\n· ".join(missing)
+                + "\n\n한글에서 서식을 열어 그 자리에 {{상호}}·{{발명의 명칭}} 같은 자리표시를 적어 두면 "
+                  "문구와 상관없이 채워져요. [자리표시 안내]에서 쓸 수 있는 이름을 볼 수 있어요.")
+
+    def _placeholder_help(self):
+        from .placeholders import help_text
+        dlg = QDialog(self)
+        dlg.setWindowTitle("자리표시 안내")
+        dlg.resize(620, 640)
+        lay = QVBoxLayout(dlg)
+        box = QPlainTextEdit(help_text())
+        box.setReadOnly(True)
+        lay.addWidget(box, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        copy_btn = QPushButton("전체 복사")
+        copy_btn.clicked.connect(lambda: (QApplication.clipboard().setText(help_text()), copy_btn.setText("복사했어요")))
+        close = QPushButton("닫기")
+        close.clicked.connect(dlg.accept)
+        row.addWidget(copy_btn)
+        row.addWidget(close)
+        lay.addLayout(row)
+        dlg.exec()
 
     def _selected_user_index(self) -> int | None:
         """목록에서 고른 서식이 사용자가 등록한 서식이면 그 번호. 기본 서식이면 알리고 None."""
@@ -710,43 +770,111 @@ class ContractDialog(QDialog):
 
     def _lookup_business(self):
         key = get_secret(self.lib, "datagokr")
-        no, hint = self.bizno.text(), self.company.text().strip()
+        no = self.bizno.text()
+        # 상호 칸 값은 힌트로 보내지 않는다: 앞서 조회한 다른 회사 이름이 남아 있으면 새 번호가 조회되지 않았다
+        self.biz_status.setText("조회 중…")
 
         def done(biz):
             self.bizno.setText(biz.bizno)
             for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
-                if v:
-                    ed.setText(v)
+                ed.setText(v)               # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + biz.notes
             self.biz_status.setText(" · ".join(msg))
-        self._run(lambda: lookup_business(no, key or "", hint), done, self.biz_btn)
+            (self.pat_no if biz.name else self.company).setFocus()   # 다음에 입력할 칸으로
+
+        def fail(msg):
+            self.biz_status.setText("")
+            QMessageBox.warning(self, "조회하지 못했어요", msg)
+        self._run(lambda: lookup_business(no, key or ""), done, self.biz_btn, fail)
+
+    def _reset_business(self):
+        for ed in (self.bizno, self.company, self.ceo, self.address):
+            ed.clear()
+        self.ceo_title.setCurrentIndex(0)
+        self._apply_key_state()                 # 안내 문구를 처음 상태로
+        self.bizno.setFocus()
+
+    def _reset_patents(self):
+        self.pat_no.clear()
+        self.pat_kind.setCurrentIndex(0)
+        self.patents.setRowCount(0)
+        self._apply_key_state()
+        self.pat_no.setFocus()
+
+    def _bizno_enter(self):
+        self.bizno.setText(format_bizno(self.bizno.text()))
+        if self.biz_btn.isVisible() and self.biz_btn.isEnabled():
+            self._lookup_business()
+        else:
+            self.company.setFocus()
+
+    def _patent_numbers(self) -> set[str]:
+        """표에 이미 있는 출원·등록번호 (숫자만) — 같은 특허를 두 번 넣지 않게."""
+        from .lookup import digits
+        return {digits(self._cell(self.patents, r, c)) for r in range(self.patents.rowCount()) for c in (0, 1)} - {""}
 
     def _lookup_patent(self):
+        import re
+        from .lookup import digits, format_application, format_registration, kipris_register_number
         key = get_secret(self.lib, "kipris")
-        no = self.pat_no.text()
+        nos = [n for n in re.split(r"[,;\s]+", self.pat_no.text()) if n]
         kind = {1: "출원", 2: "등록"}.get(self.pat_kind.currentIndex())
+        have = self._patent_numbers()
+        dup = [n for n in nos if digits(n) in have or kipris_register_number(n) in have
+               or digits(format_registration(n)) in have]
+        nos = [n for n in nos if n not in dup]
+        dup_note = f"이미 표에 있는 번호는 건너뛰었어요: {', '.join(dup)}" if dup else ""
         if not key:                                   # 키가 없으면 번호만 넣고 나머지는 직접
-            from .lookup import format_application, format_registration
-            if not no.strip():
+            if not nos and not dup:
                 self._add_row(self.patents, ["", "", ""])
-            elif (kind or number_kind(no)) == "출원":
-                self._add_row(self.patents, [format_application(no), "", ""])
-            else:
-                self._add_row(self.patents, ["", format_registration(no), ""])
-            r = self.patents.rowCount() - 1
-            self.patents.setCurrentCell(r, 2)
-            self.patents.editItem(self.patents.item(r, 2))
+            for no in nos:
+                if (kind or number_kind(no)) == "출원":
+                    self._add_row(self.patents, [format_application(no), "", ""])
+                else:
+                    self._add_row(self.patents, ["", format_registration(no), ""])
+            if nos or not dup:
+                r = self.patents.rowCount() - 1
+                self.patents.setCurrentCell(r, 2)
+                self.patents.editItem(self.patents.item(r, 2))
             self.pat_no.clear()
+            self.pat_status.setText(dup_note)
             return
+        if not nos:
+            self.pat_status.setText(dup_note or "출원번호나 등록번호를 넣으세요.")
+            return
+        self.pat_status.setText(f"조회 중… ({len(nos)}건)")
 
-        def done(p):
-            self._add_row(self.patents, [p.application_number, p.register_number, p.title])
-            note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
-            if p.status and p.status not in ("등록",):
-                note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
-            self.pat_status.setText(note)
-            self.pat_no.clear()
-        self._run(lambda: lookup_patent(no, key or "", kind=kind), done, self.pat_btn)
+        def work():
+            out = []
+            for no in nos:
+                try:
+                    out.append((no, lookup_patent(no, key or "", kind=kind), ""))
+                except LookupError as e:
+                    out.append((no, None, str(e)))
+            return out
+
+        def done(results):
+            notes, failed = [], []
+            for no, p, err in results:
+                if p is None:
+                    failed.append(no)
+                    notes.append(f"{no}: {err}")
+                    continue
+                self._add_row(self.patents, [p.application_number, p.register_number, p.title])
+                note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
+                if p.status and p.status not in ("등록",):
+                    note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
+                notes.append(note)
+            if dup_note:
+                notes.append(dup_note)
+            self.pat_status.setText("\n".join(notes))
+            self.pat_no.setText(" ".join(failed))     # 실패한 번호만 남겨 고쳐서 다시 조회
+            self.pat_no.setFocus()
+
+        def fail(msg):
+            self.pat_status.setText("")
+            QMessageBox.warning(self, "조회하지 못했어요", msg)
+        self._run(work, done, self.pat_btn, fail)
 
     # ---------------------------------------------------------------- 만들기
     def _make(self):

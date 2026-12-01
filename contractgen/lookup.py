@@ -199,18 +199,23 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
             biz.notes.append("국세청에 등록되지 않은 사업자등록번호입니다. 번호를 확인하세요.")
     except (ValueError, KeyError, IndexError):
         biz.notes.append("국세청 상태조회 응답을 읽지 못했습니다.")
-    params = {"serviceKey": skey, "resultType": "json", "numOfRows": "20", "pageNo": "1", "bzno": d}
-    if name_hint:
-        params["corpNm"] = name_hint
-    rows = []
-    try:
+    def outline(hint: str) -> list:
+        params = {"serviceKey": skey, "resultType": "json", "numOfRows": "20", "pageNo": "1", "bzno": d}
+        if hint:
+            params["corpNm"] = hint
         data = json.loads(get(CORP_OUTLINE, params))
         items = ((data.get("response") or {}).get("body") or {}).get("items") or {}
-        rows = items.get("item") or []
-        rows = rows if isinstance(rows, list) else [rows]
+        found = items.get("item") or []
+        found = found if isinstance(found, list) else [found]
+        return [r for r in found if digits(str(r.get("bzno", ""))) == d]
+
+    rows = []
+    try:
+        rows = outline(name_hint)
+        if not rows and name_hint:      # 상호 힌트가 틀리면(예: 앞서 조회한 다른 회사 이름) 번호만으로 다시
+            rows = outline("")
     except (ValueError, AttributeError):
         biz.notes.append("기업기본정보 응답을 읽지 못했습니다.")
-    rows = [r for r in rows if digits(str(r.get("bzno", ""))) == d] or []
     if rows:                    # 같은 법인이 여러 행이면 가장 최근 변경분
         r = max(rows, key=lambda x: str(x.get("fssCorpChgDtm") or x.get("basDt") or ""))
         biz.name = (r.get("corpNm") or "").strip()
