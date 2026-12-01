@@ -8,12 +8,12 @@ from __future__ import annotations
 import datetime as _dt
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget,
-                               QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                               QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .contract import ContractInput, PatentRow, Product, fill_contract, won
@@ -46,11 +46,78 @@ def builtin_templates() -> list[dict]:
 
 
 def templates(lib) -> list[dict]:
-    """쓸 수 있는 계약서 서식 [{name, path, builtin?}]: 기본 서식 + 사용자가 등록한 서식.
-    같은 이름이면 사용자가 등록한 서식이 앞선다. 예전 버전의 '제품 1개/여러 개 양식' 설정은 옮겨 온다."""
+    """쓸 수 있는 계약서 서식 [{name, path, builtin?, stem?}]: 기본 서식 + 사용자가 등록한 서식.
+    기본 서식 이름은 사용자가 바꾼 이름(설정 builtin_names)을 따른다. 같은 이름이면 사용자가 등록한 서식이 앞선다.
+    예전 버전의 '제품 1개/여러 개 양식' 설정은 옮겨 온다."""
+    names = lib.config().get("builtin_names") or {}
+    users = user_templates(lib)
+    built = [dict(t, stem=t["name"], name=names.get(t["name"]) or t["name"]) for t in builtin_templates()]
+    return [t for t in built if t["name"] not in {u["name"] for u in users}] + users
+
+
+def template_aliases(lib) -> dict[str, str]:
+    """엑셀 '서식' 칸에 적을 수 있는 이름 → 파일. 기본 서식은 바꾸기 전 원래 이름(파일 이름)으로도 찾는다."""
+    out = {t["name"]: t["path"] for t in templates(lib)}
+    for t in templates(lib):
+        if t.get("builtin"):
+            out.setdefault(t["stem"], t["path"])
+    return out
+
+
+def rename_template(lib, entry: dict, new_name: str) -> None:
+    """서식 이름 바꾸기. 기본 서식은 설정에 바꾼 이름을 남긴다(비우면 원래 이름). 겹치는 이름이면 ValueError."""
+    new_name = (new_name or "").strip()
+    if entry.get("builtin") and not new_name:
+        new_name = entry["stem"]
+    if not new_name:
+        raise ValueError("서식 이름을 비울 수 없어요.")
+    if new_name == entry["name"]:
+        return
+    if any(t["name"] == new_name for t in templates(lib)):
+        raise ValueError(f"'{new_name}' 이름의 서식이 이미 있어요. 다른 이름을 적어 주세요.")
     cfg = lib.config()
-    return [t for t in builtin_templates() if t["name"] not in {u["name"] for u in user_templates(lib)}] + \
-        user_templates(lib)
+    if entry.get("builtin"):
+        names = dict(cfg.get("builtin_names") or {})
+        if new_name == entry["stem"]:
+            names.pop(entry["stem"], None)
+        else:
+            names[entry["stem"]] = new_name
+        lib.set_config(builtin_names=names)
+        return
+    items = user_templates(lib)
+    for t in items:
+        if t["path"] == entry["path"] and t["name"] == entry["name"]:
+            t["name"] = new_name
+    lib.set_config(contract_templates=items, contract_tpl_single="", contract_tpl_multi="")
+
+
+def rename_template_file(lib, entry: dict, new_file: str) -> str:
+    """직접 등록한 서식의 실제 파일 이름 바꾸기 (같은 폴더, .hwpx 유지). 새 경로를 돌려준다. 안 되면 ValueError."""
+    if entry.get("builtin"):
+        raise ValueError("기본 서식은 프로그램에 들어 있는 파일이라 파일 이름 대신 서식 이름을 바꿔 주세요.")
+    stem = (new_file or "").strip()
+    if stem.lower().endswith(".hwpx"):
+        stem = stem[:-5].rstrip()
+    if not stem or any(c in stem for c in '\\/:*?"<>|'):
+        raise ValueError('파일 이름이 비었거나 쓸 수 없는 글자(\\ / : * ? " < > |)가 있어요.')
+    old = Path(entry["path"])
+    new = old.with_name(stem + ".hwpx")
+    if new == old:
+        return str(old)
+    if not old.exists():
+        raise ValueError(f"{old} 파일이 없어요.")
+    if new.exists():
+        raise ValueError(f"같은 폴더에 '{new.name}' 파일이 이미 있어요.")
+    try:
+        old.rename(new)
+    except OSError as e:
+        raise ValueError(f"파일 이름을 바꾸지 못했어요: {e}") from e
+    items = user_templates(lib)
+    for t in items:
+        if t["path"] == str(old):
+            t["path"] = str(new)
+    lib.set_config(contract_templates=items, contract_tpl_single="", contract_tpl_multi="")
+    return str(new)
 
 
 def user_templates(lib) -> list[dict]:
@@ -91,9 +158,9 @@ def contract_qss() -> str:
                     font-size: 15px; font-weight: 700; }}
     QFrame#ccard QLineEdit, QFrame#ccard QComboBox, QFrame#actionBar QComboBox {{ padding: 6px 10px; }}
     QFrame#actionBar {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 16px; }}
-    QListWidget#tplList {{ background: {BG}; border: none; border-radius: 10px; padding: 4px; }}
-    QListWidget#tplList::item {{ border-radius: 8px; padding: 3px 6px; }}
-    QListWidget#tplList::item:selected {{ background: {BLUE_SOFT}; color: {BLUE}; }}
+    QTableWidget#tplList {{ background: {BG}; border: none; border-radius: 10px; }}
+    QTableWidget#tplList::item {{ padding: 3px 6px; }}
+    QTableWidget#tplList::item:selected {{ background: {BLUE_SOFT}; color: {BLUE}; }}
     QPushButton#small {{ padding: 6px 12px; font-size: 13px; }}
     QTabWidget#contractTabs::pane {{ border: none; background: transparent; }}
     QTabWidget#contractTabs QTabBar::tab {{ background: transparent; color: {SUB}; padding: 8px 16px; margin-right: 4px;
@@ -142,9 +209,19 @@ class ContractDialog(QDialog):
         # 등록한 서식 (모든 탭 공통)
         tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식 ({{상호}} 같은 자리표시를 적으면 어떤 서식이든 채워요)")
         trow = QHBoxLayout()
-        self.tpl_list = QListWidget()
+        # 서식 목록: 칸을 두 번 누르거나 F2 로 이름·파일 이름을 그 자리에서 고친다
+        self.tpl_list = QTableWidget(0, 2)
         self.tpl_list.setObjectName("tplList")
-        self.tpl_list.setFixedHeight(150)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
+        self.tpl_list.setHorizontalHeaderLabels(["서식 이름 (두 번 눌러 고치기)", "파일 이름"])
+        self.tpl_list.verticalHeader().setVisible(False)
+        self.tpl_list.verticalHeader().setDefaultSectionSize(30)
+        self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tpl_list.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tpl_list.setFixedHeight(160)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
+        self.tpl_list.itemChanged.connect(self._template_edited)
         trow.addWidget(self.tpl_list, 1)
         tbtn = QVBoxLayout()
         tbtn.setSpacing(6)
@@ -426,13 +503,28 @@ class ContractDialog(QDialog):
 
     def _refresh_templates(self):
         items = self._templates()
-        self.tpl_list.clear()
+        self._tpl_rows = items
+        self.tpl_list.blockSignals(True)
+        self.tpl_list.setRowCount(0)
         for t in items:
-            ok = Path(t["path"]).exists()
-            it = QListWidgetItem(f"{t['name']}   —   " + ("기본 서식" if t.get("builtin") else Path(t["path"]).name)
-                                 + ("" if ok else "   (파일 없음)"))
-            it.setToolTip(t["path"])
-            self.tpl_list.addItem(it)
+            r = self.tpl_list.rowCount()
+            self.tpl_list.insertRow(r)
+            name = QTableWidgetItem(t["name"])
+            name.setToolTip("두 번 누르거나 F2 를 눌러 이름을 고쳐요. 엑셀 '서식' 칸에 이 이름을 적어요."
+                            + (f"\n기본 서식 원래 이름: {t['stem']} (이름을 비우면 되돌아가요)" if t.get("builtin") else ""))
+            if t.get("builtin"):
+                file_ = QTableWidgetItem(f"기본 서식 · {Path(t['path']).name}")
+                file_.setFlags(file_.flags() & ~Qt.ItemIsEditable)
+                file_.setToolTip("프로그램에 들어 있는 파일이에요. 이름은 왼쪽 '서식 이름'에서 바꿔요.")
+            else:
+                ok = Path(t["path"]).exists()
+                file_ = QTableWidgetItem(Path(t["path"]).stem if ok else f"{Path(t['path']).name} (파일 없음)")
+                if not ok:
+                    file_.setFlags(file_.flags() & ~Qt.ItemIsEditable)
+                file_.setToolTip(t["path"] + ("\n두 번 눌러 실제 파일 이름을 바꿔요 (.hwpx 는 그대로)" if ok else ""))
+            self.tpl_list.setItem(r, 0, name)
+            self.tpl_list.setItem(r, 1, file_)
+        self.tpl_list.blockSignals(False)
         names = [t["name"] for t in items]
         for combo in (getattr(self, "tpl_pick", None), getattr(self, "batch_default", None)):
             if combo is None:
@@ -443,19 +535,57 @@ class ContractDialog(QDialog):
             if cur in names:
                 combo.setCurrentText(cur)
         if not items:
-            self.tpl_list.addItem("서식이 없어요. [서식 추가…]로 계약서 서식(HWPX)을 등록하세요.")
+            self.tpl_list.setRowCount(1)
+            empty = QTableWidgetItem("서식이 없어요. [서식 추가…]로 계약서 서식(HWPX)을 등록하세요.")
+            empty.setFlags(Qt.ItemIsEnabled)
+            self.tpl_list.setItem(0, 0, empty)
+            self._tpl_rows = []
+
+    def _template_edited(self, item):
+        """목록에서 이름(0번 칸)·파일 이름(1번 칸)을 고쳤을 때."""
+        r = item.row()
+        if not (0 <= r < len(getattr(self, "_tpl_rows", []))):
+            return
+        entry = self._tpl_rows[r]
+        try:
+            if item.column() == 0:
+                rename_template(self.lib, entry, item.text())
+            else:
+                rename_template_file(self.lib, entry, item.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "바꾸지 못했어요", str(e))
+        col = item.column()
+
+        def redraw():                                  # 고치던 칸의 처리가 끝난 뒤 다시 그린다
+            self._refresh_templates()
+            self.tpl_list.setCurrentCell(r, col)
+        QTimer.singleShot(0, redraw)
 
     def _add_template(self):
         files, _ = QFileDialog.getOpenFileNames(self, "계약서 서식 고르기", str(Path.home()), "한글 문서 (*.hwpx)")
+        if not files:
+            return
         items = self._user_templates()
+        taken = {t["name"] for t in self._templates()}
+        added = []
         for f in files:
-            name, ok = QInputDialog.getText(self, "서식 이름", "엑셀 '서식' 칸에 적을 이름:", text=template_name(f))
-            if not ok or not name.strip():
+            if any(t["path"] == f for t in items):
                 continue
-            name = name.strip()
-            items = [t for t in items if t["name"] != name] + [{"name": name, "path": f}]
-            self._check_template(f, name)
+            base = name = template_name(f)
+            n = 2
+            while name in taken:                       # 겹치면 '이름 (2)'
+                name, n = f"{base} ({n})", n + 1
+            taken.add(name)
+            items.append({"name": name, "path": f})
+            added.append((f, name))
         self._save_templates(items)
+        for f, name in added:
+            self._check_template(f, name)
+        if added:                                      # 추가한 서식 이름을 바로 고칠 수 있게
+            r = next((i for i, t in enumerate(self._tpl_rows) if t["path"] == added[-1][0]), None)
+            if r is not None:
+                self.tpl_list.setCurrentCell(r, 0)
+                self.tpl_list.editItem(self.tpl_list.item(r, 0))
 
     def _check_template(self, path: str, name: str):
         """새 서식을 예시 값으로 채워 보고, 어떤 방식으로 채워지는지·못 채우는 자리를 알려 준다."""
@@ -508,20 +638,19 @@ class ContractDialog(QDialog):
         if not (0 <= r < len(allt)):
             return None
         if allt[r].get("builtin"):
-            QMessageBox.information(self, "기본 서식", "기본 서식은 바꾸거나 뺄 수 없어요. 같은 이름으로 서식을 추가하면 그 서식이 대신 쓰여요.")
+            QMessageBox.information(self, "기본 서식", "기본 서식은 목록에서 뺄 수 없어요. 이름은 두 번 눌러 바꿀 수 있어요.")
             return None
         users = self._user_templates()
         return next((i for i, t in enumerate(users) if t["path"] == allt[r]["path"] and t["name"] == allt[r]["name"]), None)
 
     def _rename_template(self):
-        r = self._selected_user_index()
-        items = self._user_templates()
-        if r is None:
+        """고른 서식의 이름 칸을 그 자리에서 고치게 연다 (기본 서식도)."""
+        r = self.tpl_list.currentRow()
+        if not (0 <= r < len(getattr(self, "_tpl_rows", []))):
+            QMessageBox.information(self, "서식을 골라 주세요", "이름을 바꿀 서식을 목록에서 먼저 눌러 주세요.")
             return
-        name, ok = QInputDialog.getText(self, "서식 이름 바꾸기", "새 이름:", text=items[r]["name"])
-        if ok and name.strip():
-            items[r]["name"] = name.strip()
-            self._save_templates(items)
+        self.tpl_list.setCurrentCell(r, 0)
+        self.tpl_list.editItem(self.tpl_list.item(r, 0))
 
     def _remove_template(self):
         r = self._selected_user_index()
@@ -531,7 +660,7 @@ class ContractDialog(QDialog):
             self._save_templates(items)
 
     def _template_path(self, name: str) -> str:
-        return next((t["path"] for t in self._templates() if t["name"] == name), "")
+        return template_aliases(self.lib).get(name, "")
 
     # ---------------------------------------------------------------- 엑셀로 여러 건
     def _build_batch(self) -> QWidget:
@@ -631,7 +760,7 @@ class ContractDialog(QDialog):
         out = QFileDialog.getExistingDirectory(self, "계약서를 저장할 폴더", self.lib.config().get("save_dir") or str(Path.home()))
         if not out:
             return
-        tpls = {x["name"]: x["path"] for x in self._templates()}
+        tpls = template_aliases(self.lib)
         default = self.batch_default.currentText()
         kipris = get_secret(self.lib, "kipris") if self.batch_lookup.isChecked() else ""
         datak = get_secret(self.lib, "datagokr") if self.batch_lookup.isChecked() else ""

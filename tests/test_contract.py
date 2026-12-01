@@ -386,3 +386,36 @@ def test_user_template_placeholders(tmp_path):
     assert verify(out) == []
     assert template_report(str(tpl), data)[0] == "자리표시"
     assert template_report(FORMS["many"], data) == ("자리표시", [])       # 기본 서식도 자리표시 서식
+
+
+def test_rename_templates(tmp_path):
+    """서식 이름 바꾸기: 기본 서식은 바꾼 이름을 설정에 남기고(원래 이름으로도 찾음), 직접 등록한 서식은 실제 파일 이름도 바꾼다."""
+    import shutil
+    from contractgen.contract_gui import builtin_templates, rename_template, rename_template_file, template_aliases, \
+        templates
+    built = builtin_templates()
+    if not built:
+        pytest.skip("기본 계약서 서식이 없음")
+    lib = Library(tmp_path / "lib")
+    first = templates(lib)[0]
+    rename_template(lib, first, "  우리 기관 서식  ")
+    assert templates(lib)[0]["name"] == "우리 기관 서식" and templates(lib)[0]["builtin"]
+    assert template_aliases(lib)[first["stem"]] == first["path"]            # 예전 엑셀의 원래 이름도 된다
+    with pytest.raises(ValueError):
+        rename_template(lib, templates(lib)[1], "우리 기관 서식")              # 겹치는 이름
+    rename_template(lib, templates(lib)[0], "")                              # 비우면 원래 이름
+    assert templates(lib)[0]["name"] == first["stem"]
+
+    src = tmp_path / "내 서식.hwpx"
+    shutil.copy(built[0]["path"], src)
+    lib.set_config(contract_templates=[{"name": "내 서식", "path": str(src)}])
+    mine = templates(lib)[-1]
+    rename_template(lib, mine, "새 이름")
+    mine = templates(lib)[-1]
+    new = rename_template_file(lib, mine, "바꾼 파일.hwpx")
+    assert Path(new).name == "바꾼 파일.hwpx" and Path(new).exists() and not src.exists()
+    assert templates(lib)[-1] == {"name": "새 이름", "path": new}
+    with pytest.raises(ValueError):
+        rename_template_file(lib, templates(lib)[-1], "a/b")
+    with pytest.raises(ValueError):
+        rename_template_file(lib, templates(lib)[0], "x")                    # 기본 서식 파일은 그대로
