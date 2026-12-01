@@ -209,6 +209,11 @@ class ContractDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(self.bizno, 1)
         row.addWidget(self.biz_btn)
+        self.biz_reset = QPushButton("초기화")
+        self.biz_reset.setObjectName("soft")
+        self.biz_reset.setToolTip("사업자등록번호·상호·대표자·주소를 비워요")
+        self.biz_reset.clicked.connect(self._reset_business)
+        row.addWidget(self.biz_reset)
         grid.addLayout(row, 0, 1)
         grid.addWidget(label("상호", "field"), 1, 0)
         grid.addWidget(self.company, 1, 1)
@@ -237,6 +242,11 @@ class ContractDialog(QDialog):
         prow.addWidget(self.pat_no, 1)
         prow.addWidget(self.pat_kind)
         prow.addWidget(self.pat_btn)
+        self.pat_reset = QPushButton("초기화")
+        self.pat_reset.setObjectName("soft")
+        self.pat_reset.setToolTip("입력한 번호와 계약 특허 표를 모두 비워요")
+        self.pat_reset.clicked.connect(self._reset_patents)
+        prow.addWidget(self.pat_reset)
         l2.addLayout(prow)
         self.patents = self._table(PATENT_COLS, [150, 120])
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
@@ -710,16 +720,35 @@ class ContractDialog(QDialog):
 
     def _lookup_business(self):
         key = get_secret(self.lib, "datagokr")
-        no, hint = self.bizno.text(), self.company.text().strip()
+        no = self.bizno.text()
+        # 상호 칸 값은 힌트로 보내지 않는다: 앞서 조회한 다른 회사 이름이 남아 있으면 새 번호가 조회되지 않았다
+        self.biz_status.setText("조회 중…")
 
         def done(biz):
             self.bizno.setText(biz.bizno)
             for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
-                if v:
-                    ed.setText(v)
+                ed.setText(v)               # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + biz.notes
             self.biz_status.setText(" · ".join(msg))
-        self._run(lambda: lookup_business(no, key or "", hint), done, self.biz_btn)
+
+        def fail(msg):
+            self.biz_status.setText("")
+            QMessageBox.warning(self, "조회하지 못했어요", msg)
+        self._run(lambda: lookup_business(no, key or ""), done, self.biz_btn, fail)
+
+    def _reset_business(self):
+        for ed in (self.bizno, self.company, self.ceo, self.address):
+            ed.clear()
+        self.ceo_title.setCurrentIndex(0)
+        self._apply_key_state()                 # 안내 문구를 처음 상태로
+        self.bizno.setFocus()
+
+    def _reset_patents(self):
+        self.pat_no.clear()
+        self.pat_kind.setCurrentIndex(0)
+        self.patents.setRowCount(0)
+        self._apply_key_state()
+        self.pat_no.setFocus()
 
     def _lookup_patent(self):
         key = get_secret(self.lib, "kipris")

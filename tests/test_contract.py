@@ -323,3 +323,19 @@ def test_contract_special_terms(tmp_path):
            "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회"]
     assert len(row) == len(COLUMNS)
     assert parse_rows([COLUMNS, row])[0].data.special == "기술지도 1회"
+
+
+def test_business_lookup_ignores_stale_name_hint():
+    """상호 칸에 앞서 조회한 다른 회사 이름이 남아 있어도 새 번호로 조회된다."""
+    import json
+    from contractgen.lookup import lookup_business
+
+    def post(url, params, body):
+        return json.dumps({"data": [{"b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+
+    def get(url, params):
+        rows = [] if params.get("corpNm") else [{"bzno": "2222222222", "corpNm": "주식회사 둘째", "enpRprFnm": "이대표",
+                                                   "enpBsadr": "서울시"}]
+        return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
+    b = lookup_business("222-22-22222", "KEY", "주식회사 첫째", get=get, post=post)
+    assert b.name == "주식회사 둘째" and b.ceo == "이대표"
