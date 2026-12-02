@@ -208,39 +208,31 @@ class ContractDialog(QDialog):
         head.addWidget(keys, 0, Qt.AlignTop)
         outer.addLayout(head)
 
-        # 등록한 서식 (모든 탭 공통)
-        tcard, tl = self._card("서식", "계약서 서식 (HWPX)")
-        # 서식 관리는 가끔 쓰므로 접어 두고 한 줄 요약만 보인다 — 입력 칸이 한 화면에 더 들어오게
-        self.tpl_summary = label("", "faint")
-        self.tpl_toggle = QPushButton()
-        self.tpl_toggle.setObjectName("small")
-        self.tpl_toggle.clicked.connect(lambda: self._show_templates(not self.tpl_body.isVisible()))
-        thead = tl.itemAt(0).layout()
-        thead.insertWidget(thead.count() - 1, self.tpl_summary, 1)
-        thead.addWidget(self.tpl_toggle)
-        self.tpl_body = QWidget()
-        tbody = QVBoxLayout(self.tpl_body)
-        tbody.setContentsMargins(0, 4, 0, 0)
-        tbody.setSpacing(8)
-        tbody.addWidget(label("기본 서식 4종 + 직접 등록한 서식. 서식에 {{상호}} 같은 자리표시를 적으면 어떤 서식이든 채워요. "
-                              "이름·파일 이름은 칸을 두 번 눌러 고쳐요.", "faint", wrap=True))
+        # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
+        tcard, tl = self._card("서식", "계약서 서식 (HWPX)",
+                               "칸을 두 번 눌러 이름·파일 이름을 고쳐요 · {{상호}} 같은 자리표시로 어떤 서식이든 채워요")
+        self.unify = QCheckBox("글꼴·크기·여백 하나로 맞추기")
+        self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
+        self.unify.setChecked(cfg.get("contract_unify", True))
+        self.unify.toggled.connect(lambda v: self.lib.set_config(contract_unify=v))
+        tl.itemAt(0).layout().addWidget(self.unify)
         trow = QHBoxLayout()
         # 서식 목록: 칸을 두 번 누르거나 F2 로 이름·파일 이름을 그 자리에서 고친다
         self.tpl_list = QTableWidget(0, 2)
         self.tpl_list.setObjectName("tplList")
         self.tpl_list.setHorizontalHeaderLabels(["서식 이름", "파일 이름"])
         self.tpl_list.verticalHeader().setVisible(False)
-        self.tpl_list.verticalHeader().setDefaultSectionSize(30)
+        self.tpl_list.verticalHeader().setDefaultSectionSize(28)
         self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tpl_list.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tpl_list.setFixedHeight(160)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
+        self.tpl_list.setFixedHeight(152)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
         self.tpl_list.itemChanged.connect(self._template_edited)
         trow.addWidget(self.tpl_list, 1)
         tbtn = QVBoxLayout()
-        tbtn.setSpacing(6)
+        tbtn.setSpacing(4)
         for text, fn in (("서식 추가…", self._add_template), ("이름 바꾸기", self._rename_template),
                          ("목록에서 빼기", self._remove_template), ("자리표시 안내", self._placeholder_help)):
             b_ = QPushButton(text)
@@ -249,12 +241,7 @@ class ContractDialog(QDialog):
             tbtn.addWidget(b_)
         tbtn.addStretch(1)
         trow.addLayout(tbtn)
-        tbody.addLayout(trow)
-        self.unify = QCheckBox("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞추기 (함초롬바탕, 본문 10pt, 제목 17pt)")
-        self.unify.setChecked(cfg.get("contract_unify", True))
-        self.unify.toggled.connect(lambda v: self.lib.set_config(contract_unify=v))
-        tbody.addWidget(self.unify)
-        tl.addWidget(self.tpl_body)
+        tl.addLayout(trow)
         outer.addWidget(tcard)
 
         self.tabs = QTabWidget()
@@ -426,7 +413,6 @@ class ContractDialog(QDialog):
         self.make_btn = make
         single_lay.addWidget(bar)
         self._refresh_templates()
-        self._show_templates(bool(cfg.get("contract_tpl_open", False)))
         self._apply_key_state()
         self._recalc()
 
@@ -505,8 +491,11 @@ class ContractDialog(QDialog):
         any_key = has_biz or has_pat
         self.batch_lookup.setEnabled(any_key)
         self.batch_lookup.setChecked(any_key)
-        self.batch_lookup.setText("비어 있는 발명의 명칭·등록번호·상호·대표자·주소는 조회해서 채우기" if any_key else
-                                  "인증키가 없어 엑셀에 적은 값만 써요 (빈 칸은 '확인할 점'으로 알려 드려요)")
+        self.batch_lookup.setText("빈 칸은 조회해서 채우기" if any_key else "조회 안 함 (인증키 없음)")
+        self.batch_lookup.setToolTip("엑셀에 비어 있는 발명의 명칭·등록번호·상호·대표자·주소를 KIPRIS·공공데이터포털로 채워요" if any_key
+                                     else "인증키가 없어 엑셀에 적은 값만 써요. 빈 칸은 '확인할 점'으로 알려 드려요.")
+        if hasattr(self, "batch_table"):
+            self._show_batch()
 
     def _edit_keys(self):
         if KeyDialog(self.lib, self).exec():
@@ -523,18 +512,8 @@ class ContractDialog(QDialog):
         self.lib.set_config(contract_templates=items, contract_tpl_single="", contract_tpl_multi="")
         self._refresh_templates()
 
-    def _show_templates(self, show: bool):
-        self.tpl_body.setVisible(show)
-        self.tpl_summary.setVisible(not show)
-        self.tpl_toggle.setText("접기 ▴" if show else "서식 관리 ▾")
-        self.lib.set_config(contract_tpl_open=show)
-
     def _refresh_templates(self):
         items = self._templates()
-        if hasattr(self, "tpl_summary"):
-            n_user = sum(1 for t in items if not t.get("builtin"))
-            self.tpl_summary.setText(f"기본 서식 {len(items) - n_user}개" + (f" · 직접 등록 {n_user}개" if n_user else "")
-                                     + " — 서식 추가·이름 바꾸기는 [서식 관리]에서")
         self._tpl_rows = items
         self.tpl_list.blockSignals(True)
         self.tpl_list.setRowCount(0)
@@ -611,7 +590,6 @@ class ContractDialog(QDialog):
             items.append({"name": name, "path": f})
             added.append((f, name))
         self._save_templates(items)
-        self._show_templates(True)
         for f, name in added:
             self._check_template(f, name)
         if added:                                      # 추가한 서식 이름을 바로 고칠 수 있게
@@ -700,55 +678,98 @@ class ContractDialog(QDialog):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 10, 0, 0)
-        lay.setSpacing(12)
-        c1, l1 = self._card("1", "엑셀 준비", "한 줄에 제품 하나, 같은 계약번호 줄은 한 계약서")
+        lay.setSpacing(10)
+        # 엑셀 고르기 + 계약 목록을 한 카드에 — 목록이 세로 공간을 더 받게
+        c2, l2 = self._card("1", "엑셀 계약 목록", "한 줄에 제품 하나, 같은 계약번호 줄은 한 계약서 · "
+                                                   "'서식' 칸이 비면 아래 '기본 서식'으로 만들어요")
         row = QHBoxLayout()
         get = QPushButton("엑셀 양식 내려받기…")
+        get.setObjectName("small")
         get.clicked.connect(self._save_xlsx_template)
         pick = QPushButton("작성한 엑셀 고르기…")
         pick.setObjectName("soft")
         pick.clicked.connect(self._load_xlsx)
+        self.batch_reload = QPushButton("다시 읽기")
+        self.batch_reload.setObjectName("small")
+        self.batch_reload.setToolTip("엑셀을 고쳐 저장한 뒤 누르면 같은 파일을 다시 읽어요")
+        self.batch_reload.setEnabled(False)
+        self.batch_reload.clicked.connect(lambda: self._load_xlsx(self._batch_path))
+        self.batch_file = self._label("", "faint")
         row.addWidget(get)
         row.addWidget(pick)
-        self.batch_file = self._label("", "faint")
         row.addWidget(self.batch_file, 1)
-        l1.addLayout(row)
-        lay.addWidget(c1)
-        c2, l2 = self._card("2", "계약 목록 확인", "'서식' 칸이 빈 계약은 아래 기본 서식으로 만들어요")
-        self.batch_table = QTableWidget(0, 7)
-        self.batch_table.setHorizontalHeaderLabels(["계약번호", "상호", "서식", "특허", "제품", "총예정실시료", "확인할 점"])
+        row.addWidget(self.batch_reload)
+        l2.addLayout(row)
+        self.batch_summary = self._label("", "field")
+        l2.itemAt(0).layout().addWidget(self.batch_summary)
+        self.batch_table = QTableWidget(0, 8)
+        self.batch_table.setHorizontalHeaderLabels(["상태", "계약번호", "상호", "서식", "특허", "제품", "총예정실시료", "확인할 점"])
         self.batch_table.verticalHeader().setVisible(False)
         self.batch_table.verticalHeader().setDefaultSectionSize(TABLE_ROW)
         self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.batch_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
-        for i, wd in enumerate([90, 160, 160, 44, 44, 130]):
+        self.batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.batch_table.setWordWrap(False)              # 긴 글은 … 로 줄이고 툴팁에 전체
+        bh = self.batch_table.horizontalHeader()
+        for i in (0, 1, 4, 5, 6):
+            bh.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        for i, wd in ((2, 170), (3, 170)):
             self.batch_table.setColumnWidth(i, wd)
+        bh.setSectionResizeMode(7, QHeaderView.Stretch)
+        self.batch_empty = self._label("엑셀을 고르면 여기에 계약 목록이 나와요. 처음이면 [엑셀 양식 내려받기…]로 양식을 받아 적으세요.",
+                                       "faint", wrap=True)
+        self.batch_empty.setAlignment(Qt.AlignCenter)
+        l2.addWidget(self.batch_empty, 1)
         l2.addWidget(self.batch_table, 1)
         lay.addWidget(c2, 1)
-        c3, l3 = self._card("3", "만들기")
-        opt = QHBoxLayout()
-        opt.addWidget(self._label("기본 서식", "field"))
+
+        # 아래 고정 줄: 기본 서식·옵션·진행·모두 만들기 (한 건 만들기 탭과 같은 자리)
+        bar = QFrame()
+        bar.setObjectName("actionBar")
+        b = QVBoxLayout(bar)
+        b.setContentsMargins(16, 10, 10, 10)
+        b.setSpacing(6)
+        top = QHBoxLayout()
+        top.addWidget(self._label("기본 서식", "field"))
         self.batch_default = QComboBox()
-        opt.addWidget(self.batch_default, 1)
-        l3.addLayout(opt)
-        self.batch_lookup = QCheckBox("비어 있는 발명의 명칭·등록번호·상호·대표자·주소는 조회해서 채우기")
+        self.batch_default.setMinimumWidth(320)
+        top.addWidget(self.batch_default)
+        top.addStretch(1)
+        self.batch_lookup = QCheckBox("빈 칸은 조회해서 채우기")
         self.batch_lookup.setChecked(True)
-        l3.addWidget(self.batch_lookup)
+        top.addWidget(self.batch_lookup)
         self.batch_pdf = self._pdf_box(self.lib.config())
-        l3.addWidget(self.batch_pdf)
-        self.batch_bar = QProgressBar()
-        self.batch_bar.hide()
-        l3.addWidget(self.batch_bar)
-        go = QHBoxLayout()
-        go.addStretch(1)
+        top.addWidget(self.batch_pdf)
+        self.batch_open = QPushButton("결과 폴더 열기")
+        self.batch_open.hide()
+        self.batch_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._batch_out)))
+        top.addWidget(self.batch_open)
         self.batch_go = QPushButton("모두 만들기")
         self.batch_go.setObjectName("primary")
         self.batch_go.setEnabled(False)
         self.batch_go.clicked.connect(self._run_batch)
-        go.addWidget(self.batch_go)
-        l3.addLayout(go)
-        lay.addWidget(c3)
+        top.addWidget(self.batch_go)
+        b.addLayout(top)
+        prog = QHBoxLayout()
+        self.batch_bar = QProgressBar()
+        self.batch_bar.setTextVisible(False)
+        self.batch_bar.setFixedHeight(8)
+        self.batch_now = self._label("", "faint")
+        prog.addWidget(self.batch_bar, 1)
+        prog.addWidget(self.batch_now)
+        b.addLayout(prog)
+        self.batch_bar.hide()
+        self.batch_now.hide()
+        lay.addWidget(bar)
         self.batch_items = []
+        self._batch_path = ""
+        self._batch_base = []
+        self._batch_ran = False
+        self._batch_out = ""
+        self._batch_progress = None
+        self.batch_timer = QTimer(self)
+        self.batch_timer.setInterval(150)
+        self.batch_timer.timeout.connect(self._batch_tick)
+        self._show_batch()
         return w
 
     def _save_xlsx_template(self):
@@ -758,8 +779,10 @@ class ContractDialog(QDialog):
             Path(path).write_bytes(template_xlsx([t["name"] for t in self._templates()]))
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
-    def _load_xlsx(self):
-        path, _ = QFileDialog.getOpenFileName(self, "작성한 엑셀 고르기", str(Path.home()), "엑셀 (*.xlsx)")
+    def _load_xlsx(self, path: str = ""):
+        if not path:
+            start = str(Path(self._batch_path).parent) if self._batch_path else str(Path.home())
+            path, _ = QFileDialog.getOpenFileName(self, "작성한 엑셀 고르기", start, "엑셀 (*.xlsx)")
         if not path:
             return
         try:
@@ -767,27 +790,79 @@ class ContractDialog(QDialog):
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "엑셀을 읽지 못했어요", str(e))
             return
+        self._batch_path = path
+        self._batch_base = [list(it.notes) for it in self.batch_items]
+        self._batch_ran = False
+        self.batch_reload.setEnabled(True)
         self.batch_file.setText(f"{Path(path).name} — 계약 {len(self.batch_items)}건")
+        self.batch_file.setToolTip(path)
+        self.batch_open.hide()
         self._show_batch()
         self.batch_go.setEnabled(bool(self.batch_items))
 
+    def _batch_notes(self, it) -> list[str]:
+        names = set(template_aliases(self.lib))
+        notes = list(it.notes)
+        if it.template and it.template not in names and not any(it.template in n for n in notes):
+            notes.append(f"등록하지 않은 서식 '{it.template}'")
+        if not it.output:
+            notes += [p for p in it.data.problems() if p not in notes and
+                      ("출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked())]
+        return notes
+
     def _show_batch(self):
+        from PySide6.QtGui import QBrush, QColor
+        from .ui import GREEN, WARN
         t = self.batch_table
         t.setRowCount(0)
-        names = {x["name"] for x in self._templates()}
+        ready = check = made = failed = 0
         for it in self.batch_items:
             r = t.rowCount()
             t.insertRow(r)
-            notes = list(it.notes)
-            if it.template and it.template not in names:
-                notes.append(f"등록하지 않은 서식 '{it.template}'")
-            if not it.output:
-                notes += [p for p in it.data.problems() if "출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked()]
-            status = ("만듦: " + it.output) if it.output else ""
-            for c, v in enumerate([it.key, it.data.company, it.template or "(기본 서식)", str(len(it.data.patents)),
-                                   str(len(it.data.products)), f"{it.data.total_royalty:,}원",
-                                   " / ".join(x for x in [status] + notes if x)]):
-                t.setItem(r, c, QTableWidgetItem(v))
+            notes = self._batch_notes(it)
+            if it.ok:
+                state, color = "✔ 만듦", GREEN
+                made += 1
+            elif self._batch_ran:
+                state, color = "✖ 못 만듦", WARN
+                failed += 1
+            elif notes:
+                state, color = "! 확인 필요", WARN
+                check += 1
+            else:
+                state, color = "준비됨", GREEN
+                ready += 1
+            vals = [state, it.key, it.data.company, it.template or "(기본 서식)", str(len(it.data.patents)),
+                    str(len(it.data.products)), f"{it.data.total_royalty:,}원",
+                    " / ".join(x for x in ([f"파일: {it.output}"] if it.output else []) + notes if x)]
+            for c, v in enumerate(vals):
+                cell = QTableWidgetItem(v)
+                if c == 0:
+                    cell.setForeground(QBrush(QColor(color)))
+                if c in (2, 3):
+                    cell.setToolTip(v)
+                if c == 7 and notes:
+                    cell.setToolTip("\n".join(([f"파일: {it.output}"] if it.output else []) + notes))
+                    cell.setForeground(QBrush(QColor(WARN)))
+                if c == 1 and it.rows:
+                    cell.setToolTip(f"엑셀 {', '.join(map(str, it.rows))}번째 줄")
+                t.setItem(r, c, cell)
+        has = bool(self.batch_items)
+        t.setVisible(has)
+        self.batch_empty.setVisible(not has)
+        parts = [f"계약 {len(self.batch_items)}건"] if has else []
+        for n, label_ in ((made, "만듦"), (failed, "못 만듦"), (ready, "준비됨"), (check, "확인 필요")):
+            if n:
+                parts.append(f"{label_} {n}")
+        self.batch_summary.setText(" · ".join(parts))
+
+    def _batch_tick(self):
+        p = self._batch_progress
+        if p:
+            k, n, key = p
+            self.batch_bar.setRange(0, n)
+            self.batch_bar.setValue(k)
+            self.batch_now.setText(f"{k + 1}/{n} · {key} 만드는 중…")
 
     def _run_batch(self):
         out = QFileDialog.getExistingDirectory(self, "계약서를 저장할 폴더", self.lib.config().get("save_dir") or str(Path.home()))
@@ -798,16 +873,37 @@ class ContractDialog(QDialog):
         kipris = get_secret(self.lib, "kipris") if self.batch_lookup.isChecked() else ""
         datak = get_secret(self.lib, "datagokr") if self.batch_lookup.isChecked() else ""
         items, unify = self.batch_items, self.unify.isChecked()
+        for it, base in zip(items, self._batch_base):   # 다시 만들 때 앞 결과는 지우고 엑셀을 읽었을 때로
+            it.output, it.ok, it.notes = "", False, list(base)
         self.batch_bar.setRange(0, 0)              # 진행 중 표시 (작업은 뒤에서)
         self.batch_bar.show()
+        self.batch_now.setText("준비 중…")
+        self.batch_now.show()
         self.batch_go.setEnabled(False)
+        self.batch_reload.setEnabled(False)
+        self.batch_open.hide()
+        self._batch_out = out
+        self._batch_progress = None
+        self.batch_timer.start()
         pdf = self.batch_pdf.isChecked()
-        w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify, pdf=pdf))
+
+        def progress(k, n, key):                   # 작업 스레드에서 부른다 — 값만 남기고 화면은 타이머가 그린다
+            self._batch_progress = (k, n, key)
+        w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify,
+                                           progress=progress, pdf=pdf))
         self.workers.append(w)
 
-        def done(report):
+        def finish_ui():
+            self.batch_timer.stop()
             self.batch_bar.hide()
+            self.batch_now.hide()
             self.batch_go.setEnabled(True)
+            self.batch_reload.setEnabled(bool(self._batch_path))
+
+        def done(report):
+            self._batch_ran = True
+            finish_ui()
+            self.batch_open.show()
             self._show_batch()
             made = sum(1 for i in items if i.ok)
             extra = f" (PDF {sum(1 for i in items if '.pdf' in i.output)}건)" if pdf else ""
@@ -816,8 +912,7 @@ class ContractDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(out))
 
         def fail(msg):
-            self.batch_bar.hide()
-            self.batch_go.setEnabled(True)
+            finish_ui()
             QMessageBox.warning(self, "만들지 못했어요", msg)
         w.done.connect(done)
         w.failed.connect(fail)
