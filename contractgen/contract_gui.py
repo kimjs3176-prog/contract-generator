@@ -22,7 +22,9 @@ from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
 from .verify import verify
 
-PRODUCT_COLS = ["실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "예정 실시료"]
+PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가(원)", "점유율%", "기본율%", "국가지분%", "예정 실시료"]
+PRODUCT_TIPS = ["실시제품명", "총판매예정수량", "수량 단위 (개·병·kg …)", "제품판매단가 (원/단위)", "점유율 (%)", "기본율 (%)",
+                "국가지분율 (%)", "예정 실시료 = 수량 × 단가 × 점유율 × 기본율 × 국가지분율 (자동 계산)"]
 PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭"]
 TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
 
@@ -207,12 +209,26 @@ class ContractDialog(QDialog):
         outer.addLayout(head)
 
         # 등록한 서식 (모든 탭 공통)
-        tcard, tl = self._card("서식", "계약서 서식 (HWPX)", "기본 서식 4종 + 직접 등록한 서식 ({{상호}} 같은 자리표시를 적으면 어떤 서식이든 채워요)")
+        tcard, tl = self._card("서식", "계약서 서식 (HWPX)")
+        # 서식 관리는 가끔 쓰므로 접어 두고 한 줄 요약만 보인다 — 입력 칸이 한 화면에 더 들어오게
+        self.tpl_summary = label("", "faint")
+        self.tpl_toggle = QPushButton()
+        self.tpl_toggle.setObjectName("small")
+        self.tpl_toggle.clicked.connect(lambda: self._show_templates(not self.tpl_body.isVisible()))
+        thead = tl.itemAt(0).layout()
+        thead.insertWidget(thead.count() - 1, self.tpl_summary, 1)
+        thead.addWidget(self.tpl_toggle)
+        self.tpl_body = QWidget()
+        tbody = QVBoxLayout(self.tpl_body)
+        tbody.setContentsMargins(0, 4, 0, 0)
+        tbody.setSpacing(8)
+        tbody.addWidget(label("기본 서식 4종 + 직접 등록한 서식. 서식에 {{상호}} 같은 자리표시를 적으면 어떤 서식이든 채워요. "
+                              "이름·파일 이름은 칸을 두 번 눌러 고쳐요.", "faint", wrap=True))
         trow = QHBoxLayout()
         # 서식 목록: 칸을 두 번 누르거나 F2 로 이름·파일 이름을 그 자리에서 고친다
         self.tpl_list = QTableWidget(0, 2)
         self.tpl_list.setObjectName("tplList")
-        self.tpl_list.setHorizontalHeaderLabels(["서식 이름 (두 번 눌러 고치기)", "파일 이름"])
+        self.tpl_list.setHorizontalHeaderLabels(["서식 이름", "파일 이름"])
         self.tpl_list.verticalHeader().setVisible(False)
         self.tpl_list.verticalHeader().setDefaultSectionSize(30)
         self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -233,11 +249,12 @@ class ContractDialog(QDialog):
             tbtn.addWidget(b_)
         tbtn.addStretch(1)
         trow.addLayout(tbtn)
-        tl.addLayout(trow)
+        tbody.addLayout(trow)
         self.unify = QCheckBox("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞추기 (함초롬바탕, 본문 10pt, 제목 17pt)")
         self.unify.setChecked(cfg.get("contract_unify", True))
         self.unify.toggled.connect(lambda v: self.lib.set_config(contract_unify=v))
-        tl.addWidget(self.unify)
+        tbody.addWidget(self.unify)
+        tl.addWidget(self.tpl_body)
         outer.addWidget(tcard)
 
         self.tabs = QTabWidget()
@@ -313,7 +330,7 @@ class ContractDialog(QDialog):
         c2, l2 = self._card("2", "계약 특허", "제1조 — 특허가 여럿이면 줄을 더하세요")
         prow = QHBoxLayout()
         self.pat_no = QLineEdit()
-        self.pat_no.setPlaceholderText("출원번호 10-2020-0123456 또는 등록번호 10-2345678")
+        self.pat_no.setPlaceholderText("출원번호 또는 등록번호")
         self.pat_kind = QComboBox()
         self.pat_kind.addItems(["번호 꼴로 판단", "출원번호", "등록번호"])
         self.pat_btn = QPushButton("조회해서 추가")
@@ -353,7 +370,9 @@ class ContractDialog(QDialog):
         drow.addWidget(self.years)
         drow.addWidget(self.period, 1)
         l3.addLayout(drow)
-        self.products = self._table(PRODUCT_COLS, [160, 100, 50, 110, 70, 70, 90])
+        self.products = self._table(PRODUCT_COLS, [], fit=True)
+        for i, tip in enumerate(PRODUCT_TIPS):
+            self.products.horizontalHeaderItem(i).setToolTip(tip)
         self.products.itemChanged.connect(lambda *_: self._recalc())
         l3.addWidget(self.products, 1)
         l3.addLayout(self._row_buttons(self.products, lambda: self._add_row(
@@ -407,6 +426,7 @@ class ContractDialog(QDialog):
         self.make_btn = make
         single_lay.addWidget(bar)
         self._refresh_templates()
+        self._show_templates(bool(cfg.get("contract_tpl_open", False)))
         self._apply_key_state()
         self._recalc()
 
@@ -472,12 +492,14 @@ class ContractDialog(QDialog):
         has_biz = bool(get_secret(self.lib, "datagokr"))
         has_pat = bool(get_secret(self.lib, "kipris"))
         self.biz_btn.setVisible(has_biz)
+        self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요" if has_biz else "000-00-00000")
         self.biz_status.setText("" if has_biz else
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
                                 "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
         self.pat_btn.setText("조회해서 추가" if has_pat else "추가")
-        self.pat_no.setPlaceholderText("출원번호 10-2020-0123456 또는 등록번호 10-2345678"
-                                       + ("" if has_pat else " — 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요"))
+        self.pat_no.setPlaceholderText("출원번호 또는 등록번호")
+        self.pat_no.setToolTip("예) 출원번호 10-2020-0123456, 등록번호 10-2345678. 여러 건은 쉼표·띄어쓰기로 나눠 한꺼번에 넣고 "
+                               "Enter 를 누르세요." + ("" if has_pat else " 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요."))
         self.pat_status.setText("" if has_pat else
                                 "KIPRIS Plus 인증키가 없어 특허 정보를 직접 입력해요. 표의 칸을 두 번 눌러 고치세요.")
         any_key = has_biz or has_pat
@@ -501,8 +523,18 @@ class ContractDialog(QDialog):
         self.lib.set_config(contract_templates=items, contract_tpl_single="", contract_tpl_multi="")
         self._refresh_templates()
 
+    def _show_templates(self, show: bool):
+        self.tpl_body.setVisible(show)
+        self.tpl_summary.setVisible(not show)
+        self.tpl_toggle.setText("접기 ▴" if show else "서식 관리 ▾")
+        self.lib.set_config(contract_tpl_open=show)
+
     def _refresh_templates(self):
         items = self._templates()
+        if hasattr(self, "tpl_summary"):
+            n_user = sum(1 for t in items if not t.get("builtin"))
+            self.tpl_summary.setText(f"기본 서식 {len(items) - n_user}개" + (f" · 직접 등록 {n_user}개" if n_user else "")
+                                     + " — 서식 추가·이름 바꾸기는 [서식 관리]에서")
         self._tpl_rows = items
         self.tpl_list.blockSignals(True)
         self.tpl_list.setRowCount(0)
@@ -513,9 +545,9 @@ class ContractDialog(QDialog):
             name.setToolTip("두 번 누르거나 F2 를 눌러 이름을 고쳐요. 엑셀 '서식' 칸에 이 이름을 적어요."
                             + (f"\n기본 서식 원래 이름: {t['stem']} (이름을 비우면 되돌아가요)" if t.get("builtin") else ""))
             if t.get("builtin"):
-                file_ = QTableWidgetItem(f"기본 서식 · {Path(t['path']).name}")
+                file_ = QTableWidgetItem("기본 서식 (프로그램에 들어 있음)")
                 file_.setFlags(file_.flags() & ~Qt.ItemIsEditable)
-                file_.setToolTip("프로그램에 들어 있는 파일이에요. 이름은 왼쪽 '서식 이름'에서 바꿔요.")
+                file_.setToolTip(f"{Path(t['path']).name}\n프로그램에 들어 있는 파일이에요. 이름은 왼쪽 '서식 이름'에서 바꿔요.")
             else:
                 ok = Path(t["path"]).exists()
                 file_ = QTableWidgetItem(Path(t["path"]).stem if ok else f"{Path(t['path']).name} (파일 없음)")
@@ -579,6 +611,7 @@ class ContractDialog(QDialog):
             items.append({"name": name, "path": f})
             added.append((f, name))
         self._save_templates(items)
+        self._show_templates(True)
         for f, name in added:
             self._check_template(f, name)
         if added:                                      # 추가한 서식 이름을 바로 고칠 수 있게
@@ -791,7 +824,8 @@ class ContractDialog(QDialog):
         w.start()
 
     # ---------------------------------------------------------------- 부품
-    def _table(self, cols, widths):
+    def _table(self, cols, widths, fit: bool = False):
+        """fit: 첫 칸이 남는 폭을 받고 나머지는 글 폭에 맞춘다 — 좁은 카드에서도 가로 스크롤 없이."""
         t = QTableWidget(0, len(cols))
         t.setHorizontalHeaderLabels(cols)
         t.verticalHeader().setVisible(False)
@@ -801,6 +835,11 @@ class ContractDialog(QDialog):
         # 표가 원하는 높이는 무시하고 남는 세로 공간만 받는다 — 창을 키우면 표가 늘고, 작으면 스크롤
         t.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         h = t.horizontalHeader()
+        if fit:
+            h.setMinimumSectionSize(44)
+            for i in range(len(cols)):
+                h.setSectionResizeMode(i, QHeaderView.Stretch if i == 0 else QHeaderView.ResizeToContents)
+            return t
         for i, w in enumerate(widths):
             t.setColumnWidth(i, w)
         h.setSectionResizeMode(len(cols) - 1, QHeaderView.Stretch)
@@ -873,7 +912,8 @@ class ContractDialog(QDialog):
             if it is not None:
                 it.setText(f"{p.royalty:,}원")
         self.products.blockSignals(False)
-        self.total.setText(f"총예정실시료: {won(data.total_royalty)}")
+        self.total.setText(f"총예정실시료: {won(data.total_royalty)}" if data.total_royalty else
+                           "총예정실시료: 제품의 수량·단가·점유율을 넣으면 계산돼요")
         if data.end:
             self.period.setText(f"→ {data.end.year}. {data.end.month}. {data.end.day}.까지")
 
