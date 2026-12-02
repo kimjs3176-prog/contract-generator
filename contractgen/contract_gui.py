@@ -21,6 +21,7 @@ from .contract_batch import pick_template, read_contracts, run_batch, template_x
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
 from .lookup import digits as digits_of
+from .lookup import extra_text
 from .verify import verify
 
 PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가(원)", "점유율%", "기본율%", "국가지분%", "예정 실시료"]
@@ -58,12 +59,20 @@ def templates(lib) -> list[dict]:
     return [t for t in built if t["name"] not in {u["name"] for u in users}] + users
 
 
-def check_key(name: str, key: str, opener=None, post=None) -> str:
+def check_key(name: str, key: str, opener=None, post=None, get=None) -> str:
     """인증키가 되는지 한 번 불러 본다. 되면 안내 글, 안 되면 LookupError (사람이 읽을 이유)."""
     from .lookup import business_statuses
     if name == "datagokr":
+        from .lookup import CEO_KEYS, pension_fields
         business_statuses(["1234567890"], key, post=post)          # 아무 번호나 — 키가 틀리면 401/403
-        return "✔ 공공데이터포털 키가 돼요 (국세청 상태조회 확인)"
+        try:                                                        # 국민연금 사업장은 선택 (개인사업자 보완)
+            fields = pension_fields(key, get=get)
+            has_ceo = any(f in CEO_KEYS or any(t in f.lower() for t in ("rprs", "repr", "ceo")) for f in fields)
+            nps = "국민연금 사업장 조회도 돼요" + (
+                f" (대표자 항목 {'있음' if has_ceo else '없음'} · 응답 항목: {', '.join(fields)})" if fields else "")
+        except LookupError:
+            nps = "국민연금 사업장 조회는 안 돼요 — 개인사업자 상호·주소를 찾으려면 '국민연금공단_국민연금 가입 사업장 내역' 활용신청"
+        return f"✔ 공공데이터포털 키가 돼요 (국세청 상태조회 확인) · {nps}"
     try:
         lookup_patent("10-2020-0000001", key, opener=opener)
     except LookupError as e:
@@ -1292,7 +1301,9 @@ class ContractDialog(QDialog):
     def _lookup_business(self):
         key = get_secret(self.lib, "datagokr")
         no = self.bizno.text()
-        # 상호 칸 값은 힌트로 보내지 않는다: 앞서 조회한 다른 회사 이름이 남아 있으면 새 번호가 조회되지 않았다
+        # 상호 칸 값은 사람이 직접 적었을 때만 힌트로 (앞서 조회해 채운 다른 회사 이름이면 새 번호가 조회되지 않았다)
+        typed = self.company.text().strip()
+        hint = typed if typed and typed != getattr(self, "_filled_company", "") else ""
         self.biz_status.setText("조회 중…")
 
         def done(biz):
@@ -1300,26 +1311,78 @@ class ContractDialog(QDialog):
             self.bizno.setText(biz.bizno)
             rec = partners.get(self.lib, biz.bizno)
             notes = list(biz.notes)
-            if biz.name:
+            picked = None
+            if biz.source == "fsc":         # 금융위 기업기본정보(법인) — 확인된 값
                 for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
                     ed.setText(v)
+                self._filled_company = biz.name
                 self._partner_filled = ""
                 self._remember_partner()
-            elif rec:                       # 개인사업자 등 기업정보에 없으면 거래처 기록으로
+            elif rec:                       # 개인사업자: 사람이 확인한 거래처 기록이 국민연금 후보보다 먼저
                 self._partner_values(rec)
-                notes = [n for n in notes if "직접 입력" not in n] + [f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)"]
+                notes = [n for n in notes if "직접 입력" not in n and "국민연금" not in n] + \
+                    [f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)"]
+            elif biz.source == "nps" or biz.candidates:   # 국민연금 사업장 — 하나면 채우고, 여럿이면 고른다 (기록은 확인 뒤에)
+                from .lookup import Workplace
+                if biz.source == "nps":      # 상호로 하나로 좁혀져 조회에서 상세까지 더한 값
+                    pick = Workplace(name=biz.name, address=biz.address, ceo=biz.ceo)
+                else:                       # 앞 6자리만으로 찾은 후보 — 하나라도 사람이 확인해 고른다
+                    pick = self._choose_workplace(biz.candidates)
+                picked = pick
+                self.ceo.setText("")
+                self.start_date.setText("")
+                if pick is not None:
+                    self.company.setText(pick.name)
+                    self.address.setText(pick.address)
+                    self.ceo.setText(pick.ceo)              # 응답에 대표자가 있을 때만
+                    notes = [n for n in notes if "곳 있어요" not in n] + (
+                        [f"국민연금 사업장 자료({pick.data_month} 기준)에서 고른 상호·주소예요. 대표자·개업일자를 넣고 "
+                         "[진위확인]으로 맞는지 확인하세요."] if biz.source != "nps" else [])
+                    self._filled_company = pick.name
+                else:
+                    self.company.setText("")
+                    self.address.setText("")
+                self._partner_filled = ""
             else:
                 for ed in (self.company, self.ceo, self.address, self.start_date):
                     ed.setText("")          # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
                 notes.append("입력한 뒤 개업일자를 넣고 [국세청 진위확인]으로 맞는지 확인할 수 있어요.")
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + notes
-            self.biz_status.setText(" · ".join(msg))
+            extra = biz.extra if biz.source in ("fsc", "nps") and not (rec and biz.source != "fsc") else []
+            self.biz_status.setText(" · ".join(msg) + (f"\n참고: {extra_text(extra)}" if extra else ""))
+            if picked is not None and biz.source != "nps":       # 목록에서 고른 곳은 상세(업종·가입자 수 등)를 더 본다
+                self._workplace_detail(picked, " · ".join(msg))
             (self.pat_no if self.company.text() else self.company).setFocus()   # 다음에 입력할 칸으로
 
         def fail(msg):
             self.biz_status.setText("")
             QMessageBox.warning(self, "조회하지 못했어요", msg)
-        self._run(lambda: lookup_business(no, key or ""), done, self.biz_btn, fail)
+        self._run(lambda: lookup_business(no, key or "", hint), done, self.biz_btn, fail)
+
+    def _workplace_detail(self, w, head: str):
+        """고른 국민연금 사업장의 상세(업종·가입자 수·적용일·대표자)를 뒤에서 가져와 참고로 보여 준다."""
+        from .lookup import pension_detail
+        key = get_secret(self.lib, "datagokr") or ""
+
+        def done(d):
+            if d.ceo and not self.ceo.text().strip():
+                self.ceo.setText(d.ceo)
+            if d.extra:
+                self.biz_status.setText(head + f"\n참고: {extra_text(d.extra)}")
+        self._run(lambda: pension_detail(w, key), done, self.biz_btn, lambda msg: None)
+
+    def _choose_workplace(self, cands):
+        """국민연금 사업장 후보가 여럿일 때 고르기. 안 고르면 None."""
+        from PySide6.QtWidgets import QInputDialog
+        items = [f"{c.name}" + (f" ({c.ceo})" if c.ceo else "") + f" — {c.address or '주소 없음'}"
+                 + (f" [{extra_text(c.extra)}]" if c.extra else "") + ("" if c.personal else " (법인)")
+                 + ("" if c.active else " (탈퇴)") for c in cands]
+        none = "(목록에 없음 — 직접 입력)"
+        text, ok = QInputDialog.getItem(self, "사업장 확인",
+                                        "국민연금 사업장 자료에서 사업자번호 앞 6자리가 같은 곳이에요.\n"
+                                        "앞 6자리는 같은 세무서의 여러 사업자가 함께 쓰니, 이 사업자가 맞는지 확인해 고르세요\n"
+                                        "(상호를 먼저 넣고 조회하면 그 상호로 좁혀요):", items + [none], 0, False)
+        return cands[items.index(text)] if ok and text in items else None
 
     def _reset_business(self):
         for ed in (self.bizno, self.company, self.ceo, self.address, self.start_date):
@@ -1545,9 +1608,11 @@ class KeyDialog(QDialog):
     """조회용 인증키 넣기·바꾸기. 키는 각자 발급받아 넣는다 (프로그램에는 들어 있지 않다)."""
     NAMES = (("kipris", "KIPRIS Plus 인증키", "특허번호로 발명의 명칭·등록번호·등록상태 조회",
               "https://plus.kipris.or.kr", "KIPRIS Plus 에서 회원가입 → 'OpenAPI 활용신청'(특허·실용 공개·등록공보)"),
-             ("datagokr", "공공데이터포털 인증키", "사업자 휴·폐업 상태·진위확인(국세청), 법인 상호·대표자·주소(금융위)",
-              "https://www.data.go.kr", "공공데이터포털에서 '국세청_사업자등록정보 진위확인 및 상태조회 서비스'와 "
-                                       "'금융위원회_기업기본정보'를 활용신청 → 마이페이지의 일반 인증키(Decoding)"))
+             ("datagokr", "공공데이터포털 인증키", "사업자 휴·폐업 상태·진위확인(국세청), 법인 상호·대표자·주소(금융위), "
+                                                   "개인사업자 상호·주소 후보(국민연금 사업장)",
+              "https://www.data.go.kr", "공공데이터포털에서 '국세청_사업자등록정보 진위확인 및 상태조회 서비스', "
+                                       "'금융위원회_기업기본정보', '국민연금공단_국민연금 가입 사업장 내역'을 활용신청 → "
+                                       "마이페이지의 일반 인증키(Decoding)"))
 
     def __init__(self, lib, parent=None):
         super().__init__(parent)

@@ -591,7 +591,7 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     d._bizno_done()
     assert d.company.text() == "내가 고친 이름"
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key: Business(bizno="111-22-33333", status="계속사업자",
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": Business(bizno="111-22-33333", status="계속사업자",
                                                                         notes=["기업기본정보에 없는 사업자입니다. 직접 입력하세요."]))
     d._lookup_business()
     assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
@@ -657,7 +657,14 @@ def test_check_key(monkeypatch):
     import contractgen.contract_gui as cg
     from contractgen.lookup import LookupError
     ok = lambda url, params, body: json.dumps({"data": [{"b_no": "1234567890"}]}).encode()
-    assert "✔" in cg.check_key("datagokr", "K", post=ok)
+    nps_ok = lambda url, params: json.dumps({"response": {"body": {"items": ""}}}).encode()
+    assert "✔" in cg.check_key("datagokr", "K", post=ok, get=nps_ok) and "국민연금 사업장 조회도 돼요" in cg.check_key(
+        "datagokr", "K", post=ok, get=nps_ok)
+
+    def nps_denied(url, params):
+        raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다.")
+    msg = cg.check_key("datagokr", "K", post=ok, get=nps_denied)              # 국민연금만 안 되면 안내만
+    assert "✔" in msg and "국민연금공단_국민연금 가입 사업장 내역" in msg
 
     def denied(url, params, body):
         raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다.")
@@ -792,3 +799,140 @@ def test_changelog_text():
     text = updater.changelog_text("1.5.3")
     assert text.startswith("■ 1.5.3  (지금 버전)") and text.index("■ 1.5.3") < text.index("■ 1.5.2") < text.index("■ 1.5.0")
     assert "■ 1.5.3" not in updater.changelog_text("1.5.2")
+
+
+def test_pension_workplaces_parse_and_fallback():
+    """국민연금 사업장: JSON·XML 응답을 읽고, 새 서비스(V2)가 안 되면 예전 서비스로, 가입 중 개인 사업장 먼저."""
+    import json
+    from contractgen.lookup import LookupError, NPS_BASES, pension_workplaces
+    rows = [{"wkplNm": "탈퇴상회", "wkplRoadNmDtlAddr": "전주시 1", "bzowrRgstNo": "111223", "wkplStylDvcd": "2",
+             "wkplJnngStcd": "2", "dataCrtYm": "202611"},
+            {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 덕진구 2", "bzowrRgstNo": "111223", "wkplStylDvcd": "2",
+             "wkplJnngStcd": "1", "dataCrtYm": "202611"},
+            {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 덕진구 2", "bzowrRgstNo": "111223"},   # 같은 곳은 하나로
+            {"wkplNm": "다른번호", "bzowrRgstNo": "999999"}]
+    seen = []
+
+    def get_json(url, params):
+        seen.append((url, params["bzowr_rgst_no"]))
+        return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
+    ws = pension_workplaces("111-22-33333", "KEY", get=get_json)
+    assert [w.name for w in ws] == ["그린상회", "탈퇴상회"] and ws[0].active and not ws[1].active
+    assert ws[0].address == "전주시 덕진구 2" and ws[0].data_month == "2026-11" and seen == [(NPS_BASES[0], "111223")]
+    rows[1]["rprsntvNm"] = "홍길동"                                         # 응답에 대표자가 있으면 쓴다
+    assert pension_workplaces("1112233333", "KEY", get=get_json)[0].ceo == "홍길동"
+    rows[1]["wkplRprsntvNmTxt"] = rows[1].pop("rprsntvNm")                  # 이름이 달라도 'rprs' 가 들어 있으면
+    assert pension_workplaces("1112233333", "KEY", get=get_json)[0].ceo == "홍길동"
+
+    xml = ("<response><header><resultCode>00</resultCode></header><body><items><item><wkplNm>엑스상회</wkplNm>"
+           "<wkplRoadNmDtlAddr>세종시 3</wkplRoadNmDtlAddr><bzowrRgstNo>111223</bzowrRgstNo></item></items></body></response>")
+
+    def get_v1_only(url, params):
+        if url == NPS_BASES[0]:
+            raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다.")
+        return xml.encode()
+    assert [w.name for w in pension_workplaces("1112233333", "KEY", get=get_v1_only)] == ["엑스상회"]
+    denied = ("<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</returnAuthMsg>"
+              "<returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>")
+    with pytest.raises(LookupError):
+        pension_workplaces("1112233333", "KEY", get=lambda url, params: denied.encode())
+
+
+def test_business_lookup_falls_back_to_pension(tmp_path, monkeypatch):
+    """사업자 조회: 기업기본정보에 없으면 국민연금 사업장 후보로 — 하나면 채우고(대표자는 비움), 여럿이면 고르고,
+    거래처 기록이 있으면 기록이 먼저. 국민연금으로 채운 값은 기록에 바로 남기지 않는다."""
+    import json
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen import partners
+    from contractgen.lookup import Workplace, lookup_business
+    app = QApplication.instance() or QApplication([])
+    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+
+    def get(url, params):
+        if "B552015" in url:
+            return json.dumps({"response": {"body": {"items": {"item": [
+                {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "dataCrtYm": "202611"}]}}}}).encode()
+        return json.dumps({"response": {"body": {"items": ""}}}).encode()      # 기업기본정보에 없음
+    b = lookup_business("111-22-33333", "KEY", get=get, post=post)            # 앞 6자리만 — 하나여도 채우지 않고 후보로
+    assert (b.source, b.name, len(b.candidates)) == ("", "", 1) and any("세무서" in n for n in b.notes)
+    b = lookup_business("111-22-33333", "KEY", "그린", get=get, post=post)    # 상호로 좁혀 하나면 채움
+    assert (b.source, b.name, b.address, b.ceo) == ("nps", "그린상회", "전주시 2", "") and any("진위확인" in n for n in b.notes)
+    assert lookup_business("111-22-33333", "KEY", "다른상호", get=get, post=post).candidates == []
+
+    lib = Library(tmp_path / "lib")
+    d = cg.ContractDialog(lib)
+    monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
+    two = [Workplace("가상회", "주소1", "111223"), Workplace("나상회", "주소2", "111223")]
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": type(b)(bizno="111-22-33333", candidates=two,
+                                                                       notes=["… 2곳 있어요. 목록에서 고르세요."]))
+    monkeypatch.setattr(d, "_choose_workplace", lambda cands: cands[1])
+    d.bizno.setText("111-22-33333")
+    d._lookup_business()
+    assert (d.company.text(), d.address.text()) == ("나상회", "주소2") and partners.get(lib, "1112233333") is None
+    partners.remember(lib, "111-22-33333", company="확인된 상회", ceo="홍길동", address="확인된 주소")
+    d._lookup_business()                                                    # 기록이 있으면 기록이 먼저
+    assert (d.company.text(), d.ceo.text()) == ("확인된 상회", "홍길동")
+    d.close()
+
+
+def test_pension_fields_for_key_check():
+    """[키 확인]: 국민연금 응답에 실제로 든 항목 이름을 보여 줘 대표자 항목이 있는지 알 수 있게."""
+    import json
+    import contractgen.contract_gui as cg
+    from contractgen.lookup import pension_fields
+    row = {"wkplNm": "가", "wkplRoadNmDtlAddr": "주소", "rprsntvNm": "홍길동"}
+    get = lambda url, params: json.dumps({"response": {"body": {"items": {"item": [row]}}}}).encode()
+    assert pension_fields("K", get=get) == ["rprsntvNm", "wkplNm", "wkplRoadNmDtlAddr"]
+    ok = lambda url, params, body: json.dumps({"data": []}).encode()
+    msg = cg.check_key("datagokr", "K", post=ok, get=get)
+    assert "대표자 항목 있음" in msg and "wkplNm" in msg
+
+
+def test_business_extra_info():
+    """참고 정보: 국민연금(업종·가입자 수·적용일·형태)과 금융위(법인등록번호·설립일 등) — 있는 것만, 읽기 좋은 꼴로."""
+    import json
+    from contractgen.lookup import FSC_EXTRA, NPS_EXTRA, Workplace, extra_text, lookup_business, pension_detail, pick_extra
+    assert pick_extra({"vldtVlKrnNm": "식품 제조", "jnngpCnt": "12", "adptDt": "20190305", "wkplStylDvcd": "2",
+                       "scsnDt": "00000000"}, NPS_EXTRA) == [
+        ("업종", "식품 제조"), ("국민연금 가입자", "12명"), ("국민연금 적용일", "2019. 3. 5."), ("사업장 형태", "개인")]
+    assert extra_text(pick_extra({"crno": "1101111234567", "enpEstbDt": "20100102", "enpTlno": "063-123-4567"}, FSC_EXTRA)) == \
+        "법인등록번호 110111-1234567 · 설립일 2010. 1. 2. · 전화 063-123-4567"
+
+    detail = {"vldtVlKrnNm": "농업", "jnngpCnt": "3", "rprsntvNm": "김대표"}
+    get_detail = lambda url, params: json.dumps({"response": {"body": {"items": {"item": [detail]}}}}).encode()
+    w = pension_detail(Workplace("그린상회", "전주시", seq="77", extra=[("사업장 형태", "개인")]), "K", get=get_detail)
+    assert w.ceo == "김대표" and ("업종", "농업") in w.extra and ("국민연금 가입자", "3명") in w.extra
+    assert pension_detail(Workplace("x"), "K", get=None).extra == []              # 상세 번호 없으면 그대로
+
+    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+
+    def get(url, params):
+        if "getDetailInfo" in url:
+            return get_detail(url, params)
+        if "B552015" in url:
+            return json.dumps({"response": {"body": {"items": {"item": [
+                {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "seq": "77"}]}}}}).encode()
+        return json.dumps({"response": {"body": {"items": ""}}}).encode()
+    b = lookup_business("111-22-33333", "KEY", "그린상회", get=get, post=post)
+    assert b.ceo == "김대표" and ("업종", "농업") in b.extra and any("상호·대표자·주소" in n for n in b.notes)
+
+
+def test_gui_single_prefix_candidate_needs_confirmation(tmp_path, monkeypatch):
+    """앞 6자리만으로 찾은 국민연금 후보는 하나여도 확인 창으로 고르게 하고, '목록에 없음'이면 채우지 않는다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen.lookup import Business, Workplace
+    app = QApplication.instance() or QApplication([])
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
+    one = [Workplace("다른상회", "주소", "111223")]
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": Business(bizno="111-22-33333", candidates=one))
+    asked = []
+    monkeypatch.setattr(d, "_choose_workplace", lambda cands: asked.append(len(cands)) or None)   # '목록에 없음'
+    d.bizno.setText("111-22-33333")
+    d._lookup_business()
+    assert asked == [1] and d.company.text() == "" and d.address.text() == ""
+    d.close()

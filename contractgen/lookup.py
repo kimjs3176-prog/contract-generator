@@ -168,6 +168,9 @@ class Business:
     status: str = ""         # 계속사업자 / 휴업자 / 폐업자
     tax_type: str = ""
     notes: list[str] = field(default_factory=list)   # 사람이 확인할 점
+    candidates: list = field(default_factory=list)   # 국민연금 사업장 후보 (개인사업자, 여럿이면 사람이 고른다)
+    source: str = ""         # 'fsc' 금융위 기업기본정보 / 'nps' 국민연금 사업장 (확인 안 된 후보) / '' 못 찾음
+    extra: list = field(default_factory=list)        # 참고 정보 [(이름, 값)] — 계약서에는 넣지 않는다
 
 
 def _post_json(url: str, params: dict, body: dict) -> bytes:
@@ -249,9 +252,215 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
         biz.name = (r.get("corpNm") or "").strip()
         biz.ceo = (r.get("enpRprFnm") or "").strip()
         biz.address = " ".join(x for x in ((r.get("enpBsadr") or "").strip(), (r.get("enpDtadr") or "").strip()) if x)
+        biz.source = "fsc"
+        biz.extra = pick_extra(r, FSC_EXTRA)
     else:
-        biz.notes.append("기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 상호·대표자·주소를 직접 입력하세요.")
+        _from_pension(biz, d, skey, get, name_hint)
     return biz
+
+
+def _from_pension(biz: Business, d: str, skey: str, get, name_hint: str = "") -> None:
+    """기업기본정보에 없으면(개인사업자) 국민연금 사업장에서 찾는다.
+    사업자번호는 앞 6자리(세무서·구분·일련번호 첫 자리)만 공개돼 같은 앞자리를 쓰는 사업자가 많다 —
+    상호(name_hint)로 좁혀 하나일 때만 채우고, 상호 없이 찾은 후보는 사람이 확인해 고르게 둔다."""
+    try:
+        cands = pension_workplaces(d, skey, get=get, encoded=True, name_hint=name_hint)
+    except LookupError as e:
+        biz.notes.append(f"기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 국민연금 사업장 조회도 하지 못했어요: {e} "
+                         "상호·대표자·주소를 직접 입력하세요.")
+        return
+    biz.candidates = cands
+    if len(cands) == 1 and name_hint.strip():
+        c = pension_detail(cands[0], skey, get=get, encoded=True)
+        biz.extra = c.extra
+        biz.name, biz.address, biz.ceo, biz.source = c.name, c.address, c.ceo, "nps"
+        what = "상호·대표자·주소" if c.ceo else "상호·주소"
+        biz.notes.append(f"국민연금 사업장 자료({c.data_month} 기준)로 {what}를 채웠어요. "
+                         + ("" if c.ceo else "대표자는 직접 넣고 ") + "개업일자를 넣어 [진위확인]으로 맞는지 확인하세요.")
+    elif cands:
+        biz.notes.append(f"국민연금 사업장 자료에 사업자번호 앞 6자리가 같은 곳이 {len(cands)}곳 있어요"
+                         + (f" ('{name_hint}' 포함)" if name_hint.strip() else
+                            " — 앞 6자리는 같은 세무서의 여러 사업자가 함께 써서, 상호를 넣고 조회하거나 목록에서 확인해 고르세요")
+                         + ".")
+    else:
+        biz.notes.append("기업기본정보·국민연금 사업장 자료에 없는 사업자입니다(직원 없는 개인사업자 등). "
+                         "상호·대표자·주소를 직접 입력하세요.")
+
+
+# ---------------------------------------------------------------- 국민연금 가입 사업장 (개인사업자 보완)
+NPS_BASES = ("https://apis.data.go.kr/B552015/NpsBplcInfoInqireServiceV2/getBassInfoSearchV2",
+             "https://apis.data.go.kr/B552015/NpsBplcInfoInqireService/getBassInfoSearch")
+
+
+@dataclass
+class Workplace:
+    name: str = ""          # 사업장명 (상호)
+    address: str = ""       # 사업장 도로명 주소
+    ceo: str = ""           # 대표자 (응답에 있을 때만 — 항목 이름이 정해져 있지 않아 여러 이름을 본다)
+    bizno6: str = ""        # 사업자등록번호 앞 6자리 (공개 범위)
+    personal: bool = True   # 개인 사업장 (법인이 아니면)
+    active: bool = True     # 가입 상태 (탈퇴가 아니면)
+    data_month: str = ""    # 자료 생성 연월 (YYYY-MM)
+    seq: str = ""           # 상세 조회 번호
+    extra: list = field(default_factory=list)   # 참고 정보 [(이름, 값)] — 업종·가입자 수·적용일 등
+
+
+# 참고로 보여 줄 항목 (응답에 있을 때만): (응답 항목 이름들, 화면 이름, 꼴)
+FSC_EXTRA = ((("crno",), "법인등록번호", "crno"), (("enpEstbDt",), "설립일", "date"),
+             (("sicNm", "enpMainBizNm"), "업종·주요사업", ""), (("enpEmpeCnt",), "종업원", "people"),
+             (("enpTlno",), "전화", ""), (("enpHmpgUrl",), "홈페이지", ""))
+NPS_EXTRA = ((("vldtVlKrnNm", "wkplIntpNm", "bzowrIntpNm"), "업종", ""), (("jnngpCnt",), "국민연금 가입자", "people"),
+             (("adptDt",), "국민연금 적용일", "date"), (("scsnDt",), "탈퇴일", "date"),
+             (("wkplStylDvcd",), "사업장 형태", "style"))
+
+
+def _fmt(value: str, kind: str) -> str:
+    v = str(value or "").strip()
+    d = digits(v)
+    if kind == "date" and len(d) >= 8:
+        return f"{d[:4]}. {int(d[4:6])}. {int(d[6:8])}."
+    if kind == "people" and d:
+        return f"{int(d):,}명"
+    if kind == "crno" and len(d) == 13:
+        return f"{d[:6]}-{d[6:]}"
+    if kind == "style":
+        return {"1": "법인", "2": "개인"}.get(v, v)
+    return v
+
+
+def pick_extra(row: dict, spec) -> list[tuple[str, str]]:
+    """응답 한 건에서 참고 정보 [(이름, 값)] — 있는 것만, 같은 이름은 한 번."""
+    out, seen = [], set()
+    for keys, label, kind in spec:
+        if label in seen:
+            continue
+        val = next((row.get(k) for k in keys if str(row.get(k) or "").strip() not in ("", "0", "00000000")), "")
+        if val:
+            out.append((label, _fmt(val, kind)))
+            seen.add(label)
+    return out
+
+
+def extra_text(extra) -> str:
+    return " · ".join(f"{k} {v}" for k, v in extra)
+
+
+def _rows(data: bytes) -> list[dict]:
+    """공공데이터포털 응답(JSON·XML 둘 다)의 item 들."""
+    text = data.decode("utf-8", errors="replace").strip()
+    if text.startswith("{"):
+        body = (json.loads(text).get("response") or {}).get("body") or {}
+        items = body.get("items") or {}
+        rows = items.get("item") if isinstance(items, dict) else items
+        rows = rows or []
+        return rows if isinstance(rows, list) else [rows]
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise LookupError("국민연금 사업장 응답을 읽지 못했어요.") from e
+    msg = (root.findtext(".//returnAuthMsg") or root.findtext(".//resultMsg") or "").upper()
+    code = root.findtext(".//returnReasonCode") or root.findtext(".//resultCode") or "00"
+    if code not in ("00", "0", "000") or "SERVICE_KEY" in msg or "NOT_REGISTERED" in msg:
+        raise LookupError("공공데이터포털에서 '국민연금공단_국민연금 가입 사업장 내역'을 활용신청한 키인지 확인하세요"
+                          + (f" ({msg or code})" if (msg or code) else "") + ".")
+    return [{c.tag: (c.text or "").strip() for c in it} for it in root.iter("item")]
+
+
+CEO_KEYS = ("rprsntvNm", "rprsntvFnm", "reprsntvNm", "rpsntvNm", "reprNm", "rprsNm", "ceoNm", "ceoFnm", "wkplRprsntvNm")
+
+
+def _ceo_of(row: dict) -> str:
+    """응답 한 건에서 대표자 이름 (알려진 이름 → 'rprs'·'repr'·'ceo'·'대표'가 든 항목)."""
+    for k in CEO_KEYS:
+        if (row.get(k) or "").strip():
+            return row[k].strip()
+    for k, v in row.items():
+        if isinstance(v, str) and v.strip() and any(t in k.lower() for t in ("rprs", "repr", "ceo", "대표")):
+            return v.strip()
+    return ""
+
+
+NPS_DETAIL = ("https://apis.data.go.kr/B552015/NpsBplcInfoInqireServiceV2/getDetailInfoSearchV2",
+              "https://apis.data.go.kr/B552015/NpsBplcInfoInqireService/getDetailInfoSearch")
+
+
+def pension_detail(w: Workplace, key: str, get=None, encoded: bool = False) -> Workplace:
+    """고른 사업장 한 곳의 상세(업종·가입자 수·적용일·대표자 등)를 더한다. 안 되면 그대로 돌려준다."""
+    if not w.seq:
+        return w
+    get = get or _get
+    skey = key if encoded else _service_key(key)
+    for base in NPS_DETAIL:
+        try:
+            rows = _rows(get(base, {"serviceKey": skey, "seq": w.seq, "dataType": "json"}))
+        except (LookupError, ValueError):
+            continue
+        if rows:
+            r = rows[0]
+            have = {k for k, _ in w.extra}
+            w.extra += [x for x in pick_extra(r, NPS_EXTRA) if x[0] not in have]
+            w.ceo = w.ceo or _ceo_of(r)
+            w.address = w.address or (r.get("wkplRoadNmDtlAddr") or "").strip()
+            return w
+    return w
+
+
+def pension_fields(key: str, get=None, sample: str = "2208162517") -> list[str]:
+    """국민연금 사업장 응답에 실제로 들어 있는 항목 이름 ([키 확인]에서 보여 준다 — 대표자 항목이 있는지 확인용).
+    sample: 공개된 큰 사업장의 사업자번호 (앞 6자리로 찾는다)."""
+    get = get or _get
+    last = None
+    for base in NPS_BASES:
+        try:
+            rows = _rows(get(base, {"serviceKey": _service_key(key), "bzowr_rgst_no": sample[:6], "pageNo": "1",
+                                    "numOfRows": "1", "dataType": "json"}))
+            return sorted(rows[0]) if rows else []
+        except LookupError as e:
+            last = e
+    raise last or LookupError("국민연금 사업장 조회를 하지 못했어요.")
+
+
+def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False, name_hint: str = "") -> list[Workplace]:
+    """사업자등록번호 앞 6자리(+상호)로 국민연금 가입 사업장을 찾는다 (가입 중인 개인 사업장 먼저, 같은 곳은 하나로).
+    앞 6자리는 같은 세무서·구분의 많은 사업자가 함께 쓰므로 상호를 주면 그 글자가 든 곳만 남긴다.
+    직원이 국민연금에 가입된 사업장만 나온다."""
+    hint = re.sub(r"\s|\(주\)|주식회사|㈜", "", name_hint or "")
+    d = digits(bizno)
+    if len(d) < 6:
+        raise LookupError("사업자등록번호를 넣으세요.")
+    get = get or _get
+    skey = key if encoded else _service_key(key)
+    last = None
+    for base in NPS_BASES:                               # 새 버전(V2) 먼저, 안 되면 예전 서비스
+        params = {"serviceKey": skey, "bzowr_rgst_no": d[:6], "pageNo": "1", "numOfRows": "100", "dataType": "json"}
+        if hint:
+            params["wkpl_nm"] = hint
+        try:
+            rows = _rows(get(base, params))
+            break
+        except LookupError as e:
+            last = e
+    else:
+        raise last or LookupError("국민연금 사업장 조회를 하지 못했어요.")
+    out, seen = [], set()
+    for r in rows:
+        name = (r.get("wkplNm") or "").strip()
+        addr = (r.get("wkplRoadNmDtlAddr") or r.get("wkplRoadNmAddr") or "").strip()
+        if not name or digits(str(r.get("bzowrRgstNo", "")))[:6] not in ("", d[:6]):
+            continue
+        if hint and hint not in re.sub(r"\s|\(주\)|주식회사|㈜", "", name):      # 서버가 상호로 걸러 주지 않아도
+            continue
+        if (name, addr) in seen:
+            continue
+        seen.add((name, addr))
+        ym = str(r.get("dataCrtYm") or "")
+        out.append(Workplace(name=name, address=addr, bizno6=d[:6], ceo=_ceo_of(r), seq=str(r.get("seq") or ""),
+                             extra=pick_extra(r, NPS_EXTRA),
+                             personal=str(r.get("wkplStylDvcd", "2")) != "1",
+                             active=str(r.get("wkplJnngStcd", "1")) == "1",
+                             data_month=f"{ym[:4]}-{ym[4:6]}" if len(ym) >= 6 else ym))
+    out.sort(key=lambda w: (not w.active, not w.personal, w.name))
+    return out
 
 
 # ---------------------------------------------------------------- 사업자 진위확인 (개인사업자도)
