@@ -692,3 +692,17 @@ def test_updater_script_replaces_files_on_windows(tmp_path):
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
     assert (target / "_internal" / "new.txt").exists() and not (target / "_internal" / "old.txt").exists()
     assert not (target / "_internal.old").exists()
+
+
+def test_after_update_message(tmp_path):
+    """업데이트하고 처음 켜면 그 사이 바뀐 점을 한 번 알려 주고, 처음 설치·같은 버전이면 조용하다."""
+    from contractgen import updater
+    lib = Library(tmp_path / "lib")
+    assert updater.after_update_message(lib, "1.5.1") == "" and lib.config()["last_version"] == "1.5.1"   # 처음 설치
+    assert updater.after_update_message(lib, "1.5.1") == ""                                                # 같은 버전
+    lib.set_config(last_version="1.4.0")
+    msg = updater.after_update_message(lib, "1.5.1")
+    assert "1.4.0 → 1.5.1" in msg and "■ 1.5.1" in msg and "■ 1.5.0" in msg and msg.index("1.5.1\n") < msg.index("■ 1.5.0")
+    assert updater.after_update_message(lib, "1.5.1") == ""                                                # 한 번만
+    from contractgen import __version__
+    assert __version__ in updater.CHANGES, "새 버전을 내면 updater.CHANGES 에 바뀐 점을 적으세요"
