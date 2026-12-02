@@ -255,20 +255,22 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
         biz.source = "fsc"
         biz.extra = pick_extra(r, FSC_EXTRA)
     else:
-        _from_pension(biz, d, skey, get)
+        _from_pension(biz, d, skey, get, name_hint)
     return biz
 
 
-def _from_pension(biz: Business, d: str, skey: str, get) -> None:
-    """기업기본정보에 없으면(개인사업자) 국민연금 사업장에서 상호·주소 후보를 찾는다."""
+def _from_pension(biz: Business, d: str, skey: str, get, name_hint: str = "") -> None:
+    """기업기본정보에 없으면(개인사업자) 국민연금 사업장에서 찾는다.
+    사업자번호는 앞 6자리(세무서·구분·일련번호 첫 자리)만 공개돼 같은 앞자리를 쓰는 사업자가 많다 —
+    상호(name_hint)로 좁혀 하나일 때만 채우고, 상호 없이 찾은 후보는 사람이 확인해 고르게 둔다."""
     try:
-        cands = pension_workplaces(d, skey, get=get, encoded=True)
+        cands = pension_workplaces(d, skey, get=get, encoded=True, name_hint=name_hint)
     except LookupError as e:
         biz.notes.append(f"기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 국민연금 사업장 조회도 하지 못했어요: {e} "
                          "상호·대표자·주소를 직접 입력하세요.")
         return
     biz.candidates = cands
-    if len(cands) == 1:
+    if len(cands) == 1 and name_hint.strip():
         c = pension_detail(cands[0], skey, get=get, encoded=True)
         biz.extra = c.extra
         biz.name, biz.address, biz.ceo, biz.source = c.name, c.address, c.ceo, "nps"
@@ -276,7 +278,10 @@ def _from_pension(biz: Business, d: str, skey: str, get) -> None:
         biz.notes.append(f"국민연금 사업장 자료({c.data_month} 기준)로 {what}를 채웠어요. "
                          + ("" if c.ceo else "대표자는 직접 넣고 ") + "개업일자를 넣어 [진위확인]으로 맞는지 확인하세요.")
     elif cands:
-        biz.notes.append(f"국민연금 사업장 자료에 사업자번호 앞자리가 같은 곳이 {len(cands)}곳 있어요. 목록에서 고르세요.")
+        biz.notes.append(f"국민연금 사업장 자료에 사업자번호 앞 6자리가 같은 곳이 {len(cands)}곳 있어요"
+                         + (f" ('{name_hint}' 포함)" if name_hint.strip() else
+                            " — 앞 6자리는 같은 세무서의 여러 사업자가 함께 써서, 상호를 넣고 조회하거나 목록에서 확인해 고르세요")
+                         + ".")
     else:
         biz.notes.append("기업기본정보·국민연금 사업장 자료에 없는 사업자입니다(직원 없는 개인사업자 등). "
                          "상호·대표자·주소를 직접 입력하세요.")
@@ -415,9 +420,11 @@ def pension_fields(key: str, get=None, sample: str = "2208162517") -> list[str]:
     raise last or LookupError("국민연금 사업장 조회를 하지 못했어요.")
 
 
-def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False) -> list[Workplace]:
-    """사업자등록번호 앞 6자리로 국민연금 가입 사업장을 찾는다 (가입 중인 개인 사업장 먼저, 같은 곳은 하나로).
-    대표자 이름은 이 자료에 없다. 직원이 국민연금에 가입된 사업장만 나온다."""
+def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False, name_hint: str = "") -> list[Workplace]:
+    """사업자등록번호 앞 6자리(+상호)로 국민연금 가입 사업장을 찾는다 (가입 중인 개인 사업장 먼저, 같은 곳은 하나로).
+    앞 6자리는 같은 세무서·구분의 많은 사업자가 함께 쓰므로 상호를 주면 그 글자가 든 곳만 남긴다.
+    직원이 국민연금에 가입된 사업장만 나온다."""
+    hint = re.sub(r"\s|\(주\)|주식회사|㈜", "", name_hint or "")
     d = digits(bizno)
     if len(d) < 6:
         raise LookupError("사업자등록번호를 넣으세요.")
@@ -426,6 +433,8 @@ def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False) ->
     last = None
     for base in NPS_BASES:                               # 새 버전(V2) 먼저, 안 되면 예전 서비스
         params = {"serviceKey": skey, "bzowr_rgst_no": d[:6], "pageNo": "1", "numOfRows": "100", "dataType": "json"}
+        if hint:
+            params["wkpl_nm"] = hint
         try:
             rows = _rows(get(base, params))
             break
@@ -438,6 +447,8 @@ def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False) ->
         name = (r.get("wkplNm") or "").strip()
         addr = (r.get("wkplRoadNmDtlAddr") or r.get("wkplRoadNmAddr") or "").strip()
         if not name or digits(str(r.get("bzowrRgstNo", "")))[:6] not in ("", d[:6]):
+            continue
+        if hint and hint not in re.sub(r"\s|\(주\)|주식회사|㈜", "", name):      # 서버가 상호로 걸러 주지 않아도
             continue
         if (name, addr) in seen:
             continue

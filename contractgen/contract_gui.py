@@ -1301,7 +1301,9 @@ class ContractDialog(QDialog):
     def _lookup_business(self):
         key = get_secret(self.lib, "datagokr")
         no = self.bizno.text()
-        # 상호 칸 값은 힌트로 보내지 않는다: 앞서 조회한 다른 회사 이름이 남아 있으면 새 번호가 조회되지 않았다
+        # 상호 칸 값은 사람이 직접 적었을 때만 힌트로 (앞서 조회해 채운 다른 회사 이름이면 새 번호가 조회되지 않았다)
+        typed = self.company.text().strip()
+        hint = typed if typed and typed != getattr(self, "_filled_company", "") else ""
         self.biz_status.setText("조회 중…")
 
         def done(biz):
@@ -1313,6 +1315,7 @@ class ContractDialog(QDialog):
             if biz.source == "fsc":         # 금융위 기업기본정보(법인) — 확인된 값
                 for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
                     ed.setText(v)
+                self._filled_company = biz.name
                 self._partner_filled = ""
                 self._remember_partner()
             elif rec:                       # 개인사업자: 사람이 확인한 거래처 기록이 국민연금 후보보다 먼저
@@ -1321,10 +1324,10 @@ class ContractDialog(QDialog):
                     [f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)"]
             elif biz.source == "nps" or biz.candidates:   # 국민연금 사업장 — 하나면 채우고, 여럿이면 고른다 (기록은 확인 뒤에)
                 from .lookup import Workplace
-                if len(biz.candidates) > 1:
-                    pick = self._choose_workplace(biz.candidates)
-                else:                       # 하나: 조회에서 상세까지 더한 값
+                if biz.source == "nps":      # 상호로 하나로 좁혀져 조회에서 상세까지 더한 값
                     pick = Workplace(name=biz.name, address=biz.address, ceo=biz.ceo)
+                else:                       # 앞 6자리만으로 찾은 후보 — 하나라도 사람이 확인해 고른다
+                    pick = self._choose_workplace(biz.candidates)
                 picked = pick
                 self.ceo.setText("")
                 self.start_date.setText("")
@@ -1334,7 +1337,8 @@ class ContractDialog(QDialog):
                     self.ceo.setText(pick.ceo)              # 응답에 대표자가 있을 때만
                     notes = [n for n in notes if "곳 있어요" not in n] + (
                         [f"국민연금 사업장 자료({pick.data_month} 기준)에서 고른 상호·주소예요. 대표자·개업일자를 넣고 "
-                         "[진위확인]으로 맞는지 확인하세요."] if len(biz.candidates) > 1 else [])
+                         "[진위확인]으로 맞는지 확인하세요."] if biz.source != "nps" else [])
+                    self._filled_company = pick.name
                 else:
                     self.company.setText("")
                     self.address.setText("")
@@ -1346,14 +1350,14 @@ class ContractDialog(QDialog):
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + notes
             extra = biz.extra if biz.source in ("fsc", "nps") and not (rec and biz.source != "fsc") else []
             self.biz_status.setText(" · ".join(msg) + (f"\n참고: {extra_text(extra)}" if extra else ""))
-            if picked is not None and len(biz.candidates) > 1:      # 목록에서 고른 곳은 상세(업종·가입자 수 등)를 더 본다
+            if picked is not None and biz.source != "nps":       # 목록에서 고른 곳은 상세(업종·가입자 수 등)를 더 본다
                 self._workplace_detail(picked, " · ".join(msg))
             (self.pat_no if self.company.text() else self.company).setFocus()   # 다음에 입력할 칸으로
 
         def fail(msg):
             self.biz_status.setText("")
             QMessageBox.warning(self, "조회하지 못했어요", msg)
-        self._run(lambda: lookup_business(no, key or ""), done, self.biz_btn, fail)
+        self._run(lambda: lookup_business(no, key or "", hint), done, self.biz_btn, fail)
 
     def _workplace_detail(self, w, head: str):
         """고른 국민연금 사업장의 상세(업종·가입자 수·적용일·대표자)를 뒤에서 가져와 참고로 보여 준다."""
@@ -1373,9 +1377,11 @@ class ContractDialog(QDialog):
         items = [f"{c.name}" + (f" ({c.ceo})" if c.ceo else "") + f" — {c.address or '주소 없음'}"
                  + (f" [{extra_text(c.extra)}]" if c.extra else "") + ("" if c.personal else " (법인)")
                  + ("" if c.active else " (탈퇴)") for c in cands]
-        text, ok = QInputDialog.getItem(self, "사업장 고르기",
+        none = "(목록에 없음 — 직접 입력)"
+        text, ok = QInputDialog.getItem(self, "사업장 확인",
                                         "국민연금 사업장 자료에서 사업자번호 앞 6자리가 같은 곳이에요.\n"
-                                        "이 사업자의 상호를 고르세요:", items, 0, False)
+                                        "앞 6자리는 같은 세무서의 여러 사업자가 함께 쓰니, 이 사업자가 맞는지 확인해 고르세요\n"
+                                        "(상호를 먼저 넣고 조회하면 그 상호로 좁혀요):", items + [none], 0, False)
         return cands[items.index(text)] if ok and text in items else None
 
     def _reset_business(self):

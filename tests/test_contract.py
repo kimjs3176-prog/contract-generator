@@ -591,7 +591,7 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     d._bizno_done()
     assert d.company.text() == "내가 고친 이름"
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key: Business(bizno="111-22-33333", status="계속사업자",
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": Business(bizno="111-22-33333", status="계속사업자",
                                                                         notes=["기업기본정보에 없는 사업자입니다. 직접 입력하세요."]))
     d._lookup_business()
     assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
@@ -855,14 +855,17 @@ def test_business_lookup_falls_back_to_pension(tmp_path, monkeypatch):
             return json.dumps({"response": {"body": {"items": {"item": [
                 {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "dataCrtYm": "202611"}]}}}}).encode()
         return json.dumps({"response": {"body": {"items": ""}}}).encode()      # 기업기본정보에 없음
-    b = lookup_business("111-22-33333", "KEY", get=get, post=post)
+    b = lookup_business("111-22-33333", "KEY", get=get, post=post)            # 앞 6자리만 — 하나여도 채우지 않고 후보로
+    assert (b.source, b.name, len(b.candidates)) == ("", "", 1) and any("세무서" in n for n in b.notes)
+    b = lookup_business("111-22-33333", "KEY", "그린", get=get, post=post)    # 상호로 좁혀 하나면 채움
     assert (b.source, b.name, b.address, b.ceo) == ("nps", "그린상회", "전주시 2", "") and any("진위확인" in n for n in b.notes)
+    assert lookup_business("111-22-33333", "KEY", "다른상호", get=get, post=post).candidates == []
 
     lib = Library(tmp_path / "lib")
     d = cg.ContractDialog(lib)
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
     two = [Workplace("가상회", "주소1", "111223"), Workplace("나상회", "주소2", "111223")]
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key: type(b)(bizno="111-22-33333", candidates=two,
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": type(b)(bizno="111-22-33333", candidates=two,
                                                                        notes=["… 2곳 있어요. 목록에서 고르세요."]))
     monkeypatch.setattr(d, "_choose_workplace", lambda cands: cands[1])
     d.bizno.setText("111-22-33333")
@@ -912,5 +915,24 @@ def test_business_extra_info():
             return json.dumps({"response": {"body": {"items": {"item": [
                 {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "seq": "77"}]}}}}).encode()
         return json.dumps({"response": {"body": {"items": ""}}}).encode()
-    b = lookup_business("111-22-33333", "KEY", get=get, post=post)
+    b = lookup_business("111-22-33333", "KEY", "그린상회", get=get, post=post)
     assert b.ceo == "김대표" and ("업종", "농업") in b.extra and any("상호·대표자·주소" in n for n in b.notes)
+
+
+def test_gui_single_prefix_candidate_needs_confirmation(tmp_path, monkeypatch):
+    """앞 6자리만으로 찾은 국민연금 후보는 하나여도 확인 창으로 고르게 하고, '목록에 없음'이면 채우지 않는다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen.lookup import Business, Workplace
+    app = QApplication.instance() or QApplication([])
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
+    one = [Workplace("다른상회", "주소", "111223")]
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": Business(bizno="111-22-33333", candidates=one))
+    asked = []
+    monkeypatch.setattr(d, "_choose_workplace", lambda cands: asked.append(len(cands)) or None)   # '목록에 없음'
+    d.bizno.setText("111-22-33333")
+    d._lookup_business()
+    assert asked == [1] and d.company.text() == "" and d.address.text() == ""
+    d.close()
