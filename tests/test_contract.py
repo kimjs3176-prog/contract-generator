@@ -751,8 +751,8 @@ def test_update_pending_and_launch_flags(tmp_path):
                          target=tmp_path / "app", exe_name="앱.exe", pid=1234)
     assert ps1.read_bytes().startswith(b"\xef\xbb\xbf") and "1234" in ps1.read_text(encoding="utf-8-sig")
     assert len(calls) == 2 and calls[0][0] & updater.CREATE_BREAKAWAY_FROM_JOB and not calls[1][0] & updater.CREATE_BREAKAWAY_FROM_JOB
-    assert all(c[0] & updater.DETACHED_PROCESS for c in calls)
-    assert calls[1][1]["stdin"] is subprocess.DEVNULL and calls[1][1]["stdout"] is subprocess.DEVNULL
+    assert all(c[0] & updater.CREATE_NO_WINDOW and not c[0] & updater.DETACHED_PROCESS for c in calls)   # 콘솔 없이는 PowerShell 이 안 돈다
+    assert calls[1][1]["stdin"] is subprocess.DEVNULL and calls[1][1]["stderr"] is subprocess.STDOUT
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 에서만 (CI windows-latest)")
@@ -779,6 +779,8 @@ def test_update_survives_program_exit_on_windows(tmp_path):
         if (target / "_internal" / "new.txt").exists() and "다시 실행" in (log.read_text(encoding="utf-8-sig") if log.exists() else ""):
             break
         time.sleep(0.5)
-    text = log.read_text(encoding="utf-8-sig") if log.exists() else "(기록 없음 — 스크립트가 실행되지 않음)"
+    ps_out = work / "powershell.txt"
+    text = (log.read_text(encoding="utf-8-sig") if log.exists() else "(기록 없음 — 스크립트가 실행되지 않음)") + \
+        "\n--- powershell ---\n" + (ps_out.read_text(encoding="utf-8", errors="replace") if ps_out.exists() else "")
     assert (target / "_internal" / "new.txt").exists() and not (target / "_internal" / "old.txt").exists(), text
     assert "파일을 바꿨음" in text and not (target / "_internal.old").exists()

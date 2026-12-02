@@ -261,13 +261,18 @@ def launch(work: Path, new_dir: Path, log: Path | None = None, version: str = ""
     cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
            "-File", str(ps1)]
     popen = popen or subprocess.Popen
-    base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-              cwd=str(work))
+    # DETACHED_PROCESS(콘솔 없음)로 띄우면 PowerShell 이 시작하자마자 끝나 스크립트가 돌지 않았다 →
+    # 보이지 않는 콘솔을 따로 주는 CREATE_NO_WINDOW 로. 출력·오류는 작업 폴더에 남긴다 (실패 까닭 확인용).
+    base = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    out = open(work / "powershell.txt", "wb")
+    kw = dict(stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, close_fds=True, cwd=str(work))
     try:
-        popen(cmd, creationflags=base | CREATE_BREAKAWAY_FROM_JOB, **kw)
-    except OSError:                                    # 작업(Job)이 떼어 내기를 막으면 그대로
-        popen(cmd, creationflags=base, **kw)
+        try:
+            popen(cmd, creationflags=base | CREATE_BREAKAWAY_FROM_JOB, **kw)
+        except OSError:                                # 작업(Job)이 떼어 내기를 막으면 그대로
+            popen(cmd, creationflags=base, **kw)
+    finally:
+        out.close()                                    # 자식은 자기 핸들을 따로 가진다
     return ps1
 
 
