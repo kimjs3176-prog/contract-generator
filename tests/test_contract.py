@@ -644,8 +644,9 @@ def test_updater_release_check_and_extract(tmp_path):
     with pytest.raises(updater.UpdateError):
         updater.extract(bad, tmp_path / "x", "a.exe")
 
-    ps = updater.script(4321, new_dir, Path("C:/Program Files/O'Brien 앱"), "앱.exe", tmp_path)
-    assert "Wait-Process -Id 4321" in ps and "'C:/Program Files/O''Brien 앱'" in ps
+    target = Path("C:/Program Files/O'Brien 앱")                     # 작은따옴표는 '' 로 (경로 꼴은 운영체제 따라)
+    ps = updater.script(4321, new_dir, target, "앱.exe", tmp_path)
+    assert "Wait-Process -Id 4321" in ps and "'" + str(target).replace("'", "''") + "'" in ps
     assert "_internal.old" in ps and "Start-Process" in ps
     assert updater.install_dir() is None and not updater.can_self_update()     # 소스로 실행 중
 
