@@ -885,3 +885,32 @@ def test_pension_fields_for_key_check():
     ok = lambda url, params, body: json.dumps({"data": []}).encode()
     msg = cg.check_key("datagokr", "K", post=ok, get=get)
     assert "대표자 항목 있음" in msg and "wkplNm" in msg
+
+
+def test_business_extra_info():
+    """참고 정보: 국민연금(업종·가입자 수·적용일·형태)과 금융위(법인등록번호·설립일 등) — 있는 것만, 읽기 좋은 꼴로."""
+    import json
+    from contractgen.lookup import FSC_EXTRA, NPS_EXTRA, Workplace, extra_text, lookup_business, pension_detail, pick_extra
+    assert pick_extra({"vldtVlKrnNm": "식품 제조", "jnngpCnt": "12", "adptDt": "20190305", "wkplStylDvcd": "2",
+                       "scsnDt": "00000000"}, NPS_EXTRA) == [
+        ("업종", "식품 제조"), ("국민연금 가입자", "12명"), ("국민연금 적용일", "2019. 3. 5."), ("사업장 형태", "개인")]
+    assert extra_text(pick_extra({"crno": "1101111234567", "enpEstbDt": "20100102", "enpTlno": "063-123-4567"}, FSC_EXTRA)) == \
+        "법인등록번호 110111-1234567 · 설립일 2010. 1. 2. · 전화 063-123-4567"
+
+    detail = {"vldtVlKrnNm": "농업", "jnngpCnt": "3", "rprsntvNm": "김대표"}
+    get_detail = lambda url, params: json.dumps({"response": {"body": {"items": {"item": [detail]}}}}).encode()
+    w = pension_detail(Workplace("그린상회", "전주시", seq="77", extra=[("사업장 형태", "개인")]), "K", get=get_detail)
+    assert w.ceo == "김대표" and ("업종", "농업") in w.extra and ("국민연금 가입자", "3명") in w.extra
+    assert pension_detail(Workplace("x"), "K", get=None).extra == []              # 상세 번호 없으면 그대로
+
+    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+
+    def get(url, params):
+        if "getDetailInfo" in url:
+            return get_detail(url, params)
+        if "B552015" in url:
+            return json.dumps({"response": {"body": {"items": {"item": [
+                {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "seq": "77"}]}}}}).encode()
+        return json.dumps({"response": {"body": {"items": ""}}}).encode()
+    b = lookup_business("111-22-33333", "KEY", get=get, post=post)
+    assert b.ceo == "김대표" and ("업종", "농업") in b.extra and any("상호·대표자·주소" in n for n in b.notes)

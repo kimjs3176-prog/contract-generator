@@ -21,6 +21,7 @@ from .contract_batch import pick_template, read_contracts, run_batch, template_x
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
 from .lookup import digits as digits_of
+from .lookup import extra_text
 from .verify import verify
 
 PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가(원)", "점유율%", "기본율%", "국가지분%", "예정 실시료"]
@@ -1308,6 +1309,7 @@ class ContractDialog(QDialog):
             self.bizno.setText(biz.bizno)
             rec = partners.get(self.lib, biz.bizno)
             notes = list(biz.notes)
+            picked = None
             if biz.source == "fsc":         # 금융위 기업기본정보(법인) — 확인된 값
                 for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
                     ed.setText(v)
@@ -1317,8 +1319,13 @@ class ContractDialog(QDialog):
                 self._partner_values(rec)
                 notes = [n for n in notes if "직접 입력" not in n and "국민연금" not in n] + \
                     [f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)"]
-            elif biz.candidates:            # 국민연금 사업장 후보 — 하나면 채우고, 여럿이면 고른다 (기록은 확인 뒤에)
-                pick = biz.candidates[0] if len(biz.candidates) == 1 else self._choose_workplace(biz.candidates)
+            elif biz.source == "nps" or biz.candidates:   # 국민연금 사업장 — 하나면 채우고, 여럿이면 고른다 (기록은 확인 뒤에)
+                from .lookup import Workplace
+                if len(biz.candidates) > 1:
+                    pick = self._choose_workplace(biz.candidates)
+                else:                       # 하나: 조회에서 상세까지 더한 값
+                    pick = Workplace(name=biz.name, address=biz.address, ceo=biz.ceo)
+                picked = pick
                 self.ceo.setText("")
                 self.start_date.setText("")
                 if pick is not None:
@@ -1337,7 +1344,10 @@ class ContractDialog(QDialog):
                     ed.setText("")          # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
                 notes.append("입력한 뒤 개업일자를 넣고 [국세청 진위확인]으로 맞는지 확인할 수 있어요.")
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + notes
-            self.biz_status.setText(" · ".join(msg))
+            extra = biz.extra if biz.source in ("fsc", "nps") and not (rec and biz.source != "fsc") else []
+            self.biz_status.setText(" · ".join(msg) + (f"\n참고: {extra_text(extra)}" if extra else ""))
+            if picked is not None and len(biz.candidates) > 1:      # 목록에서 고른 곳은 상세(업종·가입자 수 등)를 더 본다
+                self._workplace_detail(picked, " · ".join(msg))
             (self.pat_no if self.company.text() else self.company).setFocus()   # 다음에 입력할 칸으로
 
         def fail(msg):
@@ -1345,11 +1355,23 @@ class ContractDialog(QDialog):
             QMessageBox.warning(self, "조회하지 못했어요", msg)
         self._run(lambda: lookup_business(no, key or ""), done, self.biz_btn, fail)
 
+    def _workplace_detail(self, w, head: str):
+        """고른 국민연금 사업장의 상세(업종·가입자 수·적용일·대표자)를 뒤에서 가져와 참고로 보여 준다."""
+        from .lookup import pension_detail
+        key = get_secret(self.lib, "datagokr") or ""
+
+        def done(d):
+            if d.ceo and not self.ceo.text().strip():
+                self.ceo.setText(d.ceo)
+            if d.extra:
+                self.biz_status.setText(head + f"\n참고: {extra_text(d.extra)}")
+        self._run(lambda: pension_detail(w, key), done, self.biz_btn, lambda msg: None)
+
     def _choose_workplace(self, cands):
         """국민연금 사업장 후보가 여럿일 때 고르기. 안 고르면 None."""
         from PySide6.QtWidgets import QInputDialog
         items = [f"{c.name}" + (f" ({c.ceo})" if c.ceo else "") + f" — {c.address or '주소 없음'}"
-                 + ("" if c.personal else " (법인)")
+                 + (f" [{extra_text(c.extra)}]" if c.extra else "") + ("" if c.personal else " (법인)")
                  + ("" if c.active else " (탈퇴)") for c in cands]
         text, ok = QInputDialog.getItem(self, "사업장 고르기",
                                         "국민연금 사업장 자료에서 사업자번호 앞 6자리가 같은 곳이에요.\n"

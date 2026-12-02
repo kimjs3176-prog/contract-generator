@@ -170,6 +170,7 @@ class Business:
     notes: list[str] = field(default_factory=list)   # 사람이 확인할 점
     candidates: list = field(default_factory=list)   # 국민연금 사업장 후보 (개인사업자, 여럿이면 사람이 고른다)
     source: str = ""         # 'fsc' 금융위 기업기본정보 / 'nps' 국민연금 사업장 (확인 안 된 후보) / '' 못 찾음
+    extra: list = field(default_factory=list)        # 참고 정보 [(이름, 값)] — 계약서에는 넣지 않는다
 
 
 def _post_json(url: str, params: dict, body: dict) -> bytes:
@@ -252,6 +253,7 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
         biz.ceo = (r.get("enpRprFnm") or "").strip()
         biz.address = " ".join(x for x in ((r.get("enpBsadr") or "").strip(), (r.get("enpDtadr") or "").strip()) if x)
         biz.source = "fsc"
+        biz.extra = pick_extra(r, FSC_EXTRA)
     else:
         _from_pension(biz, d, skey, get)
     return biz
@@ -267,7 +269,8 @@ def _from_pension(biz: Business, d: str, skey: str, get) -> None:
         return
     biz.candidates = cands
     if len(cands) == 1:
-        c = cands[0]
+        c = pension_detail(cands[0], skey, get=get, encoded=True)
+        biz.extra = c.extra
         biz.name, biz.address, biz.ceo, biz.source = c.name, c.address, c.ceo, "nps"
         what = "상호·대표자·주소" if c.ceo else "상호·주소"
         biz.notes.append(f"국민연금 사업장 자료({c.data_month} 기준)로 {what}를 채웠어요. "
@@ -293,6 +296,48 @@ class Workplace:
     personal: bool = True   # 개인 사업장 (법인이 아니면)
     active: bool = True     # 가입 상태 (탈퇴가 아니면)
     data_month: str = ""    # 자료 생성 연월 (YYYY-MM)
+    seq: str = ""           # 상세 조회 번호
+    extra: list = field(default_factory=list)   # 참고 정보 [(이름, 값)] — 업종·가입자 수·적용일 등
+
+
+# 참고로 보여 줄 항목 (응답에 있을 때만): (응답 항목 이름들, 화면 이름, 꼴)
+FSC_EXTRA = ((("crno",), "법인등록번호", "crno"), (("enpEstbDt",), "설립일", "date"),
+             (("sicNm", "enpMainBizNm"), "업종·주요사업", ""), (("enpEmpeCnt",), "종업원", "people"),
+             (("enpTlno",), "전화", ""), (("enpHmpgUrl",), "홈페이지", ""))
+NPS_EXTRA = ((("vldtVlKrnNm", "wkplIntpNm", "bzowrIntpNm"), "업종", ""), (("jnngpCnt",), "국민연금 가입자", "people"),
+             (("adptDt",), "국민연금 적용일", "date"), (("scsnDt",), "탈퇴일", "date"),
+             (("wkplStylDvcd",), "사업장 형태", "style"))
+
+
+def _fmt(value: str, kind: str) -> str:
+    v = str(value or "").strip()
+    d = digits(v)
+    if kind == "date" and len(d) >= 8:
+        return f"{d[:4]}. {int(d[4:6])}. {int(d[6:8])}."
+    if kind == "people" and d:
+        return f"{int(d):,}명"
+    if kind == "crno" and len(d) == 13:
+        return f"{d[:6]}-{d[6:]}"
+    if kind == "style":
+        return {"1": "법인", "2": "개인"}.get(v, v)
+    return v
+
+
+def pick_extra(row: dict, spec) -> list[tuple[str, str]]:
+    """응답 한 건에서 참고 정보 [(이름, 값)] — 있는 것만, 같은 이름은 한 번."""
+    out, seen = [], set()
+    for keys, label, kind in spec:
+        if label in seen:
+            continue
+        val = next((row.get(k) for k in keys if str(row.get(k) or "").strip() not in ("", "0", "00000000")), "")
+        if val:
+            out.append((label, _fmt(val, kind)))
+            seen.add(label)
+    return out
+
+
+def extra_text(extra) -> str:
+    return " · ".join(f"{k} {v}" for k, v in extra)
 
 
 def _rows(data: bytes) -> list[dict]:
@@ -328,6 +373,31 @@ def _ceo_of(row: dict) -> str:
         if isinstance(v, str) and v.strip() and any(t in k.lower() for t in ("rprs", "repr", "ceo", "대표")):
             return v.strip()
     return ""
+
+
+NPS_DETAIL = ("https://apis.data.go.kr/B552015/NpsBplcInfoInqireServiceV2/getDetailInfoSearchV2",
+              "https://apis.data.go.kr/B552015/NpsBplcInfoInqireService/getDetailInfoSearch")
+
+
+def pension_detail(w: Workplace, key: str, get=None, encoded: bool = False) -> Workplace:
+    """고른 사업장 한 곳의 상세(업종·가입자 수·적용일·대표자 등)를 더한다. 안 되면 그대로 돌려준다."""
+    if not w.seq:
+        return w
+    get = get or _get
+    skey = key if encoded else _service_key(key)
+    for base in NPS_DETAIL:
+        try:
+            rows = _rows(get(base, {"serviceKey": skey, "seq": w.seq, "dataType": "json"}))
+        except (LookupError, ValueError):
+            continue
+        if rows:
+            r = rows[0]
+            have = {k for k, _ in w.extra}
+            w.extra += [x for x in pick_extra(r, NPS_EXTRA) if x[0] not in have]
+            w.ceo = w.ceo or _ceo_of(r)
+            w.address = w.address or (r.get("wkplRoadNmDtlAddr") or "").strip()
+            return w
+    return w
 
 
 def pension_fields(key: str, get=None, sample: str = "2208162517") -> list[str]:
@@ -373,7 +443,8 @@ def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False) ->
             continue
         seen.add((name, addr))
         ym = str(r.get("dataCrtYm") or "")
-        out.append(Workplace(name=name, address=addr, bizno6=d[:6], ceo=_ceo_of(r),
+        out.append(Workplace(name=name, address=addr, bizno6=d[:6], ceo=_ceo_of(r), seq=str(r.get("seq") or ""),
+                             extra=pick_extra(r, NPS_EXTRA),
                              personal=str(r.get("wkplStylDvcd", "2")) != "1",
                              active=str(r.get("wkplJnngStcd", "1")) == "1",
                              data_month=f"{ym[:4]}-{ym[4:6]}" if len(ym) >= 6 else ym))
