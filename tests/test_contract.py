@@ -473,3 +473,38 @@ def test_template_selected_in_list_is_used(tmp_path, monkeypatch):
     d2._input = lambda: _input()
     d2._make()
     assert used == [want["path"]]
+
+
+def test_batch_picks_template_by_patent_kind(tmp_path):
+    """엑셀 일괄: '서식' 칸이 빈 계약은 특허 종류에 맞춰 서식을 고른다 — 출원 중이면 출원 중 서식, 등록이면 등록 서식.
+    '서식' 칸에 적은 서식은 그대로, 자동 선택을 끄면 기본 서식 그대로. 조회로 등록번호를 찾은 뒤 판단한다."""
+    from contractgen.contract_batch import COLUMNS, EXAMPLE, parse_rows, run_batch, template_kind
+    from contractgen.lookup import Patent
+    tpls = {Path(f).stem: f for f in FORMS.values()}
+    reg_name, pend_name = Path(FORMS["many"]).stem, Path(FORMS["pending"]).stem
+    assert template_kind(FORMS["many"]) == "등록" and template_kind(FORMS["pending"]) == "출원"
+
+    def row(key, app, reg, tpl=""):
+        r = [str(c) for c in EXAMPLE]
+        r[0], r[1], r[7], r[8], r[9] = key, tpl, app, reg, "발명"
+        return r
+    rows = [COLUMNS, row("A", "10-2020-0000001", ""),                 # 출원 중 → 출원 중 서식
+            row("B", "10-2020-0000002", "10-2345678"),                # 등록 → 기본(등록) 서식 그대로
+            row("C", "10-2020-0000003", "", reg_name),                # 서식 칸에 적음 → 그대로
+            row("D", "10-2020-0000004", "")]                          # 조회로 등록번호를 찾음 → 등록 서식
+    items = parse_rows(rows)
+
+    def lookup(no, key, kind=None):
+        return Patent(application_number=no, register_number="10-9999999" if no.endswith("4") else "",
+                      title="발명", status="등록" if no.endswith("4") else "공개")
+    run_batch(items, tpls, reg_name, tmp_path, kipris_key="K", auto_kind=True, patent_lookup=lookup)
+    used = {it.key: (it.used_template, bool(it.auto_reason), it.ok) for it in items}
+    assert used == {"A": (pend_name, True, True), "B": (reg_name, False, True),
+                    "C": (reg_name, False, True), "D": (reg_name, False, True)}
+    items = parse_rows(rows)                                           # 기본 서식이 출원 중 서식이면 등록 특허는 등록 서식으로
+    run_batch(items, tpls, pend_name, tmp_path / "2", auto_kind=True)
+    assert items[0].used_template == pend_name and not items[0].auto_reason
+    assert template_kind(tpls[items[1].used_template]) == "등록" and items[1].auto_reason
+    items = parse_rows(rows)                                           # 자동 선택을 끄면 기본 서식 그대로
+    run_batch(items, tpls, reg_name, tmp_path / "3", auto_kind=False)
+    assert items[0].used_template == reg_name

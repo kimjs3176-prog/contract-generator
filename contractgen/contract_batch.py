@@ -2,7 +2,7 @@
 
 엑셀 한 줄 = 계약 하나의 제품 하나. 같은 '계약번호' 줄은 한 계약으로 묶인다
 (계약 정보는 처음 채운 줄 값, 특허는 출원번호로 중복 없이 모으고, 제품은 줄마다 하나씩).
-'서식' 칸이 비면 화면에서 고른 기본 서식을 쓴다. 빈 칸은 (키가 있으면) KIPRIS·공공데이터로 채울 수 있다.
+'서식' 칸이 비면 화면에서 고른 기본 서식을 쓰고, 고르면 특허 종류(등록·출원)에 맞는 서식으로 바꾼다. 빈 칸은 (키가 있으면) KIPRIS·공공데이터로 채울 수 있다.
 
 결과: 계약마다 HWPX 파일 하나와, 계약별 결과·확인할 점을 적은 '생성결과.xlsx'.
 """
@@ -25,7 +25,8 @@ GUIDE = [
     ["· '계약' 시트에 한 줄에 제품 하나씩 적습니다. 같은 계약번호 줄은 한 계약서로 묶입니다."],
     ["· 계약 정보(상호·대표자·특허·기간 등)는 그 계약의 첫 줄에만 적어도 됩니다."],
     ["· 특허가 여럿이면 줄마다 출원번호·발명의 명칭을 다르게 적으면 모두 제1조에 들어갑니다."],
-    ["· '서식'에는 프로그램에 등록한 서식 이름을 적습니다. 비우면 화면에서 고른 기본 서식을 씁니다."],
+    ["· '서식'에는 프로그램에 등록한 서식 이름을 적습니다. 비우면 화면에서 고른 기본 서식을 쓰되, '특허 종류에 맞춰 서식 자동 선택'을"],
+    ["  켜 두면 특허가 모두 출원 중인 계약은 출원 중 직무발명 서식으로, 등록 특허가 있으면 등록 특허 서식으로 만듭니다."],
     ["· 날짜는 2026. 1. 1. / 2026-01-01 / 엑셀 날짜 모두 됩니다. 기본율이 비면 3%, 단위가 비면 '개'입니다."],
     ["· 등록번호·발명의 명칭·상호·대표자·주소가 비어 있으면, 설정에 인증키가 있을 때 KIPRIS·공공데이터포털로 채웁니다."],
     ["· 예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (프로그램이 계산합니다)."],
@@ -50,6 +51,8 @@ class BatchItem:
     notes: list[str] = field(default_factory=list)
     output: str = ""
     ok: bool = False
+    used_template: str = ""                               # 실제로 쓴 서식 (자동 선택이면 그 결과)
+    auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
 
 
 def _num(t: str, kind=float):
@@ -149,15 +152,78 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
     d.bizno = format_bizno(d.bizno) if d.bizno else d.bizno
 
 
+# ---------------------------------------------------------------- 특허 종류에 맞는 서식
+_KIND_CACHE: dict[tuple, str | None] = {}
+
+
+def template_kind(path: str | Path) -> str | None:
+    """서식이 어떤 특허용인지: '등록'(특허번호(출원번호)·{{특허번호}}) / '출원'(출원 중 직무발명) / None(모름)."""
+    from .hwpxio import HP, HwpxPackage, para_text, parse_xml
+    from .placeholders import fields_in
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_mtime, st.st_size)
+    except OSError:
+        return None
+    if key in _KIND_CACHE:
+        return _KIND_CACHE[key]
+    kind = None
+    try:
+        pkg = HwpxPackage.open(path)
+        roots = [parse_xml(pkg.files[sp]) for sp in pkg.section_paths()]
+        names = {n for r in roots for n in fields_in(r)}
+        if names:
+            if names & {"특허번호", "등록번호"}:
+                kind = "등록"
+            elif "출원번호" in names:
+                kind = "출원"
+        else:
+            text = " ".join(para_text(p) for r in roots for p in r.iter(f"{{{HP}}}p"))
+            if re.search(r"특허번호\s*\(\s*출원번호\s*\)\s*[:：]", text):
+                kind = "등록"
+            elif re.search(r"출원번호\s*[:：]", text):
+                kind = "출원"
+    except Exception:  # noqa: BLE001 — 못 읽는 서식은 '모름'
+        kind = None
+    _KIND_CACHE[key] = kind
+    return kind
+
+
+def patent_kind(data: ContractInput) -> str:
+    """계약 특허가 하나라도 등록번호가 있으면 '등록', 모두 출원 중이면 '출원'."""
+    return "등록" if any(p.register_number for p in data.patents) else "출원"
+
+
+def pick_template(it: BatchItem, templates: dict[str, str], default: str, auto: bool) -> tuple[str, str]:
+    """쓸 서식 이름과 (자동으로 바꿨으면) 그 까닭.
+    엑셀 '서식' 칸에 적었으면 그대로. 비었으면 기본 서식, auto 면 특허 종류(등록·출원)에 맞는 서식으로:
+    기본 서식이 맞는 종류면 기본 서식, 아니면 같은 종류의 첫 서식 (목록 차례)."""
+    if it.template or not auto:
+        return it.template or default, ""
+    want = patent_kind(it.data)
+    if default in templates and template_kind(templates[default]) == want:
+        return default, ""
+    seen = set()
+    for name, path in templates.items():
+        if path in seen:
+            continue
+        seen.add(path)
+        if template_kind(path) == want and Path(path).exists():
+            return name, f"특허가 {'모두 출원 중' if want == '출원' else '등록 특허'}이라 '{name}' 서식으로 만들었어요"
+    return default, ""
+
+
 def _safe(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")[:60] or "계약"
 
 
 def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, out_dir: str | Path,
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
-              patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None) -> Path:
+              patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
+              auto_kind: bool = False) -> Path:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
-    pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용)."""
+    pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
+    auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단)."""
     import contextlib
     from .verify import verify
     out_dir = Path(out_dir)
@@ -167,7 +233,7 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     with stack:
         for k, it in enumerate(items):
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-                 patent_lookup, business_lookup, verify)
+                 patent_lookup, business_lookup, verify, auto_kind)
             if pdf and it.ok:
                 try:
                     if maker is None:
@@ -181,16 +247,17 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
 
 
 def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-         patent_lookup, business_lookup, verify) -> None:
+         patent_lookup, business_lookup, verify, auto_kind=False) -> None:
     if progress:
         progress(k, len(items), it.key)
-    name = it.template or default
+    if kipris_key or data_key:                       # 조회로 등록번호를 채운 뒤에 특허 종류를 본다
+        enrich(it, kipris_key, data_key, patent_lookup, business_lookup)
+    name, why = pick_template(it, templates, default, auto_kind)
+    it.used_template, it.auto_reason = name, why
     path = templates.get(name)
     if not path or not Path(path).exists():
         it.notes.append(f"서식 '{name}'을(를) 찾지 못했습니다. 등록한 서식 이름을 확인하세요.")
         return
-    if kipris_key or data_key:
-        enrich(it, kipris_key, data_key, patent_lookup, business_lookup)
     problems = it.data.problems()
     if problems:
         it.notes += problems
@@ -209,7 +276,7 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
 def _report(items, default, out_dir: Path) -> Path:
     report = [["계약번호", "엑셀 줄", "상호", "서식", "총예정실시료(원)", "결과", "파일", "확인할 점"]]
     for it in items:
-        report.append([it.key, ", ".join(map(str, it.rows)), it.data.company, it.template or default,
+        report.append([it.key, ", ".join(map(str, it.rows)), it.data.company, (it.used_template or it.template or default) + (" (특허 종류로 자동)" if it.auto_reason else ""),
                        it.data.total_royalty, "만듦" if it.ok else "못 만듦", it.output, " / ".join(it.notes)])
     out = out_dir / "생성결과.xlsx"
     out.write_bytes(write_xlsx({"결과": report}, {"결과": [10, 9, 22, 22, 15, 8, 48, 80]}))
