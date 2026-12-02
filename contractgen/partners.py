@@ -1,0 +1,84 @@
+"""거래처 기록: 한 번 넣은 사업자 정보(상호·대표자·직함·주소·개업일자)를 이 PC에 남겨 다음에 자동으로 채운다.
+
+개인사업자는 공공 API 로 상호·대표자·주소를 찾을 수 없으므로, 직접 입력하거나 조회한 값을 사업자등록번호별로 기억한다.
+파일: <설정 폴더>/partners.json  { "1234567890": {"bizno", "company", "ceo", "ceo_title", "address", "start_date", "updated"} }
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import re
+from pathlib import Path
+
+FIELDS = ("company", "ceo", "ceo_title", "address", "start_date")
+
+
+def _digits(s: str) -> str:
+    return re.sub(r"\D", "", s or "")
+
+
+def _path(lib) -> Path:
+    return Path(lib.home) / "partners.json"
+
+
+def load(lib) -> dict[str, dict]:
+    try:
+        data = json.loads(_path(lib).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(lib, data: dict) -> None:
+    _path(lib).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def get(lib, bizno: str) -> dict | None:
+    d = _digits(bizno)
+    return load(lib).get(d) if len(d) == 10 else None
+
+
+def remember(lib, bizno: str, **values) -> bool:
+    """사업자 정보를 남긴다. 빈 값은 예전 값을 지우지 않는다. 남겼으면 True."""
+    d = _digits(bizno)
+    if len(d) != 10:
+        return False
+    vals = {k: (values.get(k) or "").strip() for k in FIELDS}
+    if not vals["company"]:
+        return False
+    data = load(lib)
+    rec = dict(data.get(d) or {})
+    rec.update({k: v for k, v in vals.items() if v})
+    rec["bizno"] = f"{d[:3]}-{d[3:5]}-{d[5:]}"
+    rec["updated"] = _dt.date.today().isoformat()
+    data[d] = rec
+    _save(lib, data)
+    return True
+
+
+def forget(lib, bizno: str) -> None:
+    data = load(lib)
+    if data.pop(_digits(bizno), None) is not None:
+        _save(lib, data)
+
+
+def by_company(lib) -> dict[str, dict]:
+    """상호 → 기록 (자동완성용). 같은 상호가 여럿이면 가장 최근 것."""
+    out: dict[str, dict] = {}
+    for rec in sorted(load(lib).values(), key=lambda r: r.get("updated", "")):
+        if rec.get("company"):
+            out[rec["company"]] = rec
+    return out
+
+
+def fill(lib, data) -> list[str]:
+    """ContractInput 의 빈 상호·대표자·주소(·직함)를 기록으로 채운다. 채운 항목 이름 목록."""
+    rec = get(lib, data.bizno)
+    if not rec:
+        return []
+    done = []
+    for attr, key, label in (("company", "company", "상호"), ("ceo", "ceo", "대표자"), ("address", "address", "주소")):
+        if not getattr(data, attr) and rec.get(key):
+            setattr(data, attr, rec[key])
+            done.append(label)
+    return done

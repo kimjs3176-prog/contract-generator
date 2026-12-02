@@ -20,6 +20,7 @@ from .contract import ContractInput, PatentRow, Product, fill_contract, won
 from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
+from .lookup import digits as digits_of
 from .verify import verify
 
 PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가(원)", "점유율%", "기본율%", "국가지분%", "예정 실시료"]
@@ -281,7 +282,7 @@ class ContractDialog(QDialog):
         self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요")
         self.bizno.setMaxLength(20)
         self.bizno.returnPressed.connect(self._bizno_enter)
-        self.bizno.editingFinished.connect(lambda: self.bizno.setText(format_bizno(self.bizno.text())))
+        self.bizno.editingFinished.connect(self._bizno_done)
         self.biz_btn = QPushButton("조회")
         self.biz_btn.setObjectName("soft")
         self.biz_btn.clicked.connect(self._lookup_business)
@@ -291,7 +292,18 @@ class ContractDialog(QDialog):
         self.ceo_title.setEditable(True)
         self.ceo_title.addItems(["대표이사", "대표", "공동대표이사"])
         self.address = QLineEdit()
+        # 개업일자 + 국세청 진위확인 (개인사업자도 대표자·개업일자가 맞는지 확인할 수 있다)
+        self.start_date = QLineEdit()
+        self.start_date.setPlaceholderText("개업일자 2019. 3. 5. (사업자등록증)")
+        self.start_date.setToolTip("사업자등록증의 '개업연월일'. 대표자 성명과 함께 국세청 자료와 맞는지 확인할 때 써요.")
+        self.start_date.returnPressed.connect(lambda: self.verify_btn.isVisible() and self._verify_business())
+        self.verify_btn = QPushButton("국세청 진위확인")
+        self.verify_btn.setObjectName("soft")
+        self.verify_btn.setToolTip("사업자등록번호·대표자 성명·개업일자(상호를 넣었으면 상호도)가 국세청 자료와 맞는지 확인해요.\n"
+                                   "개인사업자처럼 조회로 정보를 찾을 수 없을 때 직접 넣은 값을 확인하는 데 좋아요.")
+        self.verify_btn.clicked.connect(self._verify_business)
         self.biz_status = label("", "faint", wrap=True)
+        self._fill_partner_completer()
         grid.addWidget(label("사업자등록번호", "field"), 0, 0)
         row = QHBoxLayout()
         row.addWidget(self.bizno, 1)
@@ -311,6 +323,11 @@ class ContractDialog(QDialog):
         grid.addLayout(r2, 2, 1)
         grid.addWidget(label("주소", "field"), 3, 0)
         grid.addWidget(self.address, 3, 1)
+        grid.addWidget(label("개업일자", "field"), 4, 0)
+        r4 = QHBoxLayout()
+        r4.addWidget(self.start_date, 1)
+        r4.addWidget(self.verify_btn)
+        grid.addLayout(r4, 4, 1)
         grid.setColumnStretch(1, 1)
         l1.addLayout(grid)
         l1.addWidget(self.biz_status)
@@ -490,6 +507,7 @@ class ContractDialog(QDialog):
         has_biz = bool(get_secret(self.lib, "datagokr"))
         has_pat = bool(get_secret(self.lib, "kipris"))
         self.biz_btn.setVisible(has_biz)
+        self.verify_btn.setVisible(has_biz)
         self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요" if has_biz else "000-00-00000")
         self.biz_status.setText("" if has_biz else
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
@@ -832,6 +850,8 @@ class ContractDialog(QDialog):
             QMessageBox.warning(self, "엑셀을 읽지 못했어요", str(e))
             return
         self._batch_path = path
+        from .contract_batch import fill_from_partners
+        fill_from_partners(self.batch_items, self.lib)   # 개인사업자 등 빈 상호·대표자·주소를 거래처 기록으로 (미리보기에도)
         self._batch_base = [list(it.notes) for it in self.batch_items]
         self._batch_ran = False
         self.batch_reload.setEnabled(True)
@@ -951,7 +971,7 @@ class ContractDialog(QDialog):
             self._batch_progress = (k, n, key)
         auto = self.batch_auto.isChecked()
         w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify,
-                                           progress=progress, pdf=pdf, auto_kind=auto))
+                                           progress=progress, pdf=pdf, auto_kind=auto, partners_lib=self.lib))
         self.workers.append(w)
 
         def finish_ui():
@@ -963,6 +983,7 @@ class ContractDialog(QDialog):
 
         def done(report):
             self._batch_ran = True
+            self._fill_partner_completer()
             finish_ui()
             self.batch_open.show()
             self._show_batch()
@@ -1100,12 +1121,25 @@ class ContractDialog(QDialog):
         self.biz_status.setText("조회 중…")
 
         def done(biz):
+            from . import partners
             self.bizno.setText(biz.bizno)
-            for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
-                ed.setText(v)               # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
-            msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + biz.notes
+            rec = partners.get(self.lib, biz.bizno)
+            notes = list(biz.notes)
+            if biz.name:
+                for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
+                    ed.setText(v)
+                self._partner_filled = ""
+                self._remember_partner()
+            elif rec:                       # 개인사업자 등 기업정보에 없으면 거래처 기록으로
+                self._partner_values(rec)
+                notes = [n for n in notes if "직접 입력" not in n] + [f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)"]
+            else:
+                for ed in (self.company, self.ceo, self.address, self.start_date):
+                    ed.setText("")          # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
+                notes.append("입력한 뒤 개업일자를 넣고 [국세청 진위확인]으로 맞는지 확인할 수 있어요.")
+            msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + notes
             self.biz_status.setText(" · ".join(msg))
-            (self.pat_no if biz.name else self.company).setFocus()   # 다음에 입력할 칸으로
+            (self.pat_no if self.company.text() else self.company).setFocus()   # 다음에 입력할 칸으로
 
         def fail(msg):
             self.biz_status.setText("")
@@ -1113,8 +1147,9 @@ class ContractDialog(QDialog):
         self._run(lambda: lookup_business(no, key or ""), done, self.biz_btn, fail)
 
     def _reset_business(self):
-        for ed in (self.bizno, self.company, self.ceo, self.address):
+        for ed in (self.bizno, self.company, self.ceo, self.address, self.start_date):
             ed.clear()
+        self._partner_filled = ""
         self.ceo_title.setCurrentIndex(0)
         self._apply_key_state()                 # 안내 문구를 처음 상태로
         self.bizno.setFocus()
@@ -1126,12 +1161,89 @@ class ContractDialog(QDialog):
         self._apply_key_state()
         self.pat_no.setFocus()
 
+    def _bizno_done(self):
+        """사업자번호 칸을 벗어날 때: 꼴 맞추고, 거래처 기록이 있으면 채운다."""
+        self.bizno.setText(format_bizno(self.bizno.text()))
+        self._fill_from_partner()
+
     def _bizno_enter(self):
         self.bizno.setText(format_bizno(self.bizno.text()))
+        found = self._fill_from_partner()
         if self.biz_btn.isVisible() and self.biz_btn.isEnabled():
             self._lookup_business()
         else:
-            self.company.setFocus()
+            (self.pat_no if found else self.company).setFocus()
+
+    # ---------------------------------------------------------------- 거래처 기록
+    def _partner_values(self, rec: dict) -> None:
+        for ed, k in ((self.company, "company"), (self.ceo, "ceo"), (self.address, "address"),
+                      (self.start_date, "start_date")):
+            ed.setText(rec.get(k, ""))
+        if rec.get("ceo_title"):
+            self.ceo_title.setCurrentText(rec["ceo_title"])
+        if rec.get("bizno"):
+            self.bizno.setText(rec["bizno"])
+        self._partner_filled = digits_of(rec.get("bizno", ""))
+
+    def _fill_from_partner(self) -> bool:
+        """사업자번호에 맞는 거래처 기록이 있으면 상호·대표자·직함·주소·개업일자를 채운다.
+        칸이 비었거나 앞서 다른 거래처 기록으로 채운 값일 때만 (직접 고친 값은 그대로)."""
+        from . import partners
+        d = digits_of(self.bizno.text())
+        rec = partners.get(self.lib, d)
+        if not rec or getattr(self, "_partner_filled", "") == d:
+            return bool(rec)
+        empty = not any(e.text().strip() for e in (self.company, self.ceo, self.address))
+        if empty or getattr(self, "_partner_filled", ""):
+            self._partner_values(rec)
+            self.biz_status.setText(f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록) — 바뀐 것이 없는지 확인하세요.")
+        return True
+
+    def _fill_partner_completer(self):
+        """상호 칸 자동완성: 거래처 기록의 상호를 고르면 나머지도 채운다."""
+        from PySide6.QtCore import QStringListModel
+        from PySide6.QtWidgets import QCompleter
+        from . import partners
+        recs = partners.by_company(self.lib)
+        if not hasattr(self, "_completer"):
+            self._completer = QCompleter(self)
+            self._completer.setCaseSensitivity(Qt.CaseInsensitive)
+            self._completer.setFilterMode(Qt.MatchContains)
+            self._completer.setModel(QStringListModel(self._completer))
+            self._completer.activated.connect(self._partner_chosen)
+            self.company.setCompleter(self._completer)
+        self._completer.model().setStringList(sorted(recs))
+
+    def _partner_chosen(self, name: str):
+        from . import partners
+        rec = partners.by_company(self.lib).get(name)
+        if rec:
+            self._partner_values(rec)
+            self.biz_status.setText(f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)")
+
+    def _remember_partner(self, data=None):
+        from . import partners
+        d = data or self._input()
+        if partners.remember(self.lib, d.bizno, company=d.company, ceo=d.ceo, ceo_title=d.ceo_title,
+                             address=d.address, start_date=self.start_date.text()):
+            self._fill_partner_completer()
+
+    # ---------------------------------------------------------------- 국세청 진위확인
+    def _verify_business(self):
+        from .lookup import validate_business
+        key = get_secret(self.lib, "datagokr")
+        args = (self.bizno.text(), key or "", self.ceo.text(), self.start_date.text(), self.company.text())
+        self.biz_status.setText("국세청 진위확인 중…")
+
+        def done(v):
+            self.biz_status.setText(("✔ " if v.valid and v.name_ok is not False else "! ") + v.message)
+            if v.valid and v.name_ok is not False:
+                self._remember_partner()           # 맞는 값은 거래처 기록으로 남긴다 (개업일자 포함)
+
+        def fail(msg):
+            self.biz_status.setText("")
+            QMessageBox.warning(self, "진위확인을 하지 못했어요", msg)
+        self._run(lambda: validate_business(*args), done, self.verify_btn, fail)
 
     def _patent_numbers(self) -> set[str]:
         """표에 이미 있는 출원·등록번호 (숫자만) — 같은 특허를 두 번 넣지 않게."""
@@ -1227,6 +1339,7 @@ class ContractDialog(QDialog):
             return
         Path(path).write_bytes(out)
         self.lib.set_config(save_dir=str(Path(path).parent))
+        self._remember_partner(data)                  # 다음에 같은 사업자번호면 자동으로 채운다
         msg = f"{Path(path).name} 로 저장했어요."
         if missing:
             msg += "\n\n양식에서 찾지 못해 채우지 못한 자리:\n· " + "\n· ".join(missing)
