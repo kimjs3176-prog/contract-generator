@@ -419,3 +419,33 @@ def test_rename_templates(tmp_path):
         rename_template_file(lib, templates(lib)[-1], "a/b")
     with pytest.raises(ValueError):
         rename_template_file(lib, templates(lib)[0], "x")                    # 기본 서식 파일은 그대로
+
+
+def test_enter_does_not_open_key_dialog(tmp_path, monkeypatch):
+    """입력칸에서 Enter 를 눌러도 창의 기본 버튼([인증키 설정…])이 눌리지 않는다. 사업자번호 칸은 Enter 로 조회한다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    opened = []
+    monkeypatch.setattr(cg.KeyDialog, "exec", lambda self: opened.append(1) or 0)
+    monkeypatch.setattr(cg, "get_secret", lambda lib, name: "KEY")           # 인증키가 있는 상태
+    looked = []
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    monkeypatch.setattr(d, "_lookup_business", lambda: looked.append("biz"))
+    monkeypatch.setattr(d, "_lookup_patent", lambda: looked.append("pat"))
+    d.pat_no.returnPressed.disconnect()
+    d.pat_no.returnPressed.connect(lambda: looked.append("pat"))
+    d._apply_key_state()
+    d.show()
+    for edit, text in ((d.bizno, "1234567890"), (d.pat_no, "10-2345678"), (d.company, "가"), (d.ceo, "나")):
+        edit.setFocus()
+        edit.setText(text)
+        QTest.keyClick(edit, Qt.Key_Return)
+        QTest.keyClick(edit, Qt.Key_Enter)
+        app.processEvents()
+    assert opened == [], "Enter 로 인증키 설정 창이 열렸습니다"
+    assert looked.count("biz") == 2 and looked.count("pat") == 2
+    d.close()

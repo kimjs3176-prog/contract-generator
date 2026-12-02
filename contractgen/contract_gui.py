@@ -471,7 +471,19 @@ class ContractDialog(QDialog):
         if e.key() == Qt.Key_Escape:            # 실수로 Esc 를 눌러 입력하던 내용이 사라지지 않게
             e.ignore()
             return
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            # 입력칸에서 Enter 를 누르면 QDialog 는 '기본 버튼'(맨 처음 만든 [인증키 설정…])을 누른다.
+            # 입력칸의 Enter 동작(조회·추가)은 각 칸의 returnPressed 가 맡으므로 창에서는 삼킨다.
+            e.accept()
+            return
         super().keyPressEvent(e)
+
+    def showEvent(self, e):
+        # 버튼이 포커스를 받으면 기본 버튼이 되는 Qt 기본값도 끈다 (Enter 로 엉뚱한 버튼이 눌리지 않게)
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+        super().showEvent(e)
 
     def _apply_key_state(self):
         """인증키가 있으면 조회, 없으면 직접 입력하게 버튼·안내를 바꾼다 (키를 바꾼 뒤에도 다시 부른다)."""
