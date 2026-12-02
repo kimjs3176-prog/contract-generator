@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .contract import ContractInput, PatentRow, Product, fill_contract, won
-from .contract_batch import read_contracts, run_batch, template_xlsx
+from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
 from .verify import verify
@@ -577,6 +577,8 @@ class ContractDialog(QDialog):
         if 0 <= r < len(rows) and self.tpl_list.selectedItems():
             self.lib.set_config(contract_tpl_selected=rows[r]["path"])
         self._update_using()
+        if hasattr(self, "batch_auto"):                # 엑셀 목록의 '서식' 미리보기도 새 기본 서식으로
+            self._show_batch()
 
     def _update_using(self):
         """아래 줄에 지금 고른 서식을 보여 준다."""
@@ -747,7 +749,7 @@ class ContractDialog(QDialog):
         bh = self.batch_table.horizontalHeader()
         for i in (0, 1, 4, 5, 6):
             bh.setSectionResizeMode(i, QHeaderView.ResizeToContents)
-        for i, wd in ((2, 170), (3, 170)):
+        for i, wd in ((2, 170), (3, 240)):
             self.batch_table.setColumnWidth(i, wd)
         bh.setSectionResizeMode(7, QHeaderView.Stretch)
         self.batch_empty = self._label("엑셀을 고르면 여기에 계약 목록이 나와요. 처음이면 [엑셀 양식 내려받기…]로 양식을 받아 적으세요.",
@@ -766,6 +768,13 @@ class ContractDialog(QDialog):
         top = QHBoxLayout()
         self.batch_using = self._label("", "sub")
         top.addWidget(self.batch_using, 1)
+        self.batch_auto = QCheckBox("특허 종류에 맞춰 서식 자동 선택")
+        self.batch_auto.setToolTip("엑셀 '서식' 칸이 빈 계약은 특허가 모두 출원 중이면 '출원 중 직무발명' 서식으로, "
+                                   "등록 특허면 등록 특허 서식으로 만들어요.\n고른 기본 서식이 맞는 종류면 그대로 써요. "
+                                   "'서식' 칸에 적은 서식은 바꾸지 않아요.")
+        self.batch_auto.setChecked(self.lib.config().get("batch_auto_kind", True))
+        self.batch_auto.toggled.connect(lambda v: (self.lib.set_config(batch_auto_kind=v), self._show_batch()))
+        top.addWidget(self.batch_auto)
         self.batch_lookup = QCheckBox("빈 칸은 조회해서 채우기")
         self.batch_lookup.setChecked(True)
         top.addWidget(self.batch_lookup)
@@ -864,15 +873,18 @@ class ContractDialog(QDialog):
             else:
                 state, color = "준비됨", GREEN
                 ready += 1
-            vals = [state, it.key, it.data.company, it.template or "(기본 서식)", str(len(it.data.patents)),
+            tpl_text, tpl_tip = self._batch_template_text(it)
+            vals = [state, it.key, it.data.company, tpl_text, str(len(it.data.patents)),
                     str(len(it.data.products)), f"{it.data.total_royalty:,}원",
                     " / ".join(x for x in ([f"파일: {it.output}"] if it.output else []) + notes if x)]
             for c, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
                 if c == 0:
                     cell.setForeground(QBrush(QColor(color)))
-                if c in (2, 3):
+                if c == 2:
                     cell.setToolTip(v)
+                if c == 3:
+                    cell.setToolTip(tpl_tip or v)
                 if c == 7 and notes:
                     cell.setToolTip("\n".join(([f"파일: {it.output}"] if it.output else []) + notes))
                     cell.setForeground(QBrush(QColor(WARN)))
@@ -887,6 +899,21 @@ class ContractDialog(QDialog):
             if n:
                 parts.append(f"{label_} {n}")
         self.batch_summary.setText(" · ".join(parts))
+
+    def _batch_template_text(self, it) -> tuple[str, str]:
+        """목록의 '서식' 칸 글과 툴팁. 만든 뒤면 실제로 쓴 서식, 전이면 쓸 서식을 미리 보여 준다."""
+        if it.used_template and (it.ok or self._batch_ran):
+            return ("자동 · " if it.auto_reason else "") + it.used_template, it.auto_reason
+        if it.template:
+            return it.template, "엑셀 '서식' 칸에 적은 서식"
+        sel = self._selected_template()
+        default = sel["name"] if sel else ""
+        name, why = pick_template(it, template_aliases(self.lib), default, self.batch_auto.isChecked())
+        tip = why or "고른 기본 서식"
+        if self.batch_auto.isChecked() and self.batch_lookup.isChecked() and any(
+                not p.register_number for p in it.data.patents):
+            tip += "\n등록번호가 빈 특허는 조회로 등록번호를 찾으면 등록 특허 서식으로 바뀔 수 있어요."
+        return ("자동 · " if why else "") + name, tip
 
     def _batch_tick(self):
         p = self._batch_progress
@@ -922,8 +949,9 @@ class ContractDialog(QDialog):
 
         def progress(k, n, key):                   # 작업 스레드에서 부른다 — 값만 남기고 화면은 타이머가 그린다
             self._batch_progress = (k, n, key)
+        auto = self.batch_auto.isChecked()
         w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify,
-                                           progress=progress, pdf=pdf))
+                                           progress=progress, pdf=pdf, auto_kind=auto))
         self.workers.append(w)
 
         def finish_ui():
