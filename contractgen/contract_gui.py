@@ -216,7 +216,14 @@ class ContractDialog(QDialog):
         head = QHBoxLayout()
         htxt = QVBoxLayout()
         htxt.setSpacing(2)
-        htxt.addWidget(label("기술이전 계약서 만들기", "h2"))
+        from . import __version__
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        trow.addWidget(label("기술이전 계약서 만들기", "h2"))
+        self.version_label = label(f"버전 {__version__}", "faint")
+        trow.addWidget(self.version_label, 0, Qt.AlignBottom)
+        trow.addStretch(1)
+        htxt.addLayout(trow)
         htxt.addWidget(label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub"))
         head.addLayout(htxt, 1)
         keys = QPushButton("인증키 설정…")
@@ -228,6 +235,10 @@ class ContractDialog(QDialog):
         head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
         self._new_release = None
+        from .updater import after_update_message
+        msg = after_update_message(lib)                # 업데이트하고 처음 켰으면 바뀐 점을 한 번 알려 준다
+        if msg:
+            QTimer.singleShot(300, lambda: QMessageBox.information(self, "업데이트했어요", msg))
         import sys as _sys
         if getattr(_sys, "frozen", False) and cfg.get("auto_update_check", True):   # exe 로 켰을 때만, 조금 뒤에
             QTimer.singleShot(1500, lambda: self._check_update(quiet=True))

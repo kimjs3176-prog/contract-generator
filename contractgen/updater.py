@@ -29,6 +29,36 @@ ASSET = "contract-generator-windows.zip"
 TIMEOUT = 15
 
 
+# 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
+CHANGES: dict[str, list[str]] = {
+    "1.5.1": ["창 머리줄에 지금 버전을 보여 줘요.",
+              "새 버전으로 업데이트한 뒤 처음 켜면 바뀐 점을 알려 줘요 (지금 보고 있는 이 안내)."],
+    "1.5.0": ["인증키는 [인증키 설정…]에서 각자 넣어요 — [키 확인]으로 바로 시험할 수 있어요.",
+              "프로그램 안에서 새 버전을 받아 설치해요 ([업데이트 확인])."],
+}
+
+
+def changes_since(previous: str, current: str = __version__) -> list[tuple[str, list[str]]]:
+    """previous 다음부터 current 까지의 바뀐 점 [(버전, [항목])], 새 버전부터."""
+    pv, cv = parse_version(previous), parse_version(current)
+    return sorted(((v, items) for v, items in CHANGES.items() if pv < parse_version(v) <= cv),
+                  key=lambda x: parse_version(x[0]), reverse=True)
+
+
+def after_update_message(lib, current: str = __version__) -> str:
+    """업데이트하고 처음 켰으면 안내 글, 아니면 빈 글. 지금 버전을 설정에 남긴다 (처음 설치면 조용히)."""
+    last = lib.config().get("last_version", "")
+    if last != current:
+        lib.set_config(last_version=current)
+    if not last or parse_version(last) >= parse_version(current):
+        return ""
+    lines = [f"{last} → {current} 로 업데이트했어요.", ""]
+    for v, items in changes_since(last, current):
+        lines.append(f"■ {v}")
+        lines += [f"  · {x}" for x in items]
+    return "\n".join(lines)
+
+
 class UpdateError(RuntimeError):     # 화면에 그대로 보여 줄 오류
     pass
 
