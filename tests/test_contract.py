@@ -320,7 +320,7 @@ def test_contract_special_terms(tmp_path):
         assert missing == [] and re.search(r"\(특약사항\) 1\. 기술지도 1회$", L[i]) and L[i + 1] == "2. 분할 납부", t["name"]
         assert "없음" not in L[i]
     row = ["2026-001", "", "주식회사 가", "김가", "", "123-45-67890", "서울", "10-2020-0123456", "", "키트",
-           "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회"]
+           "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회", ""]
     assert len(row) == len(COLUMNS)
     assert parse_rows([COLUMNS, row])[0].data.special == "기술지도 1회"
 
@@ -519,3 +519,119 @@ def test_quarantine_forms_signature_lines(kind):
     i = next(k for k, ln in enumerate(L) if ln.startswith("실시권자 :"))
     assert missing == [] and L[i:i + 4] == ["실시권자 : 주식회사 예시바이오", "[사업자등록번호 : 123-45-67890]",
                                             "세종특별자치시 예시로 1", "대표이사 홍길동 (인)"]
+
+
+def test_validate_business_request_and_result():
+    """국세청 진위확인: 사업자번호·대표자·개업일자(+상호는 둘째 건)로 보내고, 일치·불일치·상호 불일치를 가린다."""
+    import json
+    from contractgen.lookup import LookupError, start_date_digits, validate_business
+    assert start_date_digits("2019. 3. 5.") == start_date_digits("2019-03-05") == start_date_digits("20190305") == "20190305"
+    sent = []
+
+    def post(answers):
+        def _post(url, params, body):
+            sent.append((url, body))
+            return json.dumps({"status_code": "OK", "data": [
+                {"valid": a, "status": {"b_stt": "계속사업자"}} for a in answers]}).encode()
+        return _post
+    v = validate_business("123-45-67890", "KEY", "홍길동", "2019. 3. 5.", "그린상회", post=post(["01", "01"]))
+    url, body = sent[-1]
+    assert url.endswith("/validate") and body == {"businesses": [
+        {"b_no": "1234567890", "start_dt": "20190305", "p_nm": "홍길동"},
+        {"b_no": "1234567890", "start_dt": "20190305", "p_nm": "홍길동", "b_nm": "그린상회"}]}
+    assert v.valid and v.name_ok and "일치" in v.message and v.status == "계속사업자"
+    v = validate_business("1234567890", "KEY", "홍길동", "20190305", "다른상회", post=post(["01", "02"]))
+    assert v.valid and v.name_ok is False and "상호" in v.message
+    v = validate_business("1234567890", "KEY", "김철수", "20190305", post=post(["02"]))
+    assert not v.valid and v.name_ok is None and "맞지 않" in v.message
+    for bad in (("123", "홍길동", "20190305"), ("1234567890", "", "20190305"), ("1234567890", "홍길동", "언젠가")):
+        with pytest.raises(LookupError):
+            validate_business(bad[0], "KEY", bad[1], bad[2], post=post(["01"]))
+
+
+def test_partners_records(tmp_path):
+    """거래처 기록: 남기고(빈 값은 예전 값 유지), 사업자번호로 찾고, 빈 칸만 채운다."""
+    from contractgen import partners
+    from contractgen.contract import ContractInput
+    lib = Library(tmp_path / "lib")
+    assert partners.remember(lib, "123-45-67890", company="그린상회", ceo="홍길동", ceo_title="대표",
+                             address="전주시", start_date="2019. 3. 5.")
+    assert not partners.remember(lib, "123", company="x") and not partners.remember(lib, "1112233333", company="")
+    partners.remember(lib, "1234567890", company="그린상회", ceo="", address="전주시 덕진구")
+    rec = partners.get(lib, "1234567890")
+    assert rec["ceo"] == "홍길동" and rec["address"] == "전주시 덕진구" and rec["bizno"] == "123-45-67890"
+    assert "그린상회" in partners.by_company(lib)
+    d = ContractInput(bizno="123-45-67890", ceo="직접 적은 대표")
+    assert partners.fill(lib, d) == ["상호", "주소"] and d.ceo == "직접 적은 대표" and d.company == "그린상회"
+    partners.forget(lib, "123-45-67890")
+    assert partners.get(lib, "1234567890") is None
+
+
+def test_batch_uses_partner_records_and_validation(tmp_path):
+    """엑셀 일괄: 빈 상호·대표자·주소는 거래처 기록으로, 개업일자가 있으면 진위확인, 만든 사업자는 기록에 남긴다."""
+    from contractgen import partners
+    from contractgen.contract_batch import COLUMNS, EXAMPLE, parse_rows, run_batch
+    from contractgen.lookup import Validation
+    lib = Library(tmp_path / "lib")
+    partners.remember(lib, "111-22-33333", company="개인 그린상회", ceo="홍길동", ceo_title="대표", address="전주시")
+
+    def row(key, bizno, company="", start=""):
+        r = [str(c) for c in EXAMPLE]
+        r[0], r[2], r[3], r[5], r[6], r[9], r[-1] = key, company, "", bizno, "", "발명", start
+        return r
+    rows = [COLUMNS, row("A", "111-22-33333"), row("B", "444-55-66666", "새회사", "2020. 1. 1.")]
+    rows[2][3], rows[2][6] = "김새", "서울"
+    items = parse_rows(rows)
+    calls = []
+
+    def validate(bizno, key, ceo, start, company=""):
+        calls.append((bizno, ceo, start))
+        return Validation(valid=False, message="국세청 자료와 맞지 않아요")
+    tpls = {Path(FORMS["many"]).stem: FORMS["many"]}
+    import json
+    status_calls = []
+
+    def status_post(url, params, body):                    # 국세청 상태조회: 모든 계약을 한 번에, B 는 폐업
+        status_calls.append(body["b_no"])
+        return json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"},
+                                    {"b_no": "4445566666", "b_stt": "폐업자", "b_stt_cd": "03",
+                                     "end_dt": "20250310"}]}).encode()
+    run_batch(items, tpls, Path(FORMS["many"]).stem, tmp_path / "out", data_key="K", partners_lib=lib, validate=validate,
+              status_post=status_post)
+    a, b = items
+    assert status_calls == [["1112233333", "4445566666"]]
+    assert any("폐업자" in n and "2025. 3. 10." in n for n in b.notes) and not any("폐업" in n for n in a.notes)
+    assert a.ok and a.data.company == "개인 그린상회" and a.data.ceo == "홍길동" and any("거래처 기록" in n for n in a.notes)
+    assert calls == [("444-55-66666", "김새", "2020. 1. 1.")]                    # 개업일자가 있는 계약만
+    assert b.ok and any("진위확인" in n for n in b.notes)
+    assert partners.get(lib, "444-55-66666")["start_date"] == "2020. 1. 1."      # 만든 사업자는 기록에 남는다
+
+
+def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
+    """화면: 사업자번호를 넣으면 거래처 기록으로 채우고, 조회에서 못 찾은 개인사업자도 기록으로 채운다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen import partners
+    from contractgen.lookup import Business
+    app = QApplication.instance() or QApplication([])
+    lib = Library(tmp_path / "lib")
+    partners.remember(lib, "111-22-33333", company="개인 그린상회", ceo="홍길동", ceo_title="대표", address="전주시",
+                      start_date="2019. 3. 5.")
+    d = cg.ContractDialog(lib)
+    d.bizno.setText("1112233333")
+    d._bizno_done()
+    assert (d.company.text(), d.ceo.text(), d.ceo_title.currentText(), d.address.text(), d.start_date.text()) == \
+        ("개인 그린상회", "홍길동", "대표", "전주시", "2019. 3. 5.")
+    d.company.setText("내가 고친 이름")                                     # 직접 고친 값은 다시 덮지 않는다
+    d._bizno_done()
+    assert d.company.text() == "내가 고친 이름"
+    monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key: Business(bizno="111-22-33333", status="계속사업자",
+                                                                        notes=["기업기본정보에 없는 사업자입니다. 직접 입력하세요."]))
+    d._lookup_business()
+    assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
+    d._reset_business()
+    d.company.setText("개인 그린상회")
+    d._partner_chosen("개인 그린상회")                                        # 상호 자동완성으로 고르면
+    assert d.bizno.text() == "111-22-33333" and d.ceo.text() == "홍길동"

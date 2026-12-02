@@ -17,8 +17,9 @@ from .xlsx import date_value, read_sheets, write_xlsx
 
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
            "출원번호", "등록번호", "발명의 명칭", "실시 시작일", "실시기간(년)", "계약일",
-           "실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "특약사항"]
-WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40]
+           "실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "특약사항",
+           "개업일자"]
+WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40, 13]
 GUIDE = [
     ["엑셀로 계약서 여러 건 만들기 — 작성 방법"],
     [""],
@@ -31,9 +32,11 @@ GUIDE = [
     ["· 등록번호·발명의 명칭·상호·대표자·주소가 비어 있으면, 설정에 인증키가 있을 때 KIPRIS·공공데이터포털로 채웁니다."],
     ["· 예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (프로그램이 계산합니다)."],
     ["· 특약사항은 비우면 서식의 '없음' 그대로입니다. 한 칸 안에서 Alt+Enter 로 줄을 바꾸면 줄마다 한 문단이 됩니다."],
+    ["· 상호·대표자·주소가 비어 있으면 이 PC의 거래처 기록(전에 계약서를 만든 사업자)으로 채웁니다. 개인사업자도 됩니다."],
+    ["· 개업일자(사업자등록증의 개업연월일, 선택)를 적으면 인증키가 있을 때 사업자번호·대표자·개업일자가 국세청 자료와 맞는지 확인합니다."],
 ]
 EXAMPLE = ["2026-001", "", "주식회사 예시바이오", "홍길동", "대표이사", "123-45-67890", "○○도 ○○시 ○○로 123",
-           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, ""]
+           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", ""]
 
 
 def template_xlsx(template_names: list[str] | None = None) -> bytes:
@@ -52,6 +55,7 @@ class BatchItem:
     output: str = ""
     ok: bool = False
     used_template: str = ""                               # 실제로 쓴 서식 (자동 선택이면 그 결과)
+    start_date: str = ""                                  # 개업일자 (국세청 진위확인용, 선택)
     auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
 
 
@@ -85,6 +89,7 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         it.rows.append(n)
         d = it.data
         it.template = it.template or g("서식")
+        it.start_date = it.start_date or g("개업일자")
         d.company = d.company or g("상호")
         d.ceo = d.ceo or g("대표자")
         if g("대표자 직함"):
@@ -117,6 +122,55 @@ def read_contracts(path: str | Path) -> list[BatchItem]:
     return parse_rows(rows)
 
 
+def fill_from_partners(items: list[BatchItem], lib) -> None:
+    """비어 있는 상호·대표자·주소·개업일자를 거래처 기록으로 채운다 (개인사업자도)."""
+    from . import partners
+    for it in items:
+        done = partners.fill(lib, it.data)
+        rec = partners.get(lib, it.data.bizno) or {}
+        if not it.start_date and rec.get("start_date"):
+            it.start_date = rec["start_date"]
+        if done:
+            note = f"거래처 기록으로 {'·'.join(done)} 채움"
+            if note not in it.notes:
+                it.notes.append(note)
+
+
+def check_statuses(items: list[BatchItem], data_key: str, status_post=None) -> None:
+    """모든 계약의 사업자번호를 국세청 상태조회로 한 번에 확인 — 휴업·폐업·미등록이면 확인할 점으로.
+    (상호·대표자·주소를 엑셀에 다 적은 계약도 확인한다.)"""
+    from .lookup import LookupError, business_statuses, digits, status_note
+    if not data_key:
+        return
+    try:
+        rows = business_statuses([it.data.bizno for it in items], data_key, post=status_post)
+    except LookupError as e:
+        for it in items:
+            it.notes.append(f"국세청 상태조회 실패: {e}")
+        return
+    for it in items:
+        d = digits(it.data.bizno)
+        if len(d) == 10:
+            note = status_note(rows.get(d, {}))
+            if note and note not in it.notes:
+                it.notes.append(note)
+
+
+def verify_business(item: BatchItem, data_key: str, validate=None) -> None:
+    """개업일자가 있으면 국세청 진위확인 — 맞지 않으면 확인할 점으로 남긴다 (계약서는 만든다)."""
+    from .lookup import LookupError, validate_business
+    d = item.data
+    if not (data_key and item.start_date and d.bizno and d.ceo):
+        return
+    try:
+        v = (validate or validate_business)(d.bizno, data_key, d.ceo, item.start_date, d.company)
+    except LookupError as e:
+        item.notes.append(f"국세청 진위확인 실패: {e}")
+        return
+    if not v.valid or v.name_ok is False:
+        item.notes.append("국세청 진위확인: " + v.message)
+
+
 def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None) -> None:
     """비어 있는 특허·사업자 정보를 조회로 채운다 (키가 있을 때만). 조회 실패는 확인할 점으로 남긴다."""
     from .lookup import LookupError, format_application, format_bizno, lookup_business, lookup_patent
@@ -146,7 +200,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
             d.company = d.company or biz.name
             d.ceo = d.ceo or biz.ceo
             d.address = d.address or biz.address
-            item.notes += biz.notes
+            item.notes += [n for n in biz.notes if n not in item.notes]
         except LookupError as e:
             item.notes.append(f"사업자 조회 실패: {e}")
     d.bizno = format_bizno(d.bizno) if d.bizno else d.bizno
@@ -220,20 +274,28 @@ def _safe(name: str) -> str:
 def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, out_dir: str | Path,
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
               patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
-              auto_kind: bool = False) -> Path:
+              auto_kind: bool = False, partners_lib=None, validate=None, status_post=None) -> Path:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
     pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
-    auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단)."""
+    auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
+    partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
     from .verify import verify
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if partners_lib is not None:
+        fill_from_partners(items, partners_lib)
+    check_statuses(items, data_key, status_post)          # 휴·폐업 확인 (한 번에)
     stack = contextlib.ExitStack()
     maker = None
     with stack:
         for k, it in enumerate(items):
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-                 patent_lookup, business_lookup, verify, auto_kind)
+                 patent_lookup, business_lookup, verify, auto_kind, validate)
+            if it.ok and partners_lib is not None:
+                from . import partners
+                partners.remember(partners_lib, it.data.bizno, company=it.data.company, ceo=it.data.ceo,
+                                  ceo_title=it.data.ceo_title, address=it.data.address, start_date=it.start_date)
             if pdf and it.ok:
                 try:
                     if maker is None:
@@ -247,11 +309,12 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
 
 
 def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-         patent_lookup, business_lookup, verify, auto_kind=False) -> None:
+         patent_lookup, business_lookup, verify, auto_kind=False, validate=None) -> None:
     if progress:
         progress(k, len(items), it.key)
     if kipris_key or data_key:                       # 조회로 등록번호를 채운 뒤에 특허 종류를 본다
         enrich(it, kipris_key, data_key, patent_lookup, business_lookup)
+    verify_business(it, data_key, validate)
     name, why = pick_template(it, templates, default, auto_kind)
     it.used_template, it.auto_reason = name, why
     path = templates.get(name)

@@ -178,6 +178,35 @@ def _post_json(url: str, params: dict, body: dict) -> bytes:
     return _open(req)
 
 
+def status_note(row: dict) -> str:
+    """국세청 상태조회 한 건 → 확인할 점 (계속사업자면 빈 글). 폐업이면 폐업일자도."""
+    cd, stt = row.get("b_stt_cd"), row.get("b_stt") or ""
+    if cd in ("02", "03"):
+        end = row.get("end_dt") or ""
+        end = f" (폐업일 {end[:4]}. {int(end[4:6])}. {int(end[6:8])}.)" if cd == "03" and len(end) == 8 and end.isdigit() else ""
+        return f"국세청 상태가 '{stt}'입니다{end}. 계약 가능한지 확인하세요."
+    if not cd:
+        return "국세청에 등록되지 않은 사업자등록번호입니다. 번호를 확인하세요."
+    return ""
+
+
+def business_statuses(biznos: list[str], key: str, post=None) -> dict[str, dict]:
+    """여러 사업자번호의 국세청 상태를 한 번에 (요청 한 번에 100건까지). {숫자10자리: 응답 한 건}"""
+    post = post or _post_json
+    nums = sorted({digits(b) for b in biznos if len(digits(b)) == 10})
+    out: dict[str, dict] = {}
+    for i in range(0, len(nums), 100):
+        chunk = nums[i:i + 100]
+        try:
+            res = json.loads(post(NTS_STATUS, {"serviceKey": _service_key(key), "returnType": "JSON"}, {"b_no": chunk}))
+        except ValueError as e:
+            raise LookupError("국세청 상태조회 응답을 읽지 못했습니다.") from e
+        for row in res.get("data") or []:
+            if digits(str(row.get("b_no", ""))) in chunk:
+                out[digits(str(row["b_no"]))] = row
+    return out
+
+
 def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=None) -> Business:
     """사업자등록번호로 상태(국세청)와 상호·대표자·주소(금융위 기업기본정보, 법인만)를 찾는다."""
     if not key:
@@ -193,10 +222,9 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
         row = (st.get("data") or [{}])[0]
         biz.status = row.get("b_stt") or ""
         biz.tax_type = row.get("tax_type") or ""
-        if row.get("b_stt_cd") in ("02", "03"):
-            biz.notes.append(f"국세청 상태가 '{biz.status}'입니다. 계약 가능한지 확인하세요.")
-        elif not row.get("b_stt_cd"):
-            biz.notes.append("국세청에 등록되지 않은 사업자등록번호입니다. 번호를 확인하세요.")
+        note = status_note(row)
+        if note:
+            biz.notes.append(note)
     except (ValueError, KeyError, IndexError):
         biz.notes.append("국세청 상태조회 응답을 읽지 못했습니다.")
     def outline(hint: str) -> list:
@@ -224,3 +252,61 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
     else:
         biz.notes.append("기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 상호·대표자·주소를 직접 입력하세요.")
     return biz
+
+
+# ---------------------------------------------------------------- 사업자 진위확인 (개인사업자도)
+NTS_VALIDATE = "https://api.odcloud.kr/api/nts-businessman/v1/validate"
+
+
+@dataclass
+class Validation:
+    valid: bool = False          # 사업자번호·대표자·개업일자가 국세청 자료와 맞는지
+    name_ok: bool | None = None  # 상호도 맞는지 (상호를 보냈을 때만)
+    status: str = ""             # 계속사업자 / 휴업자 / 폐업자
+    message: str = ""            # 사람이 읽을 결과 한 줄
+
+
+def start_date_digits(text: str) -> str:
+    """개업일자 → YYYYMMDD. '2019. 3. 5.' / '2019-03-05' / '20190305' 모두. 못 읽으면 빈 글."""
+    nums = re.findall(r"\d+", text or "")
+    if len(nums) == 1 and len(nums[0]) == 8:
+        return nums[0]
+    if len(nums) >= 3 and len(nums[0]) == 4:
+        y, m, d = int(nums[0]), int(nums[1]), int(nums[2])
+        if 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{y:04d}{m:02d}{d:02d}"
+    return ""
+
+
+def validate_business(bizno: str, key: str, ceo: str, start_date: str, company: str = "", post=None) -> Validation:
+    """국세청 진위확인: 사업자등록번호·대표자 성명·개업일자가 국세청 자료와 맞는지 (법인·개인사업자 모두).
+    상호를 주면 상호까지 맞는지 따로 알려 준다 (한 번의 요청에 두 건으로 보내 어느 것이 틀렸는지 가린다)."""
+    if not key:
+        raise LookupError("공공데이터포털 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
+    d = digits(bizno)
+    if len(d) != 10:
+        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")
+    if not (ceo or "").strip():
+        raise LookupError("대표자 성명을 넣어야 진위확인을 할 수 있어요.")
+    start = start_date_digits(start_date)
+    if not start:
+        raise LookupError("개업일자를 2019. 3. 5. 처럼 넣어 주세요 (사업자등록증의 '개업연월일').")
+    post = post or _post_json
+    base = {"b_no": d, "start_dt": start, "p_nm": ceo.strip()}
+    rows = [base] + ([dict(base, b_nm=company.strip())] if (company or "").strip() else [])
+    try:
+        res = json.loads(post(NTS_VALIDATE, {"serviceKey": _service_key(key), "returnType": "JSON"}, {"businesses": rows}))
+        data = res.get("data") or []
+        first = data[0]
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        raise LookupError("국세청 진위확인 응답을 읽지 못했습니다.") from e
+    v = Validation(valid=first.get("valid") == "01", status=((first.get("status") or {}).get("b_stt") or ""))
+    if len(rows) > 1 and len(data) > 1 and v.valid:
+        v.name_ok = data[1].get("valid") == "01"
+    if not v.valid:
+        v.message = "국세청 자료와 맞지 않아요 — 사업자등록번호·대표자 성명·개업일자를 사업자등록증과 다시 확인하세요."
+    elif v.name_ok is False:
+        v.message = "사업자번호·대표자·개업일자는 맞지만 상호가 국세청 자료와 달라요. 사업자등록증의 상호로 고치세요."
+    else:
+        v.message = "국세청 자료와 일치해요" + (" (상호 포함)" if v.name_ok else "") + (f" · {v.status}" if v.status else "")
+    return v
