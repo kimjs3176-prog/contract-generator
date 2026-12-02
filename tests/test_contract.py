@@ -419,3 +419,57 @@ def test_rename_templates(tmp_path):
         rename_template_file(lib, templates(lib)[-1], "a/b")
     with pytest.raises(ValueError):
         rename_template_file(lib, templates(lib)[0], "x")                    # 기본 서식 파일은 그대로
+
+
+def test_enter_does_not_open_key_dialog(tmp_path, monkeypatch):
+    """입력칸에서 Enter 를 눌러도 창의 기본 버튼([인증키 설정…])이 눌리지 않는다. 사업자번호 칸은 Enter 로 조회한다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    opened = []
+    monkeypatch.setattr(cg.KeyDialog, "exec", lambda self: opened.append(1) or 0)
+    monkeypatch.setattr(cg, "get_secret", lambda lib, name: "KEY")           # 인증키가 있는 상태
+    looked = []
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    monkeypatch.setattr(d, "_lookup_business", lambda: looked.append("biz"))
+    monkeypatch.setattr(d, "_lookup_patent", lambda: looked.append("pat"))
+    d.pat_no.returnPressed.disconnect()
+    d.pat_no.returnPressed.connect(lambda: looked.append("pat"))
+    d._apply_key_state()
+    d.show()
+    for edit, text in ((d.bizno, "1234567890"), (d.pat_no, "10-2345678"), (d.company, "가"), (d.ceo, "나")):
+        edit.setFocus()
+        edit.setText(text)
+        QTest.keyClick(edit, Qt.Key_Return)
+        QTest.keyClick(edit, Qt.Key_Enter)
+        app.processEvents()
+    assert opened == [], "Enter 로 인증키 설정 창이 열렸습니다"
+    assert looked.count("biz") == 2 and looked.count("pat") == 2
+    d.close()
+
+
+def test_template_selected_in_list_is_used(tmp_path, monkeypatch):
+    """계약서는 서식 목록에서 고른 서식으로 만든다 ('쓸 서식' 칸 없음). 고른 서식은 다시 열어도 기억한다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    lib = Library(tmp_path / "lib")
+    d = cg.ContractDialog(lib)
+    assert not hasattr(d, "tpl_pick")
+    d.tpl_list.selectRow(2)
+    app.processEvents()
+    want = cg.templates(lib)[2]
+    assert d._selected_template()["path"] == want["path"]
+    assert want["name"] in d.tpl_using.text() and want["name"] in d.batch_using.text()
+    d2 = cg.ContractDialog(lib)                                     # 다시 열어도 같은 서식
+    assert d2._selected_template()["path"] == want["path"] and d2.tpl_list.currentRow() == 2
+    used = []
+    monkeypatch.setattr(cg, "fill_contract", lambda path, data, unify=True: used.append(path) or (_ for _ in ()).throw(RuntimeError("stop")))
+    monkeypatch.setattr(cg.QMessageBox, "warning", staticmethod(lambda *a, **k: None))
+    d2._input = lambda: _input()
+    d2._make()
+    assert used == [want["path"]]
