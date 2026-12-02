@@ -784,3 +784,11 @@ def test_update_survives_program_exit_on_windows(tmp_path):
         "\n--- powershell ---\n" + (ps_out.read_text(encoding="utf-8", errors="replace") if ps_out.exists() else "")
     assert (target / "_internal" / "new.txt").exists() and not (target / "_internal" / "old.txt").exists(), text
     assert "파일을 바꿨음" in text and not (target / "_internal.old").exists()
+
+
+def test_changelog_text():
+    """'바뀐 점': 지금 버전부터 새 버전 순, 지금 버전 표시."""
+    from contractgen import updater
+    text = updater.changelog_text("1.5.3")
+    assert text.startswith("■ 1.5.3  (지금 버전)") and text.index("■ 1.5.3") < text.index("■ 1.5.2") < text.index("■ 1.5.0")
+    assert "■ 1.5.3" not in updater.changelog_text("1.5.2")

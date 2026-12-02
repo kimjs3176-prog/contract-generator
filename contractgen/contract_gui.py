@@ -224,7 +224,9 @@ class ContractDialog(QDialog):
         trow = QHBoxLayout()
         trow.setSpacing(8)
         trow.addWidget(label("기술이전 계약서 만들기", "h2"))
-        self.version_label = label(f"버전 {__version__}", "faint")
+        self.version_label = label(f"버전 {__version__} · <a href='changes'>바뀐 점</a>", "faint")
+        self.version_label.setToolTip("버전별로 바뀐 점 보기")
+        self.version_label.linkActivated.connect(lambda _: self._show_changes())
         trow.addWidget(self.version_label, 0, Qt.AlignBottom)
         trow.addStretch(1)
         htxt.addLayout(trow)
@@ -597,6 +599,18 @@ class ContractDialog(QDialog):
         w.done.connect(done)
         w.failed.connect(fail)
         w.start()
+
+    def _show_changes(self):
+        from . import __version__
+        from .updater import RELEASES_PAGE, changelog_text
+        box = QMessageBox(self)
+        box.setWindowTitle("바뀐 점")
+        box.setText(f"지금 버전: {__version__}\n\n{changelog_text()}")
+        page = box.addButton("릴리스 페이지", QMessageBox.ActionRole)
+        box.addButton("닫기", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is page:
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE))
 
     def _update_failed(self, text: str):
         from . import updater

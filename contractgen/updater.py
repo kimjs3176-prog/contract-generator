@@ -31,6 +31,8 @@ TIMEOUT = 15
 
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
+    "1.5.3": ["머리줄 버전 옆 '바뀐 점'을 누르면 버전별로 바뀐 점을 볼 수 있어요.",
+              "1.5.2 에서 프로그램 안 업데이트로 설치된 첫 버전이에요 — 이 안내가 보이면 자동 업데이트가 잘 된 거예요."],
     "1.5.2": ["전체 화면에서 '한 건 만들기'가 스크롤 없이 한 화면에 들어와요 (125% 배율 노트북 1536×800 포함).",
               "개업일자·진위확인을 대표자 줄로, 표의 줄 추가·지우기를 카드 머리줄로 옮겼어요.",
               "자동 업데이트가 내려받기만 하고 설치되지 않던 문제를 고쳤어요. 설치하지 못하면 다음에 켤 때 까닭을 알려 줘요."],
@@ -46,6 +48,16 @@ def changes_since(previous: str, current: str = __version__) -> list[tuple[str, 
     pv, cv = parse_version(previous), parse_version(current)
     return sorted(((v, items) for v, items in CHANGES.items() if pv < parse_version(v) <= cv),
                   key=lambda x: parse_version(x[0]), reverse=True)
+
+
+def changelog_text(current: str = __version__, limit: int = 8) -> str:
+    """지금 버전까지의 바뀐 점 (새 버전부터, 최근 limit 개 버전)."""
+    lines = []
+    for v, items in changes_since("0", current)[:limit]:
+        lines.append(f"■ {v}" + ("  (지금 버전)" if v == current else ""))
+        lines += [f"  · {x}" for x in items]
+        lines.append("")
+    return "\n".join(lines).strip()
 
 
 def after_update_message(lib, current: str = __version__) -> str:
