@@ -508,3 +508,14 @@ def test_batch_picks_template_by_patent_kind(tmp_path):
     items = parse_rows(rows)                                           # 자동 선택을 끄면 기본 서식 그대로
     run_batch(items, tpls, reg_name, tmp_path / "3", auto_kind=False)
     assert items[0].used_template == reg_name
+
+
+@pytest.mark.parametrize("kind", ["single", "many"])
+def test_quarantine_forms_signature_lines(kind):
+    """검역본부 서식: 마지막 쪽 실시권자는 회사명 / 사업자등록번호 / 주소 / 대표자 줄로 나뉜다."""
+    from contractgen.contract import fill_contract
+    out, missing = fill_contract(FORMS[kind], _input())
+    L = _text(out)
+    i = next(k for k, ln in enumerate(L) if ln.startswith("실시권자 :"))
+    assert missing == [] and L[i:i + 4] == ["실시권자 : 주식회사 예시바이오", "[사업자등록번호 : 123-45-67890]",
+                                            "세종특별자치시 예시로 1", "대표이사 홍길동 (인)"]
