@@ -706,3 +706,19 @@ def test_after_update_message(tmp_path):
     assert updater.after_update_message(lib, "1.5.1") == ""                                                # 한 번만
     from contractgen import __version__
     assert __version__ in updater.CHANGES, "새 버전을 내면 updater.CHANGES 에 바뀐 점을 적으세요"
+
+
+def test_single_tab_fits_full_hd_without_scroll(tmp_path):
+    """전체 화면(1920×1080 최대화 ≈ 1920×1010)에서 '한 건 만들기'에 세로 스크롤이 없다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QScrollArea
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    d.resize(1920, 1010)
+    d.show()
+    for _ in range(3):
+        app.processEvents()
+    area = d.findChildren(QScrollArea)[0]
+    assert area.verticalScrollBar().maximum() == 0, (area.viewport().height(), area.widget().minimumSizeHint().height())
+    d.close()

@@ -175,7 +175,11 @@ def contract_qss() -> str:
     QFrame#ccard QLabel#ctitle {{ font-size: 15px; font-weight: 700; color: {TEXT}; }}
     QFrame#ccard QLabel#total {{ background: {BLUE_SOFT}; color: {BLUE}; border-radius: 10px; padding: 8px 12px;
                     font-size: 15px; font-weight: 700; }}
-    QFrame#ccard QLineEdit, QFrame#ccard QComboBox, QFrame#actionBar QComboBox {{ padding: 6px 10px; }}
+    QFrame#ccard QLineEdit, QFrame#ccard QComboBox, QFrame#actionBar QComboBox {{ padding: 4px 10px; font-size: 14px; }}
+    QFrame#ccard QDateEdit, QFrame#ccard QSpinBox {{ padding: 2px 6px; }}
+    QFrame#ccard QPushButton {{ padding: 6px 12px; font-size: 13px; border-radius: 10px; }}
+    QFrame#ccard QPlainTextEdit {{ padding: 6px 10px; font-size: 14px; }}
+    QFrame#actionBar QPushButton#primary {{ padding: 10px 20px; font-size: 15px; }}
     QFrame#actionBar {{ background: {CARD}; border: 1px solid {LINE}; border-radius: 16px; }}
     QTableWidget#tplList {{ background: {BG}; border: none; border-radius: 10px; }}
     QTableWidget#tplList::item {{ padding: 3px 6px; }}
@@ -211,8 +215,8 @@ class ContractDialog(QDialog):
         self.setObjectName("contractWin")
         self.setStyleSheet(contract_qss())
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 18, 24, 16)
-        outer.setSpacing(10)
+        outer.setContentsMargins(20, 12, 20, 12)
+        outer.setSpacing(8)
         head = QHBoxLayout()
         htxt = QVBoxLayout()
         htxt.setSpacing(2)
@@ -258,13 +262,14 @@ class ContractDialog(QDialog):
         self.tpl_list.setObjectName("tplList")
         self.tpl_list.setHorizontalHeaderLabels(["서식 이름", "파일 이름"])
         self.tpl_list.verticalHeader().setVisible(False)
-        self.tpl_list.verticalHeader().setDefaultSectionSize(28)
+        self.tpl_list.verticalHeader().setDefaultSectionSize(24)
         self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tpl_list.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tpl_list.setFixedHeight(152)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
+        self.tpl_list.horizontalHeader().setFixedHeight(26)
+        self.tpl_list.setFixedHeight(26 + 24 * 4 + 4)  # 기본 서식 4줄이 꼭 맞게 (머리 26 + 줄 24 × 4 + 테두리)
         self.tpl_list.itemChanged.connect(self._template_edited)
         self.tpl_list.itemSelectionChanged.connect(self._template_selected)
         trow.addWidget(self.tpl_list, 1)
@@ -286,8 +291,8 @@ class ContractDialog(QDialog):
         outer.addWidget(self.tabs, 1)
         single = QWidget()
         single_lay = QVBoxLayout(single)
-        single_lay.setContentsMargins(0, 10, 0, 0)
-        single_lay.setSpacing(10)
+        single_lay.setContentsMargins(0, 6, 0, 0)
+        single_lay.setSpacing(8)
         self.tabs.addTab(single, "한 건 만들기")
         self.tabs.addTab(self._build_batch(), "엑셀로 여러 건 만들기")
         area = QScrollArea()
@@ -298,10 +303,10 @@ class ContractDialog(QDialog):
         # 넓은 창에서는 두 열(왼쪽: 실시권자·특허 / 오른쪽: 실시기간·제품)로 한 화면에, 좁으면 한 열로
         self._cols = QBoxLayout(QBoxLayout.TopToBottom, body)
         self._cols.setContentsMargins(0, 0, 4, 0)
-        self._cols.setSpacing(12)
+        self._cols.setSpacing(10)
         left, right = QVBoxLayout(), QVBoxLayout()
         for col in (left, right):
-            col.setSpacing(12)
+            col.setSpacing(8)
             self._cols.addLayout(col, 1)
         area.setWidget(body)
         single_lay.addWidget(area, 1)
@@ -327,10 +332,10 @@ class ContractDialog(QDialog):
         self.address = QLineEdit()
         # 개업일자 + 국세청 진위확인 (개인사업자도 대표자·개업일자가 맞는지 확인할 수 있다)
         self.start_date = QLineEdit()
-        self.start_date.setPlaceholderText("개업일자 2019. 3. 5. (사업자등록증)")
+        self.start_date.setPlaceholderText("2019. 3. 5.")
         self.start_date.setToolTip("사업자등록증의 '개업연월일'. 대표자 성명과 함께 국세청 자료와 맞는지 확인할 때 써요.")
         self.start_date.returnPressed.connect(lambda: self.verify_btn.isVisible() and self._verify_business())
-        self.verify_btn = QPushButton("국세청 진위확인")
+        self.verify_btn = QPushButton("진위확인")
         self.verify_btn.setObjectName("soft")
         self.verify_btn.setToolTip("사업자등록번호·대표자 성명·개업일자(상호를 넣었으면 상호도)가 국세청 자료와 맞는지 확인해요.\n"
                                    "개인사업자처럼 조회로 정보를 찾을 수 없을 때 직접 넣은 값을 확인하는 데 좋아요.")
@@ -351,16 +356,15 @@ class ContractDialog(QDialog):
         grid.addWidget(self.company, 1, 1)
         grid.addWidget(label("대표자", "field"), 2, 0)
         r2 = QHBoxLayout()
-        r2.addWidget(self.ceo, 1)
-        r2.addWidget(self.ceo_title)
+        r2.addWidget(self.ceo, 3)
+        r2.addWidget(self.ceo_title, 2)
+        r2.addSpacing(6)
+        r2.addWidget(label("개업일자", "field"))          # 대표자 줄에 함께 — 진위확인은 대표자·개업일자로
+        r2.addWidget(self.start_date, 3)
+        r2.addWidget(self.verify_btn)
         grid.addLayout(r2, 2, 1)
         grid.addWidget(label("주소", "field"), 3, 0)
         grid.addWidget(self.address, 3, 1)
-        grid.addWidget(label("개업일자", "field"), 4, 0)
-        r4 = QHBoxLayout()
-        r4.addWidget(self.start_date, 1)
-        r4.addWidget(self.verify_btn)
-        grid.addLayout(r4, 4, 1)
         grid.setColumnStretch(1, 1)
         l1.addLayout(grid)
         l1.addWidget(self.biz_status)
@@ -389,7 +393,7 @@ class ContractDialog(QDialog):
         l2.addLayout(prow)
         self.patents = self._table(PATENT_COLS, [150, 120])
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
-        l2.addLayout(self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", ""])))
+        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", ""])))
         self.pat_status = label("", "faint", wrap=True)
         l2.addWidget(self.pat_status)
         left.addWidget(c2, 1)
@@ -415,12 +419,11 @@ class ContractDialog(QDialog):
             self.products.horizontalHeaderItem(i).setToolTip(tip)
         self.products.itemChanged.connect(lambda *_: self._recalc())
         l3.addWidget(self.products, 1)
-        l3.addLayout(self._row_buttons(self.products, lambda: self._add_row(
+        self._head_buttons(l3, self._row_buttons(self.products, lambda: self._add_row(
             self.products, ["", "", "개", "", "", "3", "100", ""])))
         self.total = label("", "total")
+        self.total.setToolTip("예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (원 단위 아래 버림)")
         l3.addWidget(self.total)
-        l3.addWidget(label("예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (원 단위 아래 버림)",
-                           "faint", wrap=True))
         right.addWidget(c3, 1)
 
         # ④ 계약일
@@ -439,7 +442,7 @@ class ContractDialog(QDialog):
         l4.addWidget(label("특약사항 — 여러 줄이면 줄마다 한 문단으로 들어가요", "field"))
         self.special = QPlainTextEdit()
         self.special.setPlaceholderText("예) 1. 실시권자는 계약 후 3개월 안에 기술지도를 1회 받는다.\n    2. 실시료는 두 번에 나누어 낸다.")
-        self.special.setFixedHeight(84)
+        self.special.setFixedHeight(58)
         l4.addWidget(self.special)
         right.addWidget(c4)
 
@@ -451,7 +454,7 @@ class ContractDialog(QDialog):
         bar = QFrame()
         bar.setObjectName("actionBar")
         btns = QHBoxLayout(bar)
-        btns.setContentsMargins(16, 10, 10, 10)
+        btns.setContentsMargins(16, 6, 8, 6)
         self.tpl_using = label("", "sub")
         btns.addWidget(self.tpl_using, 1)
         self.pdf = self._pdf_box(cfg)
@@ -494,8 +497,8 @@ class ContractDialog(QDialog):
         fr = QFrame()
         fr.setObjectName("ccard")
         lay = QVBoxLayout(fr)
-        lay.setContentsMargins(18, 14, 18, 16)
-        lay.setSpacing(8)
+        lay.setContentsMargins(16, 10, 16, 12)
+        lay.setSpacing(6)
         head = QHBoxLayout()
         head.setSpacing(8)
         badge = self._label(num, "badge")
@@ -1137,7 +1140,7 @@ class ContractDialog(QDialog):
         t.verticalHeader().setVisible(False)
         t.verticalHeader().setDefaultSectionSize(TABLE_ROW)
         t.setSelectionBehavior(QAbstractItemView.SelectRows)
-        t.setMinimumHeight(118)                 # 3줄은 늘 보이게
+        t.setMinimumHeight(96)                  # 머리 + 2줄은 늘 보이게 (창이 크면 늘어난다)
         # 표가 원하는 높이는 무시하고 남는 세로 공간만 받는다 — 창을 키우면 표가 늘고, 작으면 스크롤
         t.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         h = t.horizontalHeader()
@@ -1150,6 +1153,16 @@ class ContractDialog(QDialog):
             t.setColumnWidth(i, w)
         h.setSectionResizeMode(len(cols) - 1, QHeaderView.Stretch)
         return t
+
+    @staticmethod
+    def _head_buttons(card_lay, row):
+        """표의 줄 추가·지우기 버튼을 카드 머리줄 오른쪽에 둔다 (세로 공간을 아끼려고)."""
+        head = card_lay.itemAt(0).layout()
+        for i in range(row.count()):
+            w = row.itemAt(i).widget()
+            if w is not None:
+                w.setObjectName("small")
+                head.addWidget(w)
 
     def _row_buttons(self, table, add):
         row = QHBoxLayout()
