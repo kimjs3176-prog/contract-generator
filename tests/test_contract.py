@@ -646,7 +646,7 @@ def test_updater_release_check_and_extract(tmp_path):
 
     target = Path("C:/Program Files/O'Brien 앱")                     # 작은따옴표는 '' 로 (경로 꼴은 운영체제 따라)
     ps = updater.script(4321, new_dir, target, "앱.exe", tmp_path)
-    assert "Wait-Process -Id 4321" in ps and "'" + str(target).replace("'", "''") + "'" in ps
+    assert "Get-Process -Id 4321" in ps and "'" + str(target).replace("'", "''") + "'" in ps
     assert "_internal.old" in ps and "Start-Process" in ps
     assert updater.install_dir() is None and not updater.can_self_update()     # 소스로 실행 중
 
@@ -722,3 +722,63 @@ def test_single_tab_fits_full_hd_without_scroll(tmp_path):
     area = d.findChildren(QScrollArea)[0]
     assert area.verticalScrollBar().maximum() == 0, (area.viewport().height(), area.widget().minimumSizeHint().height())
     d.close()
+
+
+def test_update_pending_and_launch_flags(tmp_path):
+    """업데이트: 설치하려던 버전이 안 깔렸으면 다음에 켤 때 기록과 함께 알리고, 교체 스크립트는
+    부모 작업(Job)에서 떼어 내 띄우되 막히면 그대로 띄운다 (입출력은 비움)."""
+    import subprocess
+    from contractgen import updater
+    lib = Library(tmp_path / "lib")
+    assert updater.check_pending(lib, "1.5.1") == ""                              # 설치하려던 것 없음
+    lib.set_config(pending_update="1.5.2")
+    (tmp_path / "lib" / "update.log").write_text("시작\n[0] 다른 프로세스가 파일을 사용 중\n실패: 파일을 바꾸지 못해", encoding="utf-8")
+    msg = updater.check_pending(lib, "1.5.1")
+    assert "1.5.2" in msg and "1.5.1 그대로" in msg and "사용 중" in msg
+    assert lib.config()["pending_update"] == "" and updater.check_pending(lib, "1.5.1") == ""   # 한 번만
+    lib.set_config(pending_update="1.5.2")
+    assert updater.check_pending(lib, "1.5.2") == ""                              # 깔렸으면 조용히
+
+    calls = []
+
+    def popen(cmd, creationflags=0, **kw):
+        calls.append((creationflags, kw))
+        if creationflags & updater.CREATE_BREAKAWAY_FROM_JOB:
+            raise OSError("access denied")
+    work = tmp_path / "work"
+    work.mkdir()
+    ps1 = updater.launch(work, work / "new", log=tmp_path / "u.log", version="1.5.2", popen=popen,
+                         target=tmp_path / "app", exe_name="앱.exe", pid=1234)
+    assert ps1.read_bytes().startswith(b"\xef\xbb\xbf") and "1234" in ps1.read_text(encoding="utf-8-sig")
+    assert len(calls) == 2 and calls[0][0] & updater.CREATE_BREAKAWAY_FROM_JOB and not calls[1][0] & updater.CREATE_BREAKAWAY_FROM_JOB
+    assert all(c[0] & updater.DETACHED_PROCESS for c in calls)
+    assert calls[1][1]["stdin"] is subprocess.DEVNULL and calls[1][1]["stdout"] is subprocess.DEVNULL
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 에서만 (CI windows-latest)")
+def test_update_survives_program_exit_on_windows(tmp_path):
+    """실제 흐름: 프로그램(여기서는 파이썬 프로세스)이 교체 스크립트를 띄우고 바로 끝나도, 스크립트가 살아남아
+    파일을 바꾸고 기록을 남긴다."""
+    import shutil
+    import subprocess
+    import time
+    exe_src = Path(shutil.which("hostname") or r"C:\\Windows\\System32\\HOSTNAME.EXE")
+    target, work = tmp_path / "설치 폴더", tmp_path / "작업"
+    new_dir = work / "new" / "기술이전계약서 생성기"
+    for d, marker in ((target, "old.txt"), (new_dir, "new.txt")):
+        (d / "_internal").mkdir(parents=True)
+        (d / "_internal" / marker).write_text("x", encoding="utf-8")
+        shutil.copy(exe_src, d / "기술이전계약서 생성기.exe")
+    log = tmp_path / "update.log"
+    code = ("import os, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from contractgen import updater; "
+            "updater.launch(Path(sys.argv[2]), Path(sys.argv[3]), log=Path(sys.argv[4]), version='9.9.9', "
+            "target=Path(sys.argv[5]), exe_name='기술이전계약서 생성기.exe', pid=os.getpid())")
+    root = str(Path(__file__).resolve().parent.parent)
+    subprocess.run([sys.executable, "-c", code, root, str(work), str(new_dir), str(log), str(target)], check=True, timeout=60)
+    for _ in range(120):                                          # 부모가 끝난 뒤 스크립트가 바꿀 때까지
+        if (target / "_internal" / "new.txt").exists() and "다시 실행" in (log.read_text(encoding="utf-8-sig") if log.exists() else ""):
+            break
+        time.sleep(0.5)
+    text = log.read_text(encoding="utf-8-sig") if log.exists() else "(기록 없음 — 스크립트가 실행되지 않음)"
+    assert (target / "_internal" / "new.txt").exists() and not (target / "_internal" / "old.txt").exists(), text
+    assert "파일을 바꿨음" in text and not (target / "_internal.old").exists()

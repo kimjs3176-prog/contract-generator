@@ -32,7 +32,8 @@ TIMEOUT = 15
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
     "1.5.2": ["전체 화면에서 '한 건 만들기'가 스크롤 없이 한 화면에 들어와요 (125% 배율 노트북 1536×800 포함).",
-              "개업일자·진위확인을 대표자 줄로, 표의 줄 추가·지우기를 카드 머리줄로 옮겼어요."],
+              "개업일자·진위확인을 대표자 줄로, 표의 줄 추가·지우기를 카드 머리줄로 옮겼어요.",
+              "자동 업데이트가 내려받기만 하고 설치되지 않던 문제를 고쳤어요. 설치하지 못하면 다음에 켤 때 까닭을 알려 줘요."],
     "1.5.1": ["창 머리줄에 지금 버전을 보여 줘요.",
               "새 버전으로 업데이트한 뒤 처음 켜면 바뀐 점을 알려 줘요 (지금 보고 있는 이 안내)."],
     "1.5.0": ["인증키는 [인증키 설정…]에서 각자 넣어요 — [키 확인]으로 바로 시험할 수 있어요.",
@@ -185,36 +186,45 @@ def _ps(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
-def script(pid: int, new_dir: Path, target: Path, exe_name: str, work: Path) -> str:
-    """프로그램이 끝나기를 기다렸다가 파일을 바꾸고 다시 실행하는 PowerShell 스크립트."""
-    log = work / "update.log"
+def script(pid: int, new_dir: Path, target: Path, exe_name: str, work: Path, log: Path | None = None,
+           version: str = "") -> str:
+    """프로그램이 끝나기를 기다렸다가 파일을 바꾸고 다시 실행하는 PowerShell 스크립트.
+    log: 단계마다 남기는 기록 (설정 폴더에 두면 다음에 켰을 때 실패 까닭을 보여 줄 수 있다)."""
+    log = log or (work / "update.log")
     return f"""$ErrorActionPreference = 'Stop'
 $src = {_ps(new_dir)}
 $dst = {_ps(target)}
 $log = {_ps(log)}
-try {{ Wait-Process -Id {int(pid)} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{ }}
+function Log($m) {{ try {{ Add-Content -Path $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 }} catch {{ }} }}
+Log ('시작: ' + {_ps(version)} + ' 설치, 프로그램(PID {int(pid)})이 끝나기를 기다림')
+for ($w = 0; $w -lt 120; $w++) {{
+  if (-not (Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 500
+}}
+if (Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue) {{ Log '60초가 지나도 프로그램이 끝나지 않음 — 그래도 시도' }}
 Start-Sleep -Milliseconds 800
 $int = Join-Path $dst '_internal'
 $old = Join-Path $dst '_internal.old'
 $ok = $false
-for ($i = 0; $i -lt 10 -and -not $ok; $i++) {{
+for ($i = 0; $i -lt 15 -and -not $ok; $i++) {{
   try {{
     if (Test-Path $old) {{ Remove-Item $old -Recurse -Force }}
     if (Test-Path $int) {{ Rename-Item $int '_internal.old' }}
     Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
     $ok = $true
   }} catch {{
-    Add-Content -Path $log -Value ("[" + $i + "] " + $_)
-    if ((Test-Path $old) -and -not (Test-Path $int)) {{ Rename-Item $old '_internal' }}
+    Log ('[' + $i + '] ' + $_)
+    if ((Test-Path $old) -and -not (Test-Path $int)) {{ try {{ Rename-Item $old '_internal' }} catch {{ Log ('되돌리기 실패: ' + $_) }} }}
     Start-Sleep -Seconds 1
   }}
 }}
 if ($ok) {{
   Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue
+  Log '파일을 바꿨음 — 새 버전으로 다시 실행'
 }} else {{
-  Add-Content -Path $log -Value '업데이트하지 못했습니다. 예전 버전을 그대로 둡니다.'
+  Log '실패: 파일을 바꾸지 못해 예전 버전을 그대로 둠'
 }}
-Start-Process -FilePath (Join-Path $dst {_ps(exe_name)})
+try {{ Start-Process -FilePath (Join-Path $dst {_ps(exe_name)}) -WorkingDirectory $dst }} catch {{ Log ('다시 실행하지 못함: ' + $_) }}
 if ($ok) {{ Start-Sleep -Seconds 2; Remove-Item {_ps(work)} -Recurse -Force -ErrorAction SilentlyContinue }}
 """
 
@@ -231,15 +241,55 @@ def prepare(rel: Release, progress=None, opener=None, work: Path | None = None) 
     return work, new_dir
 
 
-def launch(work: Path, new_dir: Path) -> None:
-    """교체 스크립트를 띄운다. 부른 뒤에는 프로그램을 바로 끝내야 한다."""
-    target = install_dir()
-    exe_name = Path(sys.executable).name
+# Windows 프로세스 만들기 플래그 (subprocess 에 없는 것은 숫자로)
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+CREATE_NO_WINDOW = 0x08000000
+
+
+def launch(work: Path, new_dir: Path, log: Path | None = None, version: str = "", popen=None,
+           target: Path | None = None, exe_name: str | None = None, pid: int | None = None) -> Path:
+    """교체 스크립트를 띄운다. 부른 뒤에는 프로그램을 바로 끝내야 한다. 스크립트 경로를 돌려준다.
+    프로그램이 끝날 때 함께 끝나지 않도록 부모의 작업(Job)에서 떼어 내고(되면), 입출력은 비워 둔다
+    (창만 있는 exe 에는 콘솔 입출력이 없어 그대로 물려주면 실패할 수 있다)."""
+    target = target or install_dir()
+    exe_name = exe_name or Path(sys.executable).name
     ps1 = work / "update.ps1"
-    ps1.write_text(script(os.getpid(), new_dir, target, exe_name, work), encoding="utf-8-sig")   # BOM: 한글 경로
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-                      "-File", str(ps1)], creationflags=flags, close_fds=True)
+    ps1.write_text(script(pid or os.getpid(), new_dir, target, exe_name, work, log, version),
+                   encoding="utf-8-sig")                                   # BOM: 한글 경로
+    cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+           "-File", str(ps1)]
+    popen = popen or subprocess.Popen
+    base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
+              cwd=str(work))
+    try:
+        popen(cmd, creationflags=base | CREATE_BREAKAWAY_FROM_JOB, **kw)
+    except OSError:                                    # 작업(Job)이 떼어 내기를 막으면 그대로
+        popen(cmd, creationflags=base, **kw)
+    return ps1
+
+
+def last_log_lines(log: Path, n: int = 8) -> str:
+    try:
+        return "\n".join(log.read_text(encoding="utf-8-sig", errors="replace").splitlines()[-n:])
+    except OSError:
+        return ""
+
+
+def check_pending(lib, current: str = __version__) -> str:
+    """지난번에 설치하려던 새 버전이 실제로 깔렸는지. 안 깔렸으면 사람이 읽을 안내(+기록), 아니면 빈 글."""
+    want = lib.config().get("pending_update", "")
+    if not want:
+        return ""
+    lib.set_config(pending_update="")
+    if parse_version(current) >= parse_version(want):
+        return ""
+    tail = last_log_lines(Path(lib.home) / "update.log")
+    return (f"새 버전 {want} 을(를) 설치하지 못하고 {current} 그대로예요.\n\n"
+            + (f"설치 기록:\n{tail}\n\n" if tail else "설치 스크립트가 실행되지 않았어요 (보안 프로그램이 막았을 수 있어요).\n\n")
+            + "프로그램 폴더를 바탕화면·문서 폴더처럼 쓸 수 있는 곳에 두고 다시 시도하거나, 릴리스 페이지에서 직접 받으세요.")
 
 
 def cleanup(work: Path) -> None:

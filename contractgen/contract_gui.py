@@ -239,9 +239,12 @@ class ContractDialog(QDialog):
         head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
         self._new_release = None
-        from .updater import after_update_message
+        from .updater import after_update_message, check_pending
+        failed = check_pending(lib)                    # 지난번 업데이트가 실제로 깔렸는지 (안 됐으면 까닭)
         msg = after_update_message(lib)                # 업데이트하고 처음 켰으면 바뀐 점을 한 번 알려 준다
-        if msg:
+        if failed:
+            QTimer.singleShot(300, lambda: self._update_failed(failed))
+        elif msg:
             QTimer.singleShot(300, lambda: QMessageBox.information(self, "업데이트했어요", msg))
         import sys as _sys
         if getattr(_sys, "frozen", False) and cfg.get("auto_update_check", True):   # exe 로 켰을 때만, 조금 뒤에
@@ -595,6 +598,18 @@ class ContractDialog(QDialog):
         w.failed.connect(fail)
         w.start()
 
+    def _update_failed(self, text: str):
+        from . import updater
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("업데이트하지 못했어요")
+        box.setText(text)
+        page = box.addButton("릴리스 페이지 열기", QMessageBox.ActionRole)
+        box.addButton("닫기", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is page:
+            QDesktopServices.openUrl(QUrl(updater.RELEASES_PAGE))
+
     def _offer_update(self, rel):
         from . import __version__, updater
         notes = rel.notes[:1200] + ("…" if len(rel.notes) > 1200 else "")
@@ -643,9 +658,13 @@ class ContractDialog(QDialog):
             timer.stop()
             dlg.close()
             work, new_dir = res
+            log = Path(self.lib.home) / "update.log"
             try:
-                updater.launch(work, new_dir)
+                log.unlink(missing_ok=True)            # 이번 설치 기록만 남게
+                self.lib.set_config(pending_update=rel.version)   # 다음에 켰을 때 실제로 깔렸는지 확인
+                updater.launch(work, new_dir, log=log, version=rel.version)
             except OSError as e:
+                self.lib.set_config(pending_update="")
                 updater.cleanup(work)
                 QMessageBox.warning(self, "업데이트하지 못했어요", f"설치를 시작하지 못했어요: {e}")
                 return
