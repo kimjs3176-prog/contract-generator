@@ -449,3 +449,27 @@ def test_enter_does_not_open_key_dialog(tmp_path, monkeypatch):
     assert opened == [], "Enter 로 인증키 설정 창이 열렸습니다"
     assert looked.count("biz") == 2 and looked.count("pat") == 2
     d.close()
+
+
+def test_template_selected_in_list_is_used(tmp_path, monkeypatch):
+    """계약서는 서식 목록에서 고른 서식으로 만든다 ('쓸 서식' 칸 없음). 고른 서식은 다시 열어도 기억한다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    lib = Library(tmp_path / "lib")
+    d = cg.ContractDialog(lib)
+    assert not hasattr(d, "tpl_pick")
+    d.tpl_list.selectRow(2)
+    app.processEvents()
+    want = cg.templates(lib)[2]
+    assert d._selected_template()["path"] == want["path"]
+    assert want["name"] in d.tpl_using.text() and want["name"] in d.batch_using.text()
+    d2 = cg.ContractDialog(lib)                                     # 다시 열어도 같은 서식
+    assert d2._selected_template()["path"] == want["path"] and d2.tpl_list.currentRow() == 2
+    used = []
+    monkeypatch.setattr(cg, "fill_contract", lambda path, data, unify=True: used.append(path) or (_ for _ in ()).throw(RuntimeError("stop")))
+    monkeypatch.setattr(cg.QMessageBox, "warning", staticmethod(lambda *a, **k: None))
+    d2._input = lambda: _input()
+    d2._make()
+    assert used == [want["path"]]

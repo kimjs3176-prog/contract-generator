@@ -119,6 +119,8 @@ def rename_template_file(lib, entry: dict, new_file: str) -> str:
         if t["path"] == str(old):
             t["path"] = str(new)
     lib.set_config(contract_templates=items, contract_tpl_single="", contract_tpl_multi="")
+    if lib.config().get("contract_tpl_selected") == str(old):      # 고른 서식이면 선택도 따라간다
+        lib.set_config(contract_tpl_selected=str(new))
     return str(new)
 
 
@@ -210,7 +212,7 @@ class ContractDialog(QDialog):
 
         # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
         tcard, tl = self._card("서식", "계약서 서식 (HWPX)",
-                               "칸을 두 번 눌러 이름·파일 이름을 고쳐요 · {{상호}} 같은 자리표시로 어떤 서식이든 채워요")
+                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 눌러 이름·파일 이름 고치기")
         self.unify = QCheckBox("글꼴·크기·여백 하나로 맞추기")
         self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
         self.unify.setChecked(cfg.get("contract_unify", True))
@@ -230,6 +232,7 @@ class ContractDialog(QDialog):
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.tpl_list.setFixedHeight(152)           # 기본 서식 4줄 + 버튼 4개가 다 보이게
         self.tpl_list.itemChanged.connect(self._template_edited)
+        self.tpl_list.itemSelectionChanged.connect(self._template_selected)
         trow.addWidget(self.tpl_list, 1)
         tbtn = QVBoxLayout()
         tbtn.setSpacing(4)
@@ -394,16 +397,13 @@ class ContractDialog(QDialog):
         self.years.valueChanged.connect(lambda *_: self._recalc())
         self._add_row(self.products, ["", "", "개", "", "", "3", "100", ""])
 
-        # 아래 고정 줄: 쓸 서식 + 만들기
+        # 아래 고정 줄: (서식 목록에서 고른 서식) + 만들기
         bar = QFrame()
         bar.setObjectName("actionBar")
         btns = QHBoxLayout(bar)
         btns.setContentsMargins(16, 10, 10, 10)
-        btns.addWidget(label("쓸 서식", "field"))
-        self.tpl_pick = QComboBox()
-        self.tpl_pick.setMinimumWidth(320)
-        btns.addWidget(self.tpl_pick)
-        btns.addStretch(1)
+        self.tpl_using = label("", "sub")
+        btns.addWidget(self.tpl_using, 1)
         self.pdf = self._pdf_box(cfg)
         btns.addWidget(self.pdf)
         make = QPushButton("이 계약서 만들기")
@@ -548,21 +548,44 @@ class ContractDialog(QDialog):
             self.tpl_list.setItem(r, 0, name)
             self.tpl_list.setItem(r, 1, file_)
         self.tpl_list.blockSignals(False)
-        names = [t["name"] for t in items]
-        for combo in (getattr(self, "tpl_pick", None), getattr(self, "batch_default", None)):
-            if combo is None:
-                continue
-            cur = combo.currentText()
-            combo.clear()
-            combo.addItems(names)
-            if cur in names:
-                combo.setCurrentText(cur)
+        want = self.lib.config().get("contract_tpl_selected", "")
+        r = next((i for i, t in enumerate(items) if t["path"] == want), 0)
+        if items:
+            self.tpl_list.blockSignals(True)
+            self.tpl_list.selectRow(r)
+            self.tpl_list.blockSignals(False)
+        self._update_using()
         if not items:
             self.tpl_list.setRowCount(1)
             empty = QTableWidgetItem("서식이 없어요. [서식 추가…]로 계약서 서식(HWPX)을 등록하세요.")
             empty.setFlags(Qt.ItemIsEnabled)
             self.tpl_list.setItem(0, 0, empty)
             self._tpl_rows = []
+
+    def _selected_template(self) -> dict | None:
+        """서식 목록에서 고른 서식 (없으면 저장해 둔 선택, 그것도 없으면 첫 서식)."""
+        rows = getattr(self, "_tpl_rows", [])
+        r = self.tpl_list.currentRow() if self.tpl_list.selectedItems() else -1
+        if 0 <= r < len(rows):
+            return rows[r]
+        want = self.lib.config().get("contract_tpl_selected", "")
+        return next((t for t in rows if t["path"] == want), rows[0] if rows else None)
+
+    def _template_selected(self):
+        r = self.tpl_list.currentRow()
+        rows = getattr(self, "_tpl_rows", [])
+        if 0 <= r < len(rows) and self.tpl_list.selectedItems():
+            self.lib.set_config(contract_tpl_selected=rows[r]["path"])
+        self._update_using()
+
+    def _update_using(self):
+        """아래 줄에 지금 고른 서식을 보여 준다."""
+        sel = self._selected_template()
+        name = sel["name"] if sel else "(서식 없음)"
+        for lab, head in ((getattr(self, "tpl_using", None), "서식"), (getattr(self, "batch_using", None), "기본 서식")):
+            if lab is not None:
+                lab.setText(f"{head}: <b>{name}</b> <span style='color:#8B95A1'>— 위 서식 목록에서 눌러 바꿔요</span>")
+                lab.setToolTip(sel["path"] if sel else "")
 
     def _template_edited(self, item):
         """목록에서 이름(0번 칸)·파일 이름(1번 칸)을 고쳤을 때."""
@@ -741,11 +764,8 @@ class ContractDialog(QDialog):
         b.setContentsMargins(16, 10, 10, 10)
         b.setSpacing(6)
         top = QHBoxLayout()
-        top.addWidget(self._label("기본 서식", "field"))
-        self.batch_default = QComboBox()
-        self.batch_default.setMinimumWidth(320)
-        top.addWidget(self.batch_default)
-        top.addStretch(1)
+        self.batch_using = self._label("", "sub")
+        top.addWidget(self.batch_using, 1)
         self.batch_lookup = QCheckBox("빈 칸은 조회해서 채우기")
         self.batch_lookup.setChecked(True)
         top.addWidget(self.batch_lookup)
@@ -881,7 +901,8 @@ class ContractDialog(QDialog):
         if not out:
             return
         tpls = template_aliases(self.lib)
-        default = self.batch_default.currentText()
+        sel = self._selected_template()
+        default = sel["name"] if sel else ""
         kipris = get_secret(self.lib, "kipris") if self.batch_lookup.isChecked() else ""
         datak = get_secret(self.lib, "datagokr") if self.batch_lookup.isChecked() else ""
         items, unify = self.batch_items, self.unify.isChecked()
@@ -1159,9 +1180,11 @@ class ContractDialog(QDialog):
         if problems:
             QMessageBox.warning(self, "입력을 확인해 주세요", "\n".join(problems))
             return
-        tpl = self._template_path(self.tpl_pick.currentText())
+        sel = self._selected_template()
+        tpl = sel["path"] if sel else ""
         if not tpl or not Path(tpl).exists():
-            QMessageBox.warning(self, "서식을 골라 주세요", "[서식 추가…]로 계약서 서식(HWPX)을 등록하고 '쓸 서식'에서 고르세요.")
+            QMessageBox.warning(self, "서식을 골라 주세요", "위 서식 목록에서 계약서를 만들 서식을 눌러 고르세요. "
+                                                      "목록에 없으면 [서식 추가…]로 등록하세요.")
             return
         try:
             out, missing = fill_contract(tpl, data, unify=self.unify.isChecked())
