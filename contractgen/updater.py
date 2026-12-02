@@ -1,0 +1,214 @@
+"""프로그램 안에서 새 버전 받기.
+
+GitHub 릴리스(공개 저장소)의 최신 버전을 확인하고, zip 을 받아 풀어 둔 뒤,
+프로그램이 끝나면 PowerShell 스크립트가 설치 폴더의 파일을 새 것으로 바꾸고 다시 실행한다.
+- 교체에 실패하면 예전 파일(_internal)로 되돌린다.
+- 설정·등록한 서식·거래처 기록은 %LOCALAPPDATA% 에 있어 그대로 남는다.
+- exe 로 실행 중(PyInstaller)이고 설치 폴더에 쓸 수 있을 때만 자동 설치, 아니면 릴리스 페이지를 연다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import __version__
+
+REPO = "kimjs3176-prog/contract-generator"
+LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
+ASSET = "contract-generator-windows.zip"
+TIMEOUT = 15
+
+
+class UpdateError(RuntimeError):     # 화면에 그대로 보여 줄 오류
+    pass
+
+
+@dataclass
+class Release:
+    version: str          # 1.5.0
+    url: str              # zip 내려받을 주소
+    size: int = 0
+    notes: str = ""
+    page: str = RELEASES_PAGE
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    """'v1.4.0' / '1.4' → (1, 4, 0). 숫자가 없으면 (0,)."""
+    nums = [int(n) for n in re.findall(r"\d+", (text or "").split("-")[0])[:3]]
+    return tuple(nums + [0] * (3 - len(nums))) if nums else (0,)
+
+
+def is_newer(latest: str, current: str = __version__) -> bool:
+    return parse_version(latest) > parse_version(current)
+
+
+def _get(url: str, accept: str = "application/vnd.github+json") -> bytes:
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "contract-generator-updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise UpdateError("릴리스를 찾지 못했어요 (저장소가 비공개이거나 아직 릴리스가 없어요).") from e
+        if e.code == 403:
+            raise UpdateError("GitHub 조회 한도를 넘었어요. 잠시 뒤 다시 확인하세요.") from e
+        raise UpdateError(f"업데이트 서버 오류 ({e.code}).") from e
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise UpdateError("업데이트 서버에 연결하지 못했어요. 인터넷·사내 방화벽을 확인하세요.") from e
+
+
+def latest_release(fetch=None) -> Release:
+    """최신 릴리스 (zip 첨부가 있는 것)."""
+    try:
+        data = json.loads((fetch or _get)(LATEST))
+    except ValueError as e:
+        raise UpdateError("업데이트 정보를 읽지 못했어요.") from e
+    asset = next((a for a in data.get("assets") or [] if a.get("name") == ASSET), None)
+    if not asset:
+        raise UpdateError("최신 릴리스에 설치 파일(zip)이 없어요.")
+    return Release(version=str(data.get("tag_name", "")).lstrip("vV"), url=asset["browser_download_url"],
+                   size=int(asset.get("size") or 0), notes=(data.get("body") or "").strip(),
+                   page=data.get("html_url") or RELEASES_PAGE)
+
+
+def check(fetch=None) -> Release | None:
+    """새 버전이 있으면 그 릴리스, 없으면 None."""
+    rel = latest_release(fetch)
+    return rel if is_newer(rel.version) else None
+
+
+# ---------------------------------------------------------------- 설치
+def install_dir() -> Path | None:
+    """exe 로 실행 중이면 설치 폴더 (exe 가 있는 곳), 소스로 실행 중이면 None."""
+    if not getattr(sys, "frozen", False):
+        return None
+    return Path(sys.executable).resolve().parent
+
+
+def can_self_update(folder: Path | None = None) -> bool:
+    folder = folder or install_dir()
+    if folder is None or sys.platform != "win32":
+        return False
+    probe = folder / ".update-probe"
+    try:
+        probe.write_text("x", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def download(rel: Release, dest: Path, progress=None, opener=None) -> Path:
+    """zip 을 dest 폴더에 받는다. progress(받은 바이트, 전체 바이트)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    out = dest / ASSET
+    req = urllib.request.Request(rel.url, headers={"User-Agent": "contract-generator-updater"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=60) as r, open(out, "wb") as f:
+            total = int(r.headers.get("Content-Length") or rel.size or 0)
+            got = 0
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if progress:
+                    progress(got, total)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise UpdateError(f"새 버전을 내려받지 못했어요: {e}") from e
+    if rel.size and out.stat().st_size != rel.size:
+        raise UpdateError("내려받은 파일 크기가 맞지 않아요. 다시 시도하세요.")
+    return out
+
+
+def extract(zip_path: Path, dest: Path, exe_name: str) -> Path:
+    """zip 을 풀고, exe_name 과 _internal 이 함께 든 폴더(새 프로그램 폴더)를 돌려준다."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            for m in z.infolist():                       # zip 밖으로 나가는 경로는 막는다
+                target = (dest / m.filename).resolve()
+                if not str(target).startswith(str(dest.resolve())):
+                    raise UpdateError("설치 파일에 잘못된 경로가 있어요.")
+            z.extractall(dest)
+    except zipfile.BadZipFile as e:
+        raise UpdateError("내려받은 설치 파일이 깨졌어요. 다시 시도하세요.") from e
+    for exe in dest.rglob(exe_name):
+        if (exe.parent / "_internal").is_dir():
+            return exe.parent
+    raise UpdateError("설치 파일 안에서 프로그램을 찾지 못했어요.")
+
+
+def _ps(text: str) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def script(pid: int, new_dir: Path, target: Path, exe_name: str, work: Path) -> str:
+    """프로그램이 끝나기를 기다렸다가 파일을 바꾸고 다시 실행하는 PowerShell 스크립트."""
+    log = work / "update.log"
+    return f"""$ErrorActionPreference = 'Stop'
+$src = {_ps(new_dir)}
+$dst = {_ps(target)}
+$log = {_ps(log)}
+try {{ Wait-Process -Id {int(pid)} -Timeout 60 -ErrorAction SilentlyContinue }} catch {{ }}
+Start-Sleep -Milliseconds 800
+$int = Join-Path $dst '_internal'
+$old = Join-Path $dst '_internal.old'
+$ok = $false
+for ($i = 0; $i -lt 10 -and -not $ok; $i++) {{
+  try {{
+    if (Test-Path $old) {{ Remove-Item $old -Recurse -Force }}
+    if (Test-Path $int) {{ Rename-Item $int '_internal.old' }}
+    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+    $ok = $true
+  }} catch {{
+    Add-Content -Path $log -Value ("[" + $i + "] " + $_)
+    if ((Test-Path $old) -and -not (Test-Path $int)) {{ Rename-Item $old '_internal' }}
+    Start-Sleep -Seconds 1
+  }}
+}}
+if ($ok) {{
+  Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue
+}} else {{
+  Add-Content -Path $log -Value '업데이트하지 못했습니다. 예전 버전을 그대로 둡니다.'
+}}
+Start-Process -FilePath (Join-Path $dst {_ps(exe_name)})
+if ($ok) {{ Start-Sleep -Seconds 2; Remove-Item {_ps(work)} -Recurse -Force -ErrorAction SilentlyContinue }}
+"""
+
+
+def prepare(rel: Release, progress=None, opener=None, work: Path | None = None) -> tuple[Path, Path]:
+    """받아서 풀어 두고 (작업 폴더, 새 프로그램 폴더)를 돌려준다. 실제 교체는 launch() 로."""
+    target = install_dir()
+    if target is None:
+        raise UpdateError("소스로 실행 중이라 자동 설치를 할 수 없어요.")
+    exe_name = Path(sys.executable).name
+    work = work or Path(tempfile.mkdtemp(prefix="contract-update-"))
+    z = download(rel, work, progress, opener)
+    new_dir = extract(z, work / "new", exe_name)
+    return work, new_dir
+
+
+def launch(work: Path, new_dir: Path) -> None:
+    """교체 스크립트를 띄운다. 부른 뒤에는 프로그램을 바로 끝내야 한다."""
+    target = install_dir()
+    exe_name = Path(sys.executable).name
+    ps1 = work / "update.ps1"
+    ps1.write_text(script(os.getpid(), new_dir, target, exe_name, work), encoding="utf-8-sig")   # BOM: 한글 경로
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+                      "-File", str(ps1)], creationflags=flags, close_fds=True)
+
+
+def cleanup(work: Path) -> None:
+    shutil.rmtree(work, ignore_errors=True)

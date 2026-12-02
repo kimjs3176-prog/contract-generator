@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -170,62 +171,25 @@ def test_builtin_contract_templates(tmp_path):
         assert not re.search(r"[1-9]\d{0,2},\d{3},\d{3}원|20\d{2}\.\s*[1-9]\d?\.\s*[1-9]\d?\.\s*~", text), t["name"]   # 실제 금액·날짜 없음
 
 
-def test_embedded_keys_and_priority(tmp_path, monkeypatch):
-    """빌드 때 넣은 키는 섞여 저장되고, 직접 넣은 키·환경변수가 있으면 그쪽이 먼저다."""
-    import importlib
-    import sys
-    import types
-    from contractgen import embedded_keys, keystore
+def test_keys_are_set_by_user_only(tmp_path, monkeypatch):
+    """인증키는 사용자가 넣은 키 → 환경변수 순. 프로그램(배포 파일)에 들어 있는 키는 없다."""
+    from contractgen import keystore
     from contractgen.store import Library
-
-    pad = b"\x01\x02\x03\x04"
-    raw = "plain-key-value-123"
-    text = embedded_keys.scramble(raw, pad)
-    assert raw not in text and embedded_keys.unscramble(text, pad) == raw
-
-    import base64
-    mod = types.ModuleType("contractgen._build_keys")
-    mod.PAD = base64.b64encode(pad).decode()
-    mod.KEYS = {"kipris": text}
-    monkeypatch.setitem(sys.modules, "contractgen._build_keys", mod)
+    import contractgen
     monkeypatch.setattr(keystore, "_store", lambda: None)
     monkeypatch.delenv("KIPRIS_API_KEY", raising=False)
     monkeypatch.delenv("DATAGOKR_API_KEY", raising=False)
     lib = Library(tmp_path / "home")
-    assert keystore.get_secret(lib, "kipris") == raw
-    assert keystore.secret_source(lib, "kipris") == "프로그램에 들어 있는 키"
-    assert keystore.get_secret(lib, "datagokr") is None and keystore.secret_source(lib, "datagokr") == ""
+    assert keystore.get_secret(lib, "kipris") is None and keystore.secret_source(lib, "kipris") == ""
     monkeypatch.setenv("KIPRIS_API_KEY", "from-env")
-    assert keystore.get_secret(lib, "kipris") == "from-env"
+    assert keystore.get_secret(lib, "kipris") == "from-env" and keystore.secret_source(lib, "kipris") == "환경변수"
     keystore.set_secret(lib, "kipris", "typed")
     assert keystore.get_secret(lib, "kipris") == "typed" and keystore.secret_source(lib, "kipris") == "직접 넣은 키"
-    keystore.set_secret(lib, "kipris", "")                     # 지우면 다시 환경변수·내장 키로
-    monkeypatch.delenv("KIPRIS_API_KEY")
-    assert keystore.get_secret(lib, "kipris") == raw
-    monkeypatch.delitem(sys.modules, "contractgen._build_keys")
-    importlib.invalidate_caches()
-
-
-def test_embed_keys_tool(tmp_path, monkeypatch):
-    """tools/embed_keys.py: 키 값이 파일에 그대로 적히지 않고, 키가 없으면 파일을 만들지 않는다."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("embed_keys", Path(__file__).resolve().parent.parent / "tools" / "embed_keys.py")
-    tool = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tool)
-    out = tmp_path / "_build_keys.py"
-    monkeypatch.setattr(tool, "OUT", out)
-    monkeypatch.delenv("KIPRIS_API_KEY", raising=False)
-    monkeypatch.delenv("DATAGOKR_API_KEY", raising=False)
-    assert tool.main() == 0 and not out.exists()
-    monkeypatch.setenv("DATAGOKR_API_KEY", "secret-abc-999")
-    assert tool.main() == 0
-    body = out.read_text(encoding="utf-8")
-    assert "secret-abc-999" not in body and "datagokr" in body and "kipris" not in body
-    ns = {}
-    exec(body, ns)
-    import base64
-    from contractgen.embedded_keys import unscramble
-    assert unscramble(ns["KEYS"]["datagokr"], base64.b64decode(ns["PAD"])) == "secret-abc-999"
+    keystore.set_secret(lib, "kipris", "")                     # 지우면 환경변수로
+    assert keystore.get_secret(lib, "kipris") == "from-env"
+    pkg = Path(contractgen.__file__).parent                     # 키를 넣던 모듈·도구가 남아 있지 않다
+    assert not (pkg / "embedded_keys.py").exists() and not (pkg / "_build_keys.py").exists()
+    assert not (pkg.parent / "tools" / "embed_keys.py").exists()
 
 
 def test_contract_pdf_option(tmp_path):
@@ -635,3 +599,95 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     d.company.setText("개인 그린상회")
     d._partner_chosen("개인 그린상회")                                        # 상호 자동완성으로 고르면
     assert d.bizno.text() == "111-22-33333" and d.ceo.text() == "홍길동"
+
+
+def test_updater_release_check_and_extract(tmp_path):
+    """업데이트: 버전 비교, 최신 릴리스 읽기, zip 풀어 새 프로그램 폴더 찾기, 교체 스크립트."""
+    import io
+    import json
+    import zipfile
+    from contractgen import updater
+    assert updater.parse_version("v1.10.0") > updater.parse_version("1.9.9") and updater.parse_version("1.4") == (1, 4, 0)
+    assert updater.is_newer("v1.5.0", "1.4.0") and not updater.is_newer("1.4.0", "1.4.0")
+    rel_json = {"tag_name": "v9.0.0", "body": "고친 점", "html_url": "https://example/r",
+                "assets": [{"name": "other.zip", "browser_download_url": "x"},
+                           {"name": updater.ASSET, "browser_download_url": "https://example/a.zip", "size": 3}]}
+    rel = updater.check(fetch=lambda url: json.dumps(rel_json).encode())
+    assert (rel.version, rel.url, rel.size, rel.notes) == ("9.0.0", "https://example/a.zip", 3, "고친 점")
+    assert updater.check(fetch=lambda url: json.dumps(dict(rel_json, tag_name="v0.0.1")).encode()) is None
+    with pytest.raises(updater.UpdateError):
+        updater.latest_release(fetch=lambda url: json.dumps(dict(rel_json, assets=[])).encode())
+
+    buf = io.BytesIO()                                              # 배포 zip 꼴: 맨 위에 한글 폴더
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("기술이전계약서 생성기/기술이전계약서 생성기.exe", b"MZ")
+        z.writestr("기술이전계약서 생성기/_internal/base_library.zip", b"x")
+    zp = tmp_path / "a.zip"
+    zp.write_bytes(buf.getvalue())
+
+    class Resp(io.BytesIO):
+        headers = {"Content-Length": str(len(buf.getvalue()))}
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    got = []
+    out = updater.download(updater.Release("9.0.0", "https://example/a.zip", size=len(buf.getvalue())), tmp_path / "dl",
+                           progress=lambda g, t: got.append((g, t)), opener=lambda req, timeout: Resp(buf.getvalue()))
+    assert out.read_bytes() == buf.getvalue() and got[-1] == (len(buf.getvalue()),) * 2
+    new_dir = updater.extract(out, tmp_path / "new", "기술이전계약서 생성기.exe")
+    assert new_dir.name == "기술이전계약서 생성기" and (new_dir / "_internal").is_dir()
+
+    bad = tmp_path / "bad.zip"                                      # zip 밖으로 나가는 경로는 막는다
+    with zipfile.ZipFile(bad, "w") as z:
+        z.writestr("../evil.txt", b"x")
+    with pytest.raises(updater.UpdateError):
+        updater.extract(bad, tmp_path / "x", "a.exe")
+
+    ps = updater.script(4321, new_dir, Path("C:/Program Files/O'Brien 앱"), "앱.exe", tmp_path)
+    assert "Wait-Process -Id 4321" in ps and "'C:/Program Files/O''Brien 앱'" in ps
+    assert "_internal.old" in ps and "Start-Process" in ps
+    assert updater.install_dir() is None and not updater.can_self_update()     # 소스로 실행 중
+
+
+def test_check_key(monkeypatch):
+    """[키 확인]: 공공데이터포털 키는 상태조회로, KIPRIS 키는 특허 조회로 한 번 불러 본다."""
+    import json
+    import contractgen.contract_gui as cg
+    from contractgen.lookup import LookupError
+    ok = lambda url, params, body: json.dumps({"data": [{"b_no": "1234567890"}]}).encode()
+    assert "✔" in cg.check_key("datagokr", "K", post=ok)
+
+    def denied(url, params, body):
+        raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다.")
+    with pytest.raises(LookupError):
+        cg.check_key("datagokr", "K", post=denied)
+    monkeypatch.setattr(cg, "lookup_patent", lambda no, key, opener=None: (_ for _ in ()).throw(LookupError("찾지 못했습니다")))
+    assert "✔" in cg.check_key("kipris", "K")                       # 키는 되고 번호만 없음
+    monkeypatch.setattr(cg, "lookup_patent", lambda no, key, opener=None: (_ for _ in ()).throw(
+        LookupError("KIPRIS 인증키가 올바르지 않거나 사용 기간이 지났습니다.")))
+    with pytest.raises(LookupError):
+        cg.check_key("kipris", "K")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 의 PowerShell 로만 돈다 (CI windows-latest)")
+def test_updater_script_replaces_files_on_windows(tmp_path):
+    """교체 스크립트: 프로그램이 끝나면 새 파일로 바꾸고(예전 _internal 은 지움), 다시 실행한다 — 한글 경로에서도."""
+    import shutil
+    import subprocess
+    from contractgen import updater
+    exe_src = Path(shutil.which("hostname") or r"C:\\Windows\\System32\\HOSTNAME.EXE")
+    target, new_dir, work = tmp_path / "설치 폴더", tmp_path / "work" / "새 버전", tmp_path / "work"
+    for d, marker in ((target, "old.txt"), (new_dir, "new.txt")):
+        (d / "_internal").mkdir(parents=True)
+        (d / "_internal" / marker).write_text("x", encoding="utf-8")
+        shutil.copy(exe_src, d / "기술이전계약서 생성기.exe")
+    done = subprocess.Popen(["cmd", "/c", "exit"])
+    done.wait()
+    ps1 = work / "update.ps1"
+    ps1.write_text(updater.script(done.pid, new_dir, target, "기술이전계약서 생성기.exe", work), encoding="utf-8-sig")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps1)],
+                       capture_output=True, timeout=120)
+    assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+    assert (target / "_internal" / "new.txt").exists() and not (target / "_internal" / "old.txt").exists()
+    assert not (target / "_internal.old").exists()

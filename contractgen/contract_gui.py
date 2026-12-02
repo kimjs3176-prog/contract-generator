@@ -58,6 +58,20 @@ def templates(lib) -> list[dict]:
     return [t for t in built if t["name"] not in {u["name"] for u in users}] + users
 
 
+def check_key(name: str, key: str, opener=None, post=None) -> str:
+    """인증키가 되는지 한 번 불러 본다. 되면 안내 글, 안 되면 LookupError (사람이 읽을 이유)."""
+    from .lookup import business_statuses
+    if name == "datagokr":
+        business_statuses(["1234567890"], key, post=post)          # 아무 번호나 — 키가 틀리면 401/403
+        return "✔ 공공데이터포털 키가 돼요 (국세청 상태조회 확인)"
+    try:
+        lookup_patent("10-2020-0000001", key, opener=opener)
+    except LookupError as e:
+        if "인증키" in str(e) or "연결" in str(e):
+            raise
+    return "✔ KIPRIS Plus 키가 돼요"
+
+
 def template_aliases(lib) -> dict[str, str]:
     """엑셀 '서식' 칸에 적을 수 있는 이름 → 파일. 기본 서식은 바꾸기 전 원래 이름(파일 이름)으로도 찾는다."""
     out = {t["name"]: t["path"] for t in templates(lib)}
@@ -208,7 +222,15 @@ class ContractDialog(QDialog):
         keys = QPushButton("인증키 설정…")
         keys.setToolTip("KIPRIS Plus·공공데이터포털 인증키 확인·바꾸기")
         keys.clicked.connect(self._edit_keys)
+        self.update_btn = QPushButton("업데이트 확인")
+        self.update_btn.setToolTip("새 버전이 있는지 확인하고, 있으면 프로그램 안에서 바로 설치해요")
+        self.update_btn.clicked.connect(lambda: self._check_update(quiet=False))
+        head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
+        self._new_release = None
+        import sys as _sys
+        if getattr(_sys, "frozen", False) and cfg.get("auto_update_check", True):   # exe 로 켰을 때만, 조금 뒤에
+            QTimer.singleShot(1500, lambda: self._check_update(quiet=True))
         outer.addLayout(head)
 
         # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
@@ -526,6 +548,102 @@ class ContractDialog(QDialog):
                                      else "인증키가 없어 엑셀에 적은 값만 써요. 빈 칸은 '확인할 점'으로 알려 드려요.")
         if hasattr(self, "batch_table"):
             self._show_batch()
+
+    # ---------------------------------------------------------------- 업데이트
+    def _check_update(self, quiet: bool):
+        """새 버전 확인. quiet: 켤 때 자동 확인 — 새 버전이 없거나 실패하면 아무것도 띄우지 않는다."""
+        from . import __version__, updater
+        if self._new_release is not None and not quiet:
+            return self._offer_update(self._new_release)
+        self.update_btn.setEnabled(False)
+        w = self._Worker(updater.check)
+        self.workers.append(w)
+
+        def done(rel):
+            self.update_btn.setEnabled(True)
+            if rel is None:
+                if not quiet:
+                    QMessageBox.information(self, "최신 버전이에요", f"지금 쓰는 {__version__} 이(가) 최신 버전이에요.")
+                return
+            self._new_release = rel
+            self.update_btn.setText(f"새 버전 {rel.version} 설치")
+            self.update_btn.setObjectName("primary")
+            self.update_btn.style().unpolish(self.update_btn)
+            self.update_btn.style().polish(self.update_btn)
+            if not quiet:
+                self._offer_update(rel)
+
+        def fail(msg):
+            self.update_btn.setEnabled(True)
+            if not quiet:
+                QMessageBox.warning(self, "업데이트를 확인하지 못했어요", msg)
+        w.done.connect(done)
+        w.failed.connect(fail)
+        w.start()
+
+    def _offer_update(self, rel):
+        from . import __version__, updater
+        notes = rel.notes[:1200] + ("…" if len(rel.notes) > 1200 else "")
+        if not updater.can_self_update():
+            if QMessageBox.question(self, f"새 버전 {rel.version}",
+                                    f"지금 {__version__} → 새 버전 {rel.version}\n\n"
+                                    + ("소스로 실행 중이라" if updater.install_dir() is None else
+                                       "프로그램 폴더에 쓸 수 없어(예: Program Files)")
+                                    + " 자동 설치를 할 수 없어요. 릴리스 페이지를 열까요?") == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(rel.page))
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle(f"새 버전 {rel.version}")
+        box.setText(f"지금 {__version__} → 새 버전 {rel.version} 을(를) 설치할까요?\n\n"
+                    "내려받은 뒤 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 사라지니 먼저 계약서를 만들어 두세요. "
+                    "등록한 서식·설정·거래처 기록은 그대로예요.")
+        if notes:
+            box.setDetailedText(notes)
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.button(QMessageBox.Yes).setText("지금 설치")
+        box.button(QMessageBox.No).setText("나중에")
+        if box.exec() != QMessageBox.Yes:
+            return
+        self._install_update(rel)
+
+    def _install_update(self, rel):
+        from PySide6.QtWidgets import QProgressDialog
+        from . import updater
+        dlg = QProgressDialog("새 버전을 내려받는 중…", None, 0, 100, self)
+        dlg.setWindowTitle("업데이트")
+        dlg.setMinimumDuration(0)
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setValue(0)
+        state = {"p": (0, 0)}
+
+        def progress(got, total):                  # 작업 스레드 — 값만 남기고 타이머가 그린다
+            state["p"] = (got, total)
+        timer = QTimer(self)
+        timer.setInterval(150)
+        timer.timeout.connect(lambda: dlg.setValue(int(state["p"][0] * 100 / state["p"][1]) if state["p"][1] else 0))
+        timer.start()
+        w = self._Worker(lambda: updater.prepare(rel, progress))
+        self.workers.append(w)
+
+        def done(res):
+            timer.stop()
+            dlg.close()
+            work, new_dir = res
+            try:
+                updater.launch(work, new_dir)
+            except OSError as e:
+                updater.cleanup(work)
+                QMessageBox.warning(self, "업데이트하지 못했어요", f"설치를 시작하지 못했어요: {e}")
+                return
+            QApplication.instance().quit()          # 끝나면 스크립트가 파일을 바꾸고 다시 연다
+
+        def fail(msg):
+            timer.stop()
+            dlg.close()
+            QMessageBox.warning(self, "업데이트하지 못했어요", msg + f"\n\n릴리스 페이지에서 직접 받을 수도 있어요: {rel.page}")
+        w.done.connect(done)
+        w.failed.connect(fail)
+        w.start()
 
     def _edit_keys(self):
         if KeyDialog(self.lib, self).exec():
@@ -1367,9 +1485,12 @@ class ContractDialog(QDialog):
 
 
 class KeyDialog(QDialog):
-    """조회용 인증키 확인·바꾸기. 비워 두면 프로그램에 들어 있는 키(있으면)를 쓴다."""
-    NAMES = (("kipris", "KIPRIS Plus 인증키", "특허번호로 발명의 명칭·등록번호 조회 (plus.kipris.or.kr)"),
-             ("datagokr", "공공데이터포털 인증키", "사업자 상태(국세청)·상호·대표자·주소(금융위 기업기본정보) (data.go.kr)"))
+    """조회용 인증키 넣기·바꾸기. 키는 각자 발급받아 넣는다 (프로그램에는 들어 있지 않다)."""
+    NAMES = (("kipris", "KIPRIS Plus 인증키", "특허번호로 발명의 명칭·등록번호·등록상태 조회",
+              "https://plus.kipris.or.kr", "KIPRIS Plus 에서 회원가입 → 'OpenAPI 활용신청'(특허·실용 공개·등록공보)"),
+             ("datagokr", "공공데이터포털 인증키", "사업자 휴·폐업 상태·진위확인(국세청), 법인 상호·대표자·주소(금융위)",
+              "https://www.data.go.kr", "공공데이터포털에서 '국세청_사업자등록정보 진위확인 및 상태조회 서비스'와 "
+                                       "'금융위원회_기업기본정보'를 활용신청 → 마이페이지의 일반 인증키(Decoding)"))
 
     def __init__(self, lib, parent=None):
         super().__init__(parent)
@@ -1377,23 +1498,33 @@ class KeyDialog(QDialog):
         from .keystore import _own_secret
         self.lib = lib
         self.setWindowTitle("인증키 설정")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(600)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.addWidget(label("인증키 설정", "h2"))
-        lay.addWidget(label("직접 넣은 키가 먼저 쓰이고, 비워 두면 프로그램에 들어 있는 키를 써요. "
-                            "조회할 때 특허번호·사업자등록번호만 보냅니다.", "sub", wrap=True))
-        self.edits = {}
-        for name, title, desc in self.NAMES:
+        lay.addWidget(label("조회 기능을 쓰려면 각자 발급받은 인증키를 넣으세요 (무료). 키는 이 PC의 Windows 자격 증명 관리자에 "
+                            "저장되고, 조회할 때 특허번호·사업자등록번호 등 필요한 값만 보냅니다. 키가 없어도 모든 칸을 직접 "
+                            "입력해 계약서를 만들 수 있어요.", "sub", wrap=True))
+        self.edits, self.results = {}, {}
+        for name, title, desc, url, how in self.NAMES:
             lay.addWidget(label(title, "section"))
-            lay.addWidget(label(desc, "faint", wrap=True))
+            lay.addWidget(label(f"{desc}<br><span style='color:#8B95A1'>발급: {how} — "
+                                f"<a href='{url}'>{url.split('//')[1]}</a></span>", "faint", wrap=True))
+            lay.itemAt(lay.count() - 1).widget().setOpenExternalLinks(True)
+            row = QHBoxLayout()
             e = QLineEdit(_own_secret(lib, name) or "")
             e.setEchoMode(QLineEdit.Password)
             src = secret_source(lib, name)
-            e.setPlaceholderText("프로그램에 들어 있는 키를 써요" if src == "프로그램에 들어 있는 키" else
-                                 "환경변수의 키를 써요" if src == "환경변수" else "키가 없어요 — 넣지 않으면 직접 입력")
-            lay.addWidget(e)
-            self.edits[name] = e
+            e.setPlaceholderText("환경변수의 키를 써요" if src == "환경변수" else "키를 붙여 넣으세요 — 비우면 직접 입력")
+            row.addWidget(e, 1)
+            test = QPushButton("키 확인")
+            test.setObjectName("small")
+            test.clicked.connect(lambda _=False, n=name: self._test(n))
+            row.addWidget(test)
+            lay.addLayout(row)
+            res = label("", "faint", wrap=True)
+            lay.addWidget(res)
+            self.edits[name], self.results[name] = e, res
         row = QHBoxLayout()
         row.addStretch(1)
         cancel = QPushButton("닫기")
@@ -1404,6 +1535,21 @@ class KeyDialog(QDialog):
         row.addWidget(cancel)
         row.addWidget(save)
         lay.addLayout(row)
+
+    def _test(self, name: str):
+        """넣은 키로 한 번 불러 본다 (저장 전에도)."""
+        from .ui import Worker
+        key = self.edits[name].text().strip() or get_secret(self.lib, name) or ""
+        res = self.results[name]
+        if not key:
+            res.setText("키를 먼저 넣으세요.")
+            return
+        res.setText("확인 중…")
+        w = Worker(lambda: check_key(name, key))
+        self._worker = w
+        w.done.connect(lambda msg: res.setText(msg))
+        w.failed.connect(lambda msg: res.setText("! " + msg))
+        w.start()
 
     def accept(self):
         for name, e in self.edits.items():

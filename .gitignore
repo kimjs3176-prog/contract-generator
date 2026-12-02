@@ -3,4 +3,3 @@ __pycache__/
 build/
 dist/
 .pytest_cache/
-contractgen/_build_keys.py
