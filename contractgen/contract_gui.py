@@ -253,10 +253,9 @@ class ContractDialog(QDialog):
         from .updater import after_update_message, check_pending
         failed = check_pending(lib)                    # 지난번 업데이트가 실제로 깔렸는지 (안 됐으면 까닭)
         msg = after_update_message(lib)                # 업데이트하고 처음 켰으면 바뀐 점을 한 번 알려 준다
-        if failed:
-            QTimer.singleShot(300, lambda: self._update_failed(failed))
-        elif msg:
-            QTimer.singleShot(300, lambda: QMessageBox.information(self, "업데이트했어요", msg))
+        # 안내 창은 창이 화면에 뜬 뒤에 (먼저 뜨면 엉뚱한 자리에 뜨거나 창 뒤로 숨는다) — showEvent 에서
+        self._startup_popup = (lambda: self._update_failed(failed)) if failed else \
+            (lambda: QMessageBox.information(self, "업데이트했어요", msg)) if msg else None
         import sys as _sys
         if getattr(_sys, "frozen", False) and cfg.get("auto_update_check", True):   # exe 로 켰을 때만, 조금 뒤에
             QTimer.singleShot(1500, lambda: self._check_update(quiet=True))
@@ -560,6 +559,10 @@ class ContractDialog(QDialog):
         super().keyPressEvent(e)
 
     def showEvent(self, e):
+        pop = getattr(self, "_startup_popup", None)
+        if pop is not None:                           # 처음 화면에 뜰 때 한 번만
+            self._startup_popup = None
+            QTimer.singleShot(400, pop)
         # 버튼이 포커스를 받으면 기본 버튼이 되는 Qt 기본값도 끈다 (Enter 로 엉뚱한 버튼이 눌리지 않게)
         for b in self.findChildren(QPushButton):
             b.setAutoDefault(False)
@@ -595,6 +598,8 @@ class ContractDialog(QDialog):
     def _check_update(self, quiet: bool):
         """새 버전 확인. quiet: 켤 때 자동 확인 — 새 버전이 없거나 실패하면 아무것도 띄우지 않는다."""
         from . import __version__, updater
+        if getattr(self, "_installing", False):          # 설치 중에는 다시 확인·설치하지 않는다
+            return
         if self._new_release is not None and not quiet:
             return self._offer_update(self._new_release)
         self.update_btn.setEnabled(False)
@@ -673,27 +678,33 @@ class ContractDialog(QDialog):
         self._install_update(rel)
 
     def _install_update(self, rel):
-        from PySide6.QtWidgets import QProgressDialog
+        """새 버전을 받아 풀고, 프로그램을 닫으면 교체 스크립트가 바꾸고 다시 연다.
+        진행은 한 창(UpdateDialog)에서 단계별로 보여 주고, 설치 중에는 닫히거나 두 번 시작되지 않게 막는다."""
         from . import updater
-        dlg = QProgressDialog("새 버전을 내려받는 중…", None, 0, 100, self)
-        dlg.setWindowTitle("업데이트")
-        dlg.setMinimumDuration(0)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setValue(0)
-        state = {"p": (0, 0)}
+        if getattr(self, "_installing", False):
+            return
+        self._installing = True
+        self.update_btn.setEnabled(False)
+        dlg = UpdateDialog(rel.version, rel.size, self)
+        state = {"stage": "download", "got": 0, "total": rel.size}
 
         def progress(got, total):                  # 작업 스레드 — 값만 남기고 타이머가 그린다
-            state["p"] = (got, total)
-        timer = QTimer(self)
-        timer.setInterval(150)
-        timer.timeout.connect(lambda: dlg.setValue(int(state["p"][0] * 100 / state["p"][1]) if state["p"][1] else 0))
-        timer.start()
-        w = self._Worker(lambda: updater.prepare(rel, progress))
+            state["got"], state["total"] = got, total or state["total"]
+
+        def stage(name):
+            state["stage"] = name
+        dlg.start_polling(state)
+        dlg.show()
+        w = self._Worker(lambda: updater.prepare(rel, progress, stage=stage))
         self.workers.append(w)
 
+        def finish_failed(text):
+            dlg.finish()
+            self._installing = False
+            self.update_btn.setEnabled(True)
+            QMessageBox.warning(self, "업데이트하지 못했어요", text)
+
         def done(res):
-            timer.stop()
-            dlg.close()
             work, new_dir = res
             log = Path(self.lib.home) / "update.log"
             try:
@@ -703,14 +714,14 @@ class ContractDialog(QDialog):
             except OSError as e:
                 self.lib.set_config(pending_update="")
                 updater.cleanup(work)
-                QMessageBox.warning(self, "업데이트하지 못했어요", f"설치를 시작하지 못했어요: {e}")
-                return
-            QApplication.instance().quit()          # 끝나면 스크립트가 파일을 바꾸고 다시 연다
+                return finish_failed(f"설치를 시작하지 못했어요: {e}")
+            state["stage"] = "restart"
+            dlg.show_stage(state)
+            # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
+            QTimer.singleShot(700, QApplication.instance().quit)
 
         def fail(msg):
-            timer.stop()
-            dlg.close()
-            QMessageBox.warning(self, "업데이트하지 못했어요", msg + f"\n\n릴리스 페이지에서 직접 받을 수도 있어요: {rel.page}")
+            finish_failed(msg + f"\n\n릴리스 페이지에서 직접 받을 수도 있어요: {rel.page}")
         w.done.connect(done)
         w.failed.connect(fail)
         w.start()
@@ -1721,6 +1732,82 @@ class ContractDialog(QDialog):
             QMessageBox.warning(self, "PDF는 만들지 못했어요", f"{Path(path).name} (한글 파일)은 저장했어요.\n\nPDF: {err}")
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         self._run(lambda: to_pdf(path), done, self.make_btn, fail)
+
+
+class UpdateDialog(QDialog):
+    """업데이트 진행 창: 내려받기(바이트) → 압축 풀기 → 다시 열기. 설치 중에는 Esc·닫기로 닫히지 않는다.
+    QProgressDialog 는 100%에서 저절로 닫혔다가 다음 값에 다시 떠 깜빡였다 — 한 창이 끝까지 단계만 바꾼다."""
+    TEXT = {"download": "새 버전을 내려받는 중…", "extract": "내려받은 파일을 푸는 중…",
+            "restart": "프로그램을 닫고 새 버전으로 다시 여는 중…"}
+
+    def __init__(self, version: str, size: int = 0, parent=None):
+        super().__init__(parent)
+        from .ui import label
+        self.setWindowTitle(f"새 버전 {version} 설치")
+        self.setWindowFlags(Qt.Dialog | Qt.CustomizeWindowHint | Qt.WindowTitleHint)   # 닫기 단추 없음
+        self.setWindowModality(Qt.WindowModal)
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        self.title = label(self.TEXT["download"], "section")
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.detail = label("", "faint")
+        lay.addWidget(self.title)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.detail)
+        lay.addWidget(label("등록한 서식·설정·거래처 기록은 그대로예요.", "faint"))
+        self._busy = True
+        self._state = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(150)
+        self._timer.timeout.connect(lambda: self.show_stage(self._state))
+
+    def start_polling(self, state: dict):
+        self._state = state
+        self.show_stage(state)
+        self._timer.start()
+
+    def show_stage(self, state: dict | None):
+        if not state:
+            return
+        st = state.get("stage", "download")
+        self.title.setText(self.TEXT.get(st, ""))
+        if st == "download":
+            got, total = state.get("got", 0), state.get("total", 0)
+            if self.bar.maximum() != 100:
+                self.bar.setRange(0, 100)
+            self.bar.setValue(int(got * 100 / total) if total else 0)
+            mb = lambda n: f"{n / 1048576:.1f}"
+            self.detail.setText(f"{mb(got)} / {mb(total)} MB" if total else f"{mb(got)} MB")
+        else:                                          # 푸는 중·다시 여는 중: 끝을 모르는 진행 표시
+            if self.bar.maximum() != 0:
+                self.bar.setRange(0, 0)
+            self.detail.setText("")
+
+    def finish(self):
+        """설치가 실패해 닫을 때."""
+        self._timer.stop()
+        self._busy = False
+        self.close()
+
+    def keyPressEvent(self, e):
+        if self._busy and e.key() == Qt.Key_Escape:   # 설치 중에는 Esc 로 닫히지 않게
+            return
+        super().keyPressEvent(e)
+
+    def closeEvent(self, e):
+        if self._busy:
+            e.ignore()
+            return
+        super().closeEvent(e)
+
+    def reject(self):
+        if not self._busy:
+            super().reject()
 
 
 class KeyDialog(QDialog):
