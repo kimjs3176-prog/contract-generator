@@ -38,8 +38,10 @@ def get(lib, bizno: str) -> dict | None:
     return load(lib).get(d) if len(d) == 10 else None
 
 
-def remember(lib, bizno: str, **values) -> bool:
-    """사업자 정보를 남긴다. 빈 값은 예전 값을 지우지 않는다. 남겼으면 True."""
+def remember(lib, bizno: str, verified: bool = False, **values) -> bool:
+    """사업자 정보를 남긴다. 빈 값은 예전 값을 지우지 않는다. 남겼으면 True.
+    verified: 국세청 진위확인을 통과한 값 — 대표자를 '현행 대표자'로 기억하고, 확인 안 된 값(조회 결과 등)으로는
+    그 대표자를 덮어쓰지 않는다 (기업정보·국민연금 자료는 대표자가 바뀐 뒤에도 예전 대표자가 남아 있을 수 있다)."""
     d = _digits(bizno)
     if len(d) != 10:
         return False
@@ -48,6 +50,11 @@ def remember(lib, bizno: str, **values) -> bool:
         return False
     data = load(lib)
     rec = dict(data.get(d) or {})
+    if verified and vals["ceo"]:
+        rec["ceo_verified"] = vals["ceo"]
+        rec["verified"] = _dt.date.today().isoformat()
+    elif rec.get("ceo_verified") and vals["ceo"] and vals["ceo"] != rec["ceo_verified"]:
+        vals["ceo"] = rec["ceo_verified"]                    # 확인된 현행 대표자를 지킨다
     rec.update({k: v for k, v in vals.items() if v})
     rec["bizno"] = f"{d[:3]}-{d[3:5]}-{d[5:]}"
     rec["updated"] = _dt.date.today().isoformat()
@@ -69,6 +76,11 @@ def by_company(lib) -> dict[str, dict]:
         if rec.get("company"):
             out[rec["company"]] = rec
     return out
+
+
+def current_ceo(lib, bizno: str) -> str:
+    """국세청 진위확인으로 확인한 현행 대표자 (없으면 빈 글)."""
+    return (get(lib, bizno) or {}).get("ceo_verified", "")
 
 
 def fill(lib, data) -> list[str]:

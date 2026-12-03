@@ -106,7 +106,8 @@ def test_patent_and_business_lookup():
         return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
     b = lookup_business("123-45-67890", "KEY", get=get, post=post)
     assert (b.bizno, b.name, b.ceo, b.address, b.status) == ("123-45-67890", "주식회사 그린바이오", "김새대표",
-                                                            "전주시 완산구", "계속사업자") and not b.notes
+                                                            "전주시 완산구", "계속사업자")
+    assert b.notes == ["개업일자를 넣으면 대표자가 현행인지 국세청으로 확인할 수 있어요."]
     closed = lambda u, p, bd: json.dumps({"data": [{"b_stt": "폐업자", "b_stt_cd": "03"}]}).encode()
     empty = lambda u, p: json.dumps({"response": {"body": {"items": ""}}}).encode()
     b = lookup_business("1234567890", "KEY", get=empty, post=closed)
@@ -591,7 +592,7 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     d._bizno_done()
     assert d.company.text() == "내가 고친 이름"
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": Business(bizno="111-22-33333", status="계속사업자",
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: Business(bizno="111-22-33333", status="계속사업자",
                                                                         notes=["기업기본정보에 없는 사업자입니다. 직접 입력하세요."]))
     d._lookup_business()
     assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
@@ -865,7 +866,7 @@ def test_business_lookup_falls_back_to_pension(tmp_path, monkeypatch):
     d = cg.ContractDialog(lib)
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
     two = [Workplace("가상회", "주소1", "111223"), Workplace("나상회", "주소2", "111223")]
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": type(b)(bizno="111-22-33333", candidates=two,
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: type(b)(bizno="111-22-33333", candidates=two,
                                                                        notes=["… 2곳 있어요. 목록에서 고르세요."]))
     monkeypatch.setattr(d, "_choose_workplace", lambda cands: cands[1])
     d.bizno.setText("111-22-33333")
@@ -929,10 +930,78 @@ def test_gui_single_prefix_candidate_needs_confirmation(tmp_path, monkeypatch):
     d = cg.ContractDialog(Library(tmp_path / "lib"))
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
     one = [Workplace("다른상회", "주소", "111223")]
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="": Business(bizno="111-22-33333", candidates=one))
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: Business(bizno="111-22-33333", candidates=one))
     asked = []
     monkeypatch.setattr(d, "_choose_workplace", lambda cands: asked.append(len(cands)) or None)   # '목록에 없음'
     d.bizno.setText("111-22-33333")
     d._lookup_business()
     assert asked == [1] and d.company.text() == "" and d.address.text() == ""
     d.close()
+
+
+def test_current_representative_from_sources(tmp_path, monkeypatch):
+    """현행 대표자: 자료(금융위 변경 이력·국민연금·기록·입력)의 대표자 후보 × 개업일자 후보를 국세청 진위확인 한 번으로
+    보내 맞는 사람을 고른다. 기업정보의 최신 행이 예전 대표자여도 국세청과 맞는 사람으로 채운다."""
+    import json
+    from contractgen.lookup import current_representative, lookup_business
+    sent = []
+
+    def post(url, params, body):
+        if url.endswith("/status"):
+            return json.dumps({"data": [{"b_no": "1234567890", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+        sent.append(body["businesses"])
+        return json.dumps({"data": [{"valid": "01" if (b["p_nm"], b["start_dt"]) == ("김현행", "20150301") else "02"}
+                                    for b in body["businesses"]]}).encode()
+    assert current_representative("1234567890", "K", ["홍예전, 김현행"], ["2015. 3. 1.", "20100101"], post=post) == \
+        ("김현행", "2015. 3. 1.")                                    # 공동대표 표기도 이름별로
+    assert current_representative("1234567890", "K", ["홍예전"], [], post=post) is None     # 개업일자 후보 없음
+
+    def get(url, params):        # 금융위: 최신 행이 예전 대표자(홍예전), 설립일 2015-03-01
+        rows = [{"bzno": "1234567890", "corpNm": "그린", "enpRprFnm": "홍예전", "fssCorpChgDtm": "20260101",
+                 "enpEstbDt": "20150301", "enpBsadr": "전주"},
+                {"bzno": "1234567890", "corpNm": "그린", "enpRprFnm": "박옛날", "fssCorpChgDtm": "20200101"}]
+        return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
+    b = lookup_business("123-45-67890", "K", get=get, post=post, known_names=["김현행"])
+    assert (b.ceo, b.ceo_verified, b.start_date) == ("김현행", True, "2015. 3. 1.")
+    assert any("예전 정보" in n and "홍예전" in n for n in b.notes)
+    b = lookup_business("123-45-67890", "K", get=get, post=post)            # 아무도 안 맞으면 최신 자료 그대로 + 안내
+    assert (b.ceo, b.ceo_verified) == ("홍예전", False) and any("사업자등록증의 현행 대표자" in n for n in b.notes)
+
+
+def test_verified_ceo_is_kept_in_partner_record(tmp_path):
+    """거래처 기록: 국세청 확인된 현행 대표자는 확인 안 된 값(조회 결과)으로 덮어쓰지 않는다."""
+    from contractgen import partners
+    lib = Library(tmp_path / "lib")
+    partners.remember(lib, "123-45-67890", verified=True, company="그린", ceo="김현행")
+    partners.remember(lib, "123-45-67890", company="그린", ceo="홍예전", address="전주")
+    rec = partners.get(lib, "1234567890")
+    assert rec["ceo"] == "김현행" and partners.current_ceo(lib, "1234567890") == "김현행" and rec["address"] == "전주"
+    partners.remember(lib, "123-45-67890", verified=True, company="그린", ceo="이새대표")     # 확인으로는 바뀐다
+    assert partners.current_ceo(lib, "1234567890") == "이새대표"
+
+
+def test_gui_and_batch_use_verified_current_ceo(tmp_path, monkeypatch):
+    """화면·엑셀: 국세청으로 고른 현행 대표자를 채우고(개업일자도), 거래처 기록에 확인된 대표자로 남긴다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen import partners
+    from contractgen.contract_batch import BatchItem, enrich
+    from contractgen.contract import ContractInput
+    from contractgen.lookup import Business
+    app = QApplication.instance() or QApplication([])
+    lib = Library(tmp_path / "lib")
+    verified = Business(bizno="123-45-67890", name="그린", ceo="김현행", address="전주", source="fsc", ceo_verified=True,
+                        start_date="2015. 3. 1.", notes=["조회된 대표자 '홍예전'는 예전 정보로 보여요 — …"])
+    d = cg.ContractDialog(lib)
+    monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: verified)
+    monkeypatch.setattr(cg, "get_secret", lambda lib_, name: "K")
+    d.bizno.setText("123-45-67890")
+    d._lookup_business()
+    assert (d.ceo.text(), d.start_date.text()) == ("김현행", "2015. 3. 1.") and partners.current_ceo(lib, "1234567890") == "김현행"
+    d.close()
+
+    it = BatchItem("A", data=ContractInput(bizno="123-45-67890", ceo="홍예전"))     # 엑셀의 예전 대표자
+    enrich(it, data_key="K", business_lookup=lambda no, key, hint="", **kw: verified)
+    assert it.data.ceo == "김현행" and it.start_date == "2015. 3. 1." and any("현행 대표자" in n for n in it.notes)

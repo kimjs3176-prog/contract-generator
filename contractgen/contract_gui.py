@@ -340,6 +340,7 @@ class ContractDialog(QDialog):
         self.biz_btn.clicked.connect(self._lookup_business)
         self.company = QLineEdit()
         self.ceo = QLineEdit()
+        self.ceo.setToolTip("사업자등록증의 현행 대표자. 조회된 대표자는 예전 정보일 수 있어 [진위확인]으로 확인하세요.")
         self.ceo_title = QComboBox()
         self.ceo_title.setEditable(True)
         self.ceo_title.addItems(["대표이사", "대표", "공동대표이사"])
@@ -1312,12 +1313,21 @@ class ContractDialog(QDialog):
             rec = partners.get(self.lib, biz.bizno)
             notes = list(biz.notes)
             picked = None
-            if biz.source == "fsc":         # 금융위 기업기본정보(법인) — 확인된 값
-                for ed, v in ((self.company, biz.name), (self.ceo, biz.ceo), (self.address, biz.address)):
+            typed_ceo = self.ceo.text().strip()
+            typed_ceo = typed_ceo if typed_ceo and typed_ceo != getattr(self, "_filled_ceo", "") else ""
+            if biz.source == "fsc":         # 금융위 기업기본정보(법인) — 상호·주소는 그대로, 대표자는 현행인지 가린다
+                for ed, v in ((self.company, biz.name), (self.address, biz.address)):
                     ed.setText(v)
+                ceo, note = self._current_ceo(biz.bizno, biz.ceo, typed_ceo, rec)
+                self.ceo.setText(ceo)
+                self._filled_ceo = ceo
+                if note:
+                    notes.append(note)
+                if rec and rec.get("start_date") and not self.start_date.text().strip():
+                    self.start_date.setText(rec["start_date"])
                 self._filled_company = biz.name
                 self._partner_filled = ""
-                self._remember_partner()
+                self._remember_partner()    # 확인된 현행 대표자는 덮어쓰지 않는다 (partners.remember)
             elif rec:                       # 개인사업자: 사람이 확인한 거래처 기록이 국민연금 후보보다 먼저
                 self._partner_values(rec)
                 notes = [n for n in notes if "직접 입력" not in n and "국민연금" not in n] + \
@@ -1329,12 +1339,16 @@ class ContractDialog(QDialog):
                 else:                       # 앞 6자리만으로 찾은 후보 — 하나라도 사람이 확인해 고른다
                     pick = self._choose_workplace(biz.candidates)
                 picked = pick
-                self.ceo.setText("")
+                self.ceo.setText(typed_ceo)
                 self.start_date.setText("")
                 if pick is not None:
                     self.company.setText(pick.name)
                     self.address.setText(pick.address)
-                    self.ceo.setText(pick.ceo)              # 응답에 대표자가 있을 때만
+                    ceo, note = self._current_ceo(biz.bizno, pick.ceo, typed_ceo, None)
+                    self.ceo.setText(ceo)                   # 응답에 대표자가 있을 때만 (직접 넣은 대표자가 먼저)
+                    self._filled_ceo = ceo
+                    if note:
+                        notes.append(note)
                     notes = [n for n in notes if "곳 있어요" not in n] + (
                         [f"국민연금 사업장 자료({pick.data_month} 기준)에서 고른 상호·주소예요. 대표자·개업일자를 넣고 "
                          "[진위확인]으로 맞는지 확인하세요."] if biz.source != "nps" else [])
@@ -1347,17 +1361,69 @@ class ContractDialog(QDialog):
                 for ed in (self.company, self.ceo, self.address, self.start_date):
                     ed.setText("")          # 못 찾은 값은 비워서 앞 회사 정보가 남지 않게
                 notes.append("입력한 뒤 개업일자를 넣고 [국세청 진위확인]으로 맞는지 확인할 수 있어요.")
+            if biz.ceo_verified and (biz.source or picked is not None or rec):   # 국세청으로 고른 현행 대표자
+                self.ceo.setText(biz.ceo)
+                self._filled_ceo = biz.ceo
+                if biz.start_date:
+                    self.start_date.setText(biz.start_date)
+                if self.company.text().strip():
+                    partners.remember(self.lib, biz.bizno, verified=True, company=self.company.text(), ceo=biz.ceo,
+                                      ceo_title=self.ceo_title.currentText(), address=self.address.text(),
+                                      start_date=self.start_date.text())
+                notes = [n for n in notes if not n.startswith(("조회된 대표자는", "직접 넣은"))]
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + notes
             extra = biz.extra if biz.source in ("fsc", "nps") and not (rec and biz.source != "fsc") else []
             self.biz_status.setText(" · ".join(msg) + (f"\n참고: {extra_text(extra)}" if extra else ""))
             if picked is not None and biz.source != "nps":       # 목록에서 고른 곳은 상세(업종·가입자 수 등)를 더 본다
                 self._workplace_detail(picked, " · ".join(msg))
+            if not biz.ceo_verified:
+                self._auto_check_ceo(biz.bizno)  # 고른 후보의 대표자가 현행인지 (개업일자를 알면) 국세청으로 확인
             (self.pat_no if self.company.text() else self.company).setFocus()   # 다음에 입력할 칸으로
 
         def fail(msg):
             self.biz_status.setText("")
             QMessageBox.warning(self, "조회하지 못했어요", msg)
-        self._run(lambda: lookup_business(no, key or "", hint), done, self.biz_btn, fail)
+        from . import partners
+        rec0 = partners.get(self.lib, no) or {}
+        names = [x for x in (rec0.get("ceo_verified"), self.ceo.text().strip(), rec0.get("ceo")) if x]
+        starts = [x for x in (self.start_date.text().strip(), rec0.get("start_date")) if x]
+        self._run(lambda: lookup_business(no, key or "", hint, known_names=names, known_starts=starts),
+                  done, self.biz_btn, fail)
+
+    def _current_ceo(self, bizno: str, looked: str, typed: str, rec) -> tuple[str, str]:
+        """쓸 대표자와 안내 한 줄. 국세청 확인된 현행 대표자 → 직접 넣은 대표자 → 조회된 대표자 순.
+        조회된 대표자(기업정보·국민연금)는 대표자가 바뀐 뒤에도 예전 이름이 남아 있을 수 있다."""
+        from . import partners
+        verified = partners.current_ceo(self.lib, bizno)
+        if verified:
+            note = (f"조회된 대표자 '{looked}'는 예전 정보로 보여 국세청에서 확인된 현행 대표자 '{verified}'를 썼어요"
+                    if looked and looked != verified else "")
+            return verified, note
+        if typed:
+            note = (f"조회된 대표자는 '{looked}'인데 직접 넣은 '{typed}'를 그대로 뒀어요 — [진위확인]으로 현행 대표자를 확인하세요"
+                    if looked and looked != typed else "")
+            return typed, note
+        return looked, ""
+
+    def _auto_check_ceo(self, bizno: str):
+        """조회로 채운 대표자를 (개업일자를 알면) 뒤에서 국세청 진위확인 — 다르면 사업자등록증의 현행 대표자를 넣으라고 알린다."""
+        from . import partners
+        from .lookup import validate_business
+        ceo, start = self.ceo.text().strip(), self.start_date.text().strip()
+        key = get_secret(self.lib, "datagokr")
+        if not (ceo and start and key) or partners.current_ceo(self.lib, bizno) == ceo:
+            return
+        head = self.biz_status.text()
+
+        def done(v):
+            if v.valid:
+                self.biz_status.setText(head + f"\n✔ 대표자 '{ceo}'는 국세청 자료와 맞아요 (현행 대표자)")
+                partners.remember(self.lib, bizno, verified=True, company=self.company.text(), ceo=ceo,
+                                  ceo_title=self.ceo_title.currentText(), address=self.address.text(), start_date=start)
+            else:
+                self.biz_status.setText(head + f"\n! 대표자 '{ceo}'가 국세청 자료와 달라요 — 대표자가 바뀌었을 수 있어요. "
+                                               "사업자등록증의 현행 대표자를 넣고 [진위확인] 하세요.")
+        self._run(lambda: validate_business(bizno, key, ceo, start), done, self.verify_btn, lambda msg: None)
 
     def _workplace_detail(self, w, head: str):
         """고른 국민연금 사업장의 상세(업종·가입자 수·적용일·대표자)를 뒤에서 가져와 참고로 보여 준다."""
@@ -1388,6 +1454,7 @@ class ContractDialog(QDialog):
         for ed in (self.bizno, self.company, self.ceo, self.address, self.start_date):
             ed.clear()
         self._partner_filled = ""
+        self._filled_ceo = self._filled_company = ""
         self.ceo_title.setCurrentIndex(0)
         self._apply_key_state()                 # 안내 문구를 처음 상태로
         self.bizno.setFocus()
@@ -1421,7 +1488,11 @@ class ContractDialog(QDialog):
             self.ceo_title.setCurrentText(rec["ceo_title"])
         if rec.get("bizno"):
             self.bizno.setText(rec["bizno"])
+        if rec.get("ceo_verified"):                   # 국세청 확인된 현행 대표자
+            self.ceo.setText(rec["ceo_verified"])
         self._partner_filled = digits_of(rec.get("bizno", ""))
+        self._filled_ceo = self.ceo.text()
+        self._filled_company = self.company.text()
 
     def _fill_from_partner(self) -> bool:
         """사업자번호에 맞는 거래처 기록이 있으면 상호·대표자·직함·주소·개업일자를 채운다.
@@ -1475,8 +1546,13 @@ class ContractDialog(QDialog):
 
         def done(v):
             self.biz_status.setText(("✔ " if v.valid and v.name_ok is not False else "! ") + v.message)
-            if v.valid and v.name_ok is not False:
-                self._remember_partner()           # 맞는 값은 거래처 기록으로 남긴다 (개업일자 포함)
+            if v.valid:                            # 대표자·개업일자가 맞으면 현행 대표자로 기억 (상호가 다르면 상호는 고쳐 쓰게)
+                from . import partners
+                d = self._input()
+                partners.remember(self.lib, d.bizno, verified=True, company=d.company, ceo=d.ceo,
+                                  ceo_title=d.ceo_title, address=d.address, start_date=self.start_date.text())
+                self._filled_ceo = d.ceo
+                self._fill_partner_completer()
 
         def fail(msg):
             self.biz_status.setText("")

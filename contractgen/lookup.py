@@ -170,6 +170,10 @@ class Business:
     notes: list[str] = field(default_factory=list)   # 사람이 확인할 점
     candidates: list = field(default_factory=list)   # 국민연금 사업장 후보 (개인사업자, 여럿이면 사람이 고른다)
     source: str = ""         # 'fsc' 금융위 기업기본정보 / 'nps' 국민연금 사업장 (확인 안 된 후보) / '' 못 찾음
+    ceo_verified: bool = False   # 국세청 진위확인으로 고른 현행 대표자인지
+    start_date: str = ""         # 진위확인에 맞은 개업일자 (YYYY. M. D.)
+    ceo_names: list = field(default_factory=list)    # 자료에서 모은 대표자 후보 (최근 것 먼저)
+    start_hints: list = field(default_factory=list)  # 자료에서 모은 개업일자 후보 (설립일·국민연금 적용일 등)
     extra: list = field(default_factory=list)        # 참고 정보 [(이름, 값)] — 계약서에는 넣지 않는다
 
 
@@ -210,8 +214,11 @@ def business_statuses(biznos: list[str], key: str, post=None) -> dict[str, dict]
     return out
 
 
-def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=None) -> Business:
-    """사업자등록번호로 상태(국세청)와 상호·대표자·주소(금융위 기업기본정보, 법인만)를 찾는다."""
+def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=None,
+                    known_names=(), known_starts=()) -> Business:
+    """사업자등록번호로 상태(국세청)와 상호·대표자·주소(금융위 기업기본정보 → 국민연금 사업장)를 찾고,
+    자료마다 다를 수 있는 대표자 가운데 현행 대표자를 국세청 진위확인으로 고른다.
+    known_names·known_starts: 화면·거래처 기록에서 아는 대표자·개업일자 (후보에 더한다)."""
     if not key:
         raise LookupError("공공데이터포털 인증키가 없습니다. [설정]에 키를 넣으세요.")
     d = digits(bizno)
@@ -248,15 +255,74 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
     except (ValueError, AttributeError):
         biz.notes.append("기업기본정보 응답을 읽지 못했습니다.")
     if rows:                    # 같은 법인이 여러 행이면 가장 최근 변경분
-        r = max(rows, key=lambda x: str(x.get("fssCorpChgDtm") or x.get("basDt") or ""))
+        rows = sorted(rows, key=lambda x: str(x.get("fssCorpChgDtm") or x.get("basDt") or ""), reverse=True)
+        r = rows[0]
         biz.name = (r.get("corpNm") or "").strip()
         biz.ceo = (r.get("enpRprFnm") or "").strip()
+        biz.ceo_names = [(x.get("enpRprFnm") or "").strip() for x in rows]      # 변경 이력의 대표자도 후보로
+        biz.start_hints = [str(r.get("enpEstbDt") or "")]
         biz.address = " ".join(x for x in ((r.get("enpBsadr") or "").strip(), (r.get("enpDtadr") or "").strip()) if x)
         biz.source = "fsc"
         biz.extra = pick_extra(r, FSC_EXTRA)
     else:
         _from_pension(biz, d, skey, get, name_hint)
+        biz.ceo_names = [biz.ceo] if biz.ceo else []
+    _resolve_ceo(biz, d, skey, post, known_names, known_starts)
     return biz
+
+
+def _split_names(text: str) -> list[str]:
+    """'홍길동, 김철수' / '홍길동 외 1명' 같은 공동대표 표기를 이름별로 (원래 글도 함께)."""
+    t = (text or "").strip()
+    parts = [p.strip() for p in re.split(r"[,，·/]|\s외\s*\d*\s*명?", t) if p.strip()]
+    return [t] + [p for p in parts if p != t] if t else []
+
+
+def current_representative(bizno: str, key: str, names, starts, post=None, encoded: bool = False):
+    """대표자 후보 × 개업일자 후보를 국세청 진위확인 한 번(최대 100건)으로 보내 맞는 조합을 찾는다.
+    (대표자, 개업일자 'YYYY. M. D.') 또는 None. 국세청 자료와 맞는 대표자가 현행 대표자다."""
+    d = digits(bizno)
+    ns = list(dict.fromkeys(n for name in names for n in _split_names(name)))
+    ss = list(dict.fromkeys(x for x in (start_date_digits(s) for s in starts) if x))
+    combos = [(n, x) for n in ns for x in ss][:100]
+    if len(d) != 10 or not combos:
+        return None
+    body = {"businesses": [{"b_no": d, "start_dt": x, "p_nm": n} for n, x in combos]}
+    try:
+        res = json.loads((post or _post_json)(NTS_VALIDATE, {"serviceKey": key if encoded else _service_key(key),
+                                                             "returnType": "JSON"}, body))
+    except ValueError:
+        return None
+    for (n, x), row in zip(combos, res.get("data") or []):
+        if isinstance(row, dict) and row.get("valid") == "01":
+            return n, f"{x[:4]}. {int(x[4:6])}. {int(x[6:8])}."
+    return None
+
+
+def _resolve_ceo(biz: Business, d: str, skey: str, post, known_names, known_starts) -> None:
+    """자료마다 다른 대표자 가운데 현행 대표자를 국세청으로 고른다 (개업일자 후보가 있을 때)."""
+    names = [n for n in [biz.ceo, *biz.ceo_names, *known_names] if n]
+    starts = [s for s in [*known_starts, *biz.start_hints] if s]
+    if not names:
+        return
+    if not starts:
+        biz.notes.append("개업일자를 넣으면 대표자가 현행인지 국세청으로 확인할 수 있어요.")
+        return
+    try:
+        found = current_representative(d, skey, names, starts, post=post, encoded=True)
+    except LookupError as e:
+        biz.notes.append(f"현행 대표자를 국세청으로 확인하지 못했어요: {e}")
+        return
+    if found:
+        ceo, start = found
+        if biz.ceo and biz.ceo != ceo:
+            biz.notes.append(f"조회된 대표자 '{biz.ceo}'는 예전 정보로 보여요 — 국세청 자료와 맞는 현행 대표자 '{ceo}'로 채웠어요.")
+        else:
+            biz.notes.append(f"대표자 '{ceo}'는 국세청 자료와 맞아요 (현행 대표자).")
+        biz.ceo, biz.ceo_verified, biz.start_date = ceo, True, start
+    else:
+        biz.notes.append("자료의 대표자가 국세청 자료와 맞지 않아요 — 대표자가 바뀌었을 수 있으니 사업자등록증의 현행 대표자와 "
+                         "개업일자를 넣고 [진위확인] 하세요.")
 
 
 def _from_pension(biz: Business, d: str, skey: str, get, name_hint: str = "") -> None:
@@ -274,6 +340,7 @@ def _from_pension(biz: Business, d: str, skey: str, get, name_hint: str = "") ->
         c = pension_detail(cands[0], skey, get=get, encoded=True)
         biz.extra = c.extra
         biz.name, biz.address, biz.ceo, biz.source = c.name, c.address, c.ceo, "nps"
+        biz.start_hints = [c.start_hint] if c.start_hint else []
         what = "상호·대표자·주소" if c.ceo else "상호·주소"
         biz.notes.append(f"국민연금 사업장 자료({c.data_month} 기준)로 {what}를 채웠어요. "
                          + ("" if c.ceo else "대표자는 직접 넣고 ") + "개업일자를 넣어 [진위확인]으로 맞는지 확인하세요.")
@@ -302,6 +369,7 @@ class Workplace:
     active: bool = True     # 가입 상태 (탈퇴가 아니면)
     data_month: str = ""    # 자료 생성 연월 (YYYY-MM)
     seq: str = ""           # 상세 조회 번호
+    start_hint: str = ""    # 국민연금 적용일 (개업일자 후보)
     extra: list = field(default_factory=list)   # 참고 정보 [(이름, 값)] — 업종·가입자 수·적용일 등
 
 
@@ -400,6 +468,7 @@ def pension_detail(w: Workplace, key: str, get=None, encoded: bool = False) -> W
             have = {k for k, _ in w.extra}
             w.extra += [x for x in pick_extra(r, NPS_EXTRA) if x[0] not in have]
             w.ceo = w.ceo or _ceo_of(r)
+            w.start_hint = w.start_hint or str(r.get("adptDt") or "")
             w.address = w.address or (r.get("wkplRoadNmDtlAddr") or "").strip()
             return w
     return w
@@ -455,6 +524,7 @@ def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False, na
         seen.add((name, addr))
         ym = str(r.get("dataCrtYm") or "")
         out.append(Workplace(name=name, address=addr, bizno6=d[:6], ceo=_ceo_of(r), seq=str(r.get("seq") or ""),
+                             start_hint=str(r.get("adptDt") or ""),
                              extra=pick_extra(r, NPS_EXTRA),
                              personal=str(r.get("wkplStylDvcd", "2")) != "1",
                              active=str(r.get("wkplJnngStcd", "1")) == "1",
