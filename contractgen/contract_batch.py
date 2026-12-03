@@ -196,8 +196,17 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
             p.application_number = format_application(p.application_number)
     if data_key and d.bizno and not (d.company and d.ceo and d.address):
         try:
-            biz = business_lookup(d.bizno, data_key, d.company)
+            known = dict(known_names=[d.ceo] if d.ceo else [], known_starts=[item.start_date] if item.start_date else [])
+            try:
+                biz = business_lookup(d.bizno, data_key, d.company, **known)
+            except TypeError:                                 # 대표자·개업일자 후보를 받지 않는 조회 함수
+                biz = business_lookup(d.bizno, data_key, d.company)
             d.company = d.company or biz.name
+            if getattr(biz, "ceo_verified", False):          # 국세청으로 고른 현행 대표자가 엑셀 값보다 먼저
+                if d.ceo and d.ceo != biz.ceo:
+                    item.notes.append(f"엑셀의 대표자 '{d.ceo}' 대신 국세청 자료와 맞는 현행 대표자 '{biz.ceo}'로 만들었어요")
+                d.ceo = biz.ceo
+                item.start_date = item.start_date or biz.start_date
             d.ceo = d.ceo or biz.ceo
             d.address = d.address or biz.address
             item.notes += [n for n in biz.notes if n not in item.notes]
