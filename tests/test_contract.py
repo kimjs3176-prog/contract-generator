@@ -285,7 +285,7 @@ def test_contract_special_terms(tmp_path):
         assert missing == [] and re.search(r"\(특약사항\) 1\. 기술지도 1회$", L[i]) and L[i + 1] == "2. 분할 납부", t["name"]
         assert "없음" not in L[i]
     row = ["2026-001", "", "주식회사 가", "김가", "", "123-45-67890", "서울", "10-2020-0123456", "", "키트",
-           "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회", ""]
+           "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회", "", ""]
     assert len(row) == len(COLUMNS)
     assert parse_rows([COLUMNS, row])[0].data.special == "기술지도 1회"
 
@@ -542,7 +542,7 @@ def test_batch_uses_partner_records_and_validation(tmp_path):
 
     def row(key, bizno, company="", start=""):
         r = [str(c) for c in EXAMPLE]
-        r[0], r[2], r[3], r[5], r[6], r[9], r[-1] = key, company, "", bizno, "", "발명", start
+        r[0], r[2], r[3], r[5], r[6], r[9], r[COLUMNS.index("개업일자")] = key, company, "", bizno, "", "발명", start
         return r
     rows = [COLUMNS, row("A", "111-22-33333"), row("B", "444-55-66666", "새회사", "2020. 1. 1.")]
     rows[2][3], rows[2][6] = "김새", "서울"
@@ -1005,3 +1005,49 @@ def test_gui_and_batch_use_verified_current_ceo(tmp_path, monkeypatch):
     it = BatchItem("A", data=ContractInput(bizno="123-45-67890", ceo="홍예전"))     # 엑셀의 예전 대표자
     enrich(it, data_key="K", business_lookup=lambda no, key, hint="", **kw: verified)
     assert it.data.ceo == "김현행" and it.start_date == "2015. 3. 1." and any("현행 대표자" in n for n in it.notes)
+
+
+def test_choose_template_by_kind_holder_products():
+    """서식 자동 선택: 등록·출원 × 보유기관(서식 이름 '기관명_') × 제품 수."""
+    from contractgen.contract_batch import choose_template, template_holder
+    tpls = {Path(f).stem: f for f in FORMS.values()}
+    many, single = Path(FORMS["many"]).stem, Path(FORMS["single"]).stem
+    para, pending = Path(FORMS["para"]).stem, Path(FORMS["pending"]).stem
+    assert template_holder(many, FORMS["many"]) == "검역본부" and template_holder(para, FORMS["para"]) == ""
+    qia = ["대한민국(농림축산검역본부장)"]
+    assert choose_template(tpls, "등록", qia, 1)[0] == single
+    name, why = choose_template(tpls, "등록", qia, 3)
+    assert name == many and "검역본부" in why and "제품 3개" in why
+    assert choose_template(tpls, "등록", ["대한민국(농촌진흥청장)"], 1)[0] == para          # 기관 표시 없는 서식
+    assert choose_template(tpls, "출원", qia, 1)[0] == pending                              # 출원용은 하나뿐
+    assert choose_template(tpls, "등록", [], 1, default=many)[0] == many                    # 권리자 모르면 고른 서식 유지
+
+
+def test_gui_auto_selects_template(tmp_path):
+    """한 건 만들기: 특허(권리자)·제품을 넣으면 서식 목록에서 맞는 서식이 저절로 골라진다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    stem = lambda k: Path(FORMS[k]).stem
+
+    def settle():
+        for _ in range(3):
+            app.processEvents()
+    d._add_row(d.patents, ["10-2020-0123456", "10-2345678", "발명", "대한민국(농림축산검역본부장)"])
+    d.products.setRowCount(0)
+    d._add_row(d.products, ["제품A", "10", "개", "1000", "10", "3", "100", ""])
+    settle()
+    assert d._selected_template()["name"] == stem("single") and "검역본부" in d.tpl_using.text()
+    d._add_row(d.products, ["제품B", "10", "개", "1000", "10", "3", "100", ""])
+    settle()
+    assert d._selected_template()["name"] == stem("many")
+    d.patents.item(0, 1).setText("")                                        # 등록번호를 지우면 출원 중
+    settle()
+    assert d._selected_template()["name"] == stem("pending")
+    d.single_auto.setChecked(False)                                         # 끄면 그대로 둔다
+    d.patents.item(0, 1).setText("10-2345678")
+    settle()
+    assert d._selected_template()["name"] == stem("pending")
+    d.close()

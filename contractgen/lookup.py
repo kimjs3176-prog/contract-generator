@@ -155,7 +155,9 @@ def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -
                   register_number=format_registration(reg) if reg else "",
                   title=(info.findtext("inventionTitle") or "").strip(),
                   status=(info.findtext("registerStatus") or "").strip(),
-                  applicants=[a.findtext("name") or "" for a in root.iter("applicantInfo") if a.findtext("name")])
+                  applicants=list(dict.fromkeys(
+                      (a.findtext("name") or "").strip() for a in root.iter()
+                      if a.tag in ("applicantInfo", "rightHolderInfo", "rightholderInfo") and (a.findtext("name") or "").strip())))
 
 
 # ---------------------------------------------------------------- 사업자

@@ -49,6 +49,7 @@ class PatentRow:
     application_number: str = ""     # 10-2020-0123456
     register_number: str = ""        # 10-2345678 (등록 전이면 빈칸)
     title: str = ""
+    holder: str = ""                 # 권리자·출원인 (예: 대한민국(농림축산검역본부장)) — 서식 자동 선택에 쓴다
 
     def number_text(self) -> str:
         if self.register_number:
