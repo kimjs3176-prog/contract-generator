@@ -18,8 +18,8 @@ from .xlsx import date_value, read_sheets, write_xlsx
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
            "출원번호", "등록번호", "발명의 명칭", "실시 시작일", "실시기간(년)", "계약일",
            "실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "특약사항",
-           "개업일자"]
-WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40, 13]
+           "개업일자", "권리자"]
+WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40, 13, 24]
 GUIDE = [
     ["엑셀로 계약서 여러 건 만들기 — 작성 방법"],
     [""],
@@ -36,7 +36,7 @@ GUIDE = [
     ["· 개업일자(사업자등록증의 개업연월일, 선택)를 적으면 인증키가 있을 때 사업자번호·대표자·개업일자가 국세청 자료와 맞는지 확인합니다."],
 ]
 EXAMPLE = ["2026-001", "", "주식회사 예시바이오", "홍길동", "대표이사", "123-45-67890", "○○도 ○○시 ○○로 123",
-           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", ""]
+           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", "", ""]
 
 
 def template_xlsx(template_names: list[str] | None = None) -> bytes:
@@ -108,7 +108,7 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
         if app or reg or title:
             if not any((p.application_number == app and app) or (p.register_number == reg and reg) for p in d.patents):
-                d.patents.append(PatentRow(app, reg, title))
+                d.patents.append(PatentRow(app, reg, title, g("권리자")))
         if g("실시제품명") or g("총판매예정수량"):
             d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int), g("단위") or "개",
                                       _num(g("제품판매단가(원)"), int), _num(g("점유율(%)")),
@@ -179,7 +179,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
     d = item.data
     if kipris_key:
         for p in d.patents:
-            if p.title and p.application_number and p.register_number:      # 다 채운 줄은 조회하지 않는다
+            if p.title and p.application_number and p.register_number and p.holder:   # 다 채운 줄은 조회하지 않는다
                 continue
             try:
                 found = patent_lookup(p.application_number or p.register_number, kipris_key,
@@ -187,6 +187,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 p.application_number = p.application_number or found.application_number
                 p.register_number = p.register_number or found.register_number
                 p.title = p.title or found.title
+                p.holder = p.holder or ", ".join(found.applicants)
                 if found.status and found.status != "등록" and p.register_number == "":
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
@@ -257,23 +258,60 @@ def patent_kind(data: ContractInput) -> str:
     return "등록" if any(p.register_number for p in data.patents) else "출원"
 
 
-def pick_template(it: BatchItem, templates: dict[str, str], default: str, auto: bool) -> tuple[str, str]:
-    """쓸 서식 이름과 (자동으로 바꿨으면) 그 까닭.
-    엑셀 '서식' 칸에 적었으면 그대로. 비었으면 기본 서식, auto 면 특허 종류(등록·출원)에 맞는 서식으로:
-    기본 서식이 맞는 종류면 기본 서식, 아니면 같은 종류의 첫 서식 (목록 차례)."""
-    if it.template or not auto:
-        return it.template or default, ""
-    want = patent_kind(it.data)
-    if default in templates and template_kind(templates[default]) == want:
-        return default, ""
-    seen = set()
+def template_holder(name: str, path: str | Path = "") -> str:
+    """서식의 보유기관 표시 — 이름(또는 파일 이름) 맨 앞 '기관명_' (예: '검역본부_계약서…' → '검역본부'). 없으면 빈 글."""
+    for n in (name or "", Path(path).stem if path else ""):
+        n = n.strip("“”\" ")
+        if "_" in n:
+            head = n.split("_", 1)[0].strip()
+            if len(head) >= 2:
+                return head
+    return ""
+
+
+def choose_template(templates: dict[str, str], kind: str, holders, n_products: int,
+                    default: str = "") -> tuple[str, str]:
+    """특허 종류(등록·출원)·보유기관·제품 수에 맞는 서식 (이름, 까닭). 맞는 서식이 없으면 (default, '').
+    - 종류: 서식 안의 자리표시·문구로 가린 등록용/출원용 (template_kind)
+    - 보유기관: 서식 이름 맨 앞 '기관명_'이 특허 권리자·출원인 글에 들어 있으면 그 서식, 없으면 기관 표시 없는 서식
+    - 제품 수: 같은 조건이면 제품이 여럿일 때 '여러' 서식, 하나일 때 '여러'가 아닌 서식"""
+    holder_text = " ".join(h for h in holders if h)
+    seen, cands = set(), []
     for name, path in templates.items():
-        if path in seen:
+        if path in seen or not Path(path).exists():
             continue
         seen.add(path)
-        if template_kind(path) == want and Path(path).exists():
-            return name, f"특허가 {'모두 출원 중' if want == '출원' else '등록 특허'}이라 '{name}' 서식으로 만들었어요"
-    return default, ""
+        if template_kind(path) == kind:
+            cands.append((name, path, template_holder(name, path)))
+    if not cands:
+        return default, ""
+    if holder_text.strip():
+        pool = [c for c in cands if c[2] and c[2] in holder_text] or [c for c in cands if not c[2]] or cands
+    else:                                    # 권리자를 모르면 고른 서식이 맞는 종류면 그대로
+        pool = [c for c in cands if c[0] == default] or [c for c in cands if not c[2]] or cands
+
+    def multi(c):
+        return "여러" in c[0] or "여러" in Path(c[1]).stem
+    pool.sort(key=lambda c: (multi(c) != (n_products > 1), c[0] != default))
+    name, path, tag = pool[0]
+    why = ["등록 특허" if kind == "등록" else "출원 중 특허"]
+    if tag and tag in holder_text:
+        why.append(f"보유기관 {tag}")
+    if any(multi(c) for c in pool) and any(not multi(c) for c in pool):
+        why.append(f"제품 {max(n_products, 1)}개")
+    return name, " · ".join(why)
+
+
+def pick_template(it: BatchItem, templates: dict[str, str], default: str, auto: bool) -> tuple[str, str]:
+    """쓸 서식 이름과 (자동으로 바꿨으면) 그 까닭.
+    엑셀 '서식' 칸에 적었으면 그대로. 비었으면 기본 서식, auto 면 특허 종류(등록·출원)·보유기관·제품 수에 맞는 서식."""
+    if it.template or not auto:
+        return it.template or default, ""
+    name, why = choose_template(templates, patent_kind(it.data), [p.holder for p in it.data.patents],
+                                len(it.data.products), default)
+    if not why or name == default:
+        return default, ""
+    return name, f"{why}에 맞춰 '{name}' 서식으로 만들었어요"
 
 
 def _safe(name: str) -> str:

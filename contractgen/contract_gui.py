@@ -27,7 +27,7 @@ from .verify import verify
 PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가(원)", "점유율%", "기본율%", "국가지분%", "예정 실시료"]
 PRODUCT_TIPS = ["실시제품명", "총판매예정수량", "수량 단위 (개·병·kg …)", "제품판매단가 (원/단위)", "점유율 (%)", "기본율 (%)",
                 "국가지분율 (%)", "예정 실시료 = 수량 × 단가 × 점유율 × 기본율 × 국가지분율 (자동 계산)"]
-PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭"]
+PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭", "권리자"]
 TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
 
 
@@ -406,9 +406,11 @@ class ContractDialog(QDialog):
         self.pat_reset.clicked.connect(self._reset_patents)
         prow.addWidget(self.pat_reset)
         l2.addLayout(prow)
-        self.patents = self._table(PATENT_COLS, [150, 120])
+        self.patents = self._table(PATENT_COLS, [140, 110, 280])
+        self.patents.horizontalHeaderItem(3).setToolTip("특허권자·출원인 (조회하면 채워져요). 서식 자동 선택에 써요 — "
+                                                         "예) 대한민국(농림축산검역본부장) → 검역본부 서식")
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
-        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", ""])))
+        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", ""])))
         self.pat_status = label("", "faint", wrap=True)
         l2.addWidget(self.pat_status)
         left.addWidget(c2, 1)
@@ -461,6 +463,10 @@ class ContractDialog(QDialog):
         l4.addWidget(self.special)
         right.addWidget(c4)
 
+        for t in (self.patents, self.products):        # 특허·제품이 바뀌면 서식 자동 선택
+            m = t.model()
+            for sig in (m.rowsInserted, m.rowsRemoved, m.dataChanged):
+                sig.connect(lambda *_: QTimer.singleShot(0, self._auto_template))
         self.start.dateChanged.connect(lambda *_: self._recalc())
         self.years.valueChanged.connect(lambda *_: self._recalc())
         self._add_row(self.products, ["", "", "개", "", "", "3", "100", ""])
@@ -472,6 +478,13 @@ class ContractDialog(QDialog):
         btns.setContentsMargins(16, 6, 8, 6)
         self.tpl_using = label("", "sub")
         btns.addWidget(self.tpl_using, 1)
+        self.single_auto = QCheckBox("특허·보유기관에 맞춰 서식 자동 선택")
+        self.single_auto.setToolTip("특허가 등록인지 출원 중인지, 권리자(보유기관)가 어디인지, 제품이 몇 개인지에 맞춰\n"
+                                    "위 서식 목록에서 서식을 골라요. 서식 이름 맨 앞 '기관명_'(예: 검역본부_…)이 권리자에\n"
+                                    "들어 있으면 그 기관 서식, 아니면 기관 표시 없는 서식. 직접 다른 서식을 눌러도 돼요.")
+        self.single_auto.setChecked(cfg.get("single_auto_template", True))
+        self.single_auto.toggled.connect(lambda v: (self.lib.set_config(single_auto_template=v), self._auto_template()))
+        btns.addWidget(self.single_auto)
         self.pdf = self._pdf_box(cfg)
         btns.addWidget(self.pdf)
         make = QPushButton("이 계약서 만들기")
@@ -765,6 +778,8 @@ class ContractDialog(QDialog):
         return next((t for t in rows if t["path"] == want), rows[0] if rows else None)
 
     def _template_selected(self):
+        if not getattr(self, "_auto_selecting", False) and self.tpl_list.hasFocus():
+            self._auto_why = ""                       # 사람이 직접 고르면 자동 까닭은 지운다
         r = self.tpl_list.currentRow()
         rows = getattr(self, "_tpl_rows", [])
         if 0 <= r < len(rows) and self.tpl_list.selectedItems():
@@ -774,13 +789,41 @@ class ContractDialog(QDialog):
             self._show_batch()
 
     def _update_using(self):
-        """아래 줄에 지금 고른 서식을 보여 준다."""
+        """아래 줄에 지금 고른 서식을 보여 준다 (자동으로 골랐으면 그 까닭도)."""
         sel = self._selected_template()
         name = sel["name"] if sel else "(서식 없음)"
+        why = getattr(self, "_auto_why", "")
         for lab, head in ((getattr(self, "tpl_using", None), "서식"), (getattr(self, "batch_using", None), "기본 서식")):
             if lab is not None:
-                lab.setText(f"{head}: <b>{name}</b> <span style='color:#8B95A1'>— 위 서식 목록에서 눌러 바꿔요</span>")
+                tail = (f"자동 · {why}" if why and head == "서식" else "위 서식 목록에서 눌러 바꿔요")
+                lab.setText(f"{head}: <b>{name}</b> <span style='color:#8B95A1'>— {tail}</span>")
                 lab.setToolTip(sel["path"] if sel else "")
+
+    def _auto_template(self):
+        """한 건 만들기: 특허 종류(등록·출원)·보유기관(권리자)·제품 수에 맞는 서식을 목록에서 고른다."""
+        from .contract_batch import choose_template, patent_kind
+        if not hasattr(self, "single_auto") or not self.single_auto.isChecked():
+            self._auto_why = ""
+            self._update_using()
+            return
+        data = self._input()
+        if not data.patents:
+            return
+        rows = getattr(self, "_tpl_rows", [])
+        templates = {t["name"]: t["path"] for t in rows}
+        sel = self._selected_template()
+        name, why = choose_template(templates, patent_kind(data), [p.holder for p in data.patents],
+                                    len(data.products), sel["name"] if sel else "")
+        r = next((i for i, t in enumerate(rows) if t["name"] == name), None)
+        if why and r is not None:
+            self._auto_why = why
+            if self.tpl_list.currentRow() != r:
+                self._auto_selecting = True
+                try:
+                    self.tpl_list.selectRow(r)    # _template_selected 가 기억·표시
+                finally:
+                    self._auto_selecting = False
+            self._update_using()
 
     def _template_edited(self, item):
         """목록에서 이름(0번 칸)·파일 이름(1번 칸)을 고쳤을 때."""
@@ -1247,7 +1290,7 @@ class ContractDialog(QDialog):
         return out
 
     def _input(self) -> ContractInput:
-        pats = [PatentRow(self._cell(self.patents, r, 0), self._cell(self.patents, r, 1), self._cell(self.patents, r, 2))
+        pats = [PatentRow(*(self._cell(self.patents, r, c) for c in range(4)))
                 for r in range(self.patents.rowCount()) if any(self._cell(self.patents, r, c) for c in range(3))]
         d = self.start.date()
         cd = self.cdate.date()
@@ -1577,12 +1620,12 @@ class ContractDialog(QDialog):
         dup_note = f"이미 표에 있는 번호는 건너뛰었어요: {', '.join(dup)}" if dup else ""
         if not key:                                   # 키가 없으면 번호만 넣고 나머지는 직접
             if not nos and not dup:
-                self._add_row(self.patents, ["", "", ""])
+                self._add_row(self.patents, ["", "", "", ""])
             for no in nos:
                 if (kind or number_kind(no)) == "출원":
-                    self._add_row(self.patents, [format_application(no), "", ""])
+                    self._add_row(self.patents, [format_application(no), "", "", ""])
                 else:
-                    self._add_row(self.patents, ["", format_registration(no), ""])
+                    self._add_row(self.patents, ["", format_registration(no), "", ""])
             if nos or not dup:
                 r = self.patents.rowCount() - 1
                 self.patents.setCurrentCell(r, 2)
@@ -1611,7 +1654,7 @@ class ContractDialog(QDialog):
                     failed.append(no)
                     notes.append(f"{no}: {err}")
                     continue
-                self._add_row(self.patents, [p.application_number, p.register_number, p.title])
+                self._add_row(self.patents, [p.application_number, p.register_number, p.title, ", ".join(p.applicants)])
                 note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
                 if p.status and p.status not in ("등록",):
                     note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
