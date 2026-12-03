@@ -1051,3 +1051,71 @@ def test_gui_auto_selects_template(tmp_path):
     settle()
     assert d._selected_template()["name"] == stem("pending")
     d.close()
+
+
+def test_update_dialog_is_stable(tmp_path, monkeypatch):
+    """업데이트 창: 내려받기→풀기→다시 열기 동안 한 창이 떠 있고, 설치 중에는 닫히지 않으며, 두 번 시작되지 않고,
+    끝나면 한 번만 프로그램을 닫는다. 업데이트 후 안내는 창이 뜬 뒤에 나온다."""
+    pytest.importorskip("PySide6")
+    import time
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen import updater
+    app = QApplication.instance() or QApplication([])
+    lib = Library(tmp_path / "lib")
+    d = cg.ContractDialog(lib)
+    gate, launched, quits = {"go": False}, [], []
+
+    def fake_prepare(rel, progress=None, opener=None, work=None, stage=None):
+        stage("download")
+        for k in range(1, 5):
+            progress(k * 1048576, 4 * 1048576)
+            time.sleep(0.05)
+        stage("extract")
+        while not gate["go"]:
+            time.sleep(0.02)
+        return tmp_path / "w", tmp_path / "w" / "new"
+    monkeypatch.setattr(updater, "prepare", fake_prepare)
+    monkeypatch.setattr(updater, "launch", lambda *a, **k: launched.append(1))
+
+    class FakeApp:
+        @staticmethod
+        def instance():
+            return type("A", (), {"quit": staticmethod(lambda: quits.append(1))})()
+    monkeypatch.setattr(cg, "QApplication", FakeApp)
+
+    def pump(sec):
+        end = time.time() + sec
+        while time.time() < end:
+            app.processEvents()
+            time.sleep(0.01)
+    rel = updater.Release("9.9.9", "https://example/a.zip", size=4 * 1048576)
+    d._install_update(rel)
+    d._install_update(rel)                                            # 두 번 눌러도 한 번만
+    dlg = next(w for w in d.findChildren(cg.UpdateDialog))
+    assert len(d.findChildren(cg.UpdateDialog)) == 1 and not d.update_btn.isEnabled()
+    pump(0.5)
+    assert dlg.isVisible() and dlg.title.text() == cg.UpdateDialog.TEXT["extract"] and dlg.bar.maximum() == 0
+    dlg.close()                                                        # 설치 중에는 닫히지 않는다
+    QTest.keyClick(dlg, Qt.Key_Escape)
+    assert dlg.isVisible()
+    gate["go"] = True
+    pump(1.2)
+    assert launched == [1] and quits == [1] and dlg.title.text() == cg.UpdateDialog.TEXT["restart"]
+    dlg.show_stage({"stage": "download", "got": 1048576, "total": 2 * 1048576})
+    assert dlg.bar.value() == 50 and dlg.detail.text() == "1.0 / 2.0 MB"
+    dlg.finish()
+    d.close()
+
+    shown = []                                                         # 업데이트 후 안내: 창이 뜬 뒤에
+    monkeypatch.setattr(cg.QMessageBox, "information", staticmethod(lambda *a, **k: shown.append(a[1])))
+    lib.set_config(last_version="0.1.0", pending_update="")       # (위 가짜 설치가 남긴 '설치하려던 버전'은 지움)
+    d2 = cg.ContractDialog(lib)
+    pump(0.6)
+    assert shown == []
+    d2.show()
+    pump(0.6)
+    assert shown == ["업데이트했어요"]
+    d2.close()

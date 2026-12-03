@@ -31,6 +31,8 @@ TIMEOUT = 15
 
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
+    "1.6.3": ["업데이트 창이 깜빡이거나 사라졌다 다시 뜨던 문제를 고쳤어요 — 한 창에서 내려받기(MB)·풀기·다시 열기 단계를 보여 줘요.",
+              "설치 중에는 창이 닫히거나 설치가 두 번 시작되지 않아요. 업데이트 후 안내는 프로그램 창이 뜬 뒤에 나와요."],
     "1.6.2": ["한 건 만들기도 특허가 등록인지 출원 중인지, 권리자(보유기관)가 어디인지, 제품이 몇 개인지에 맞춰 서식을 자동으로 골라요.",
               "특허 표에 '권리자' 칸이 생겼어요 (조회하면 채워지고 직접 고쳐도 돼요). 엑셀에도 '권리자' 열(선택)이 생겼어요.",
               "서식 이름 맨 앞 '기관명_'(예: 검역본부_…)이 권리자에 들어 있으면 그 기관 서식을 써요 — 직접 등록한 서식도 같아요."],
@@ -253,14 +255,19 @@ if ($ok) {{ Start-Sleep -Seconds 2; Remove-Item {_ps(work)} -Recurse -Force -Err
 """
 
 
-def prepare(rel: Release, progress=None, opener=None, work: Path | None = None) -> tuple[Path, Path]:
-    """받아서 풀어 두고 (작업 폴더, 새 프로그램 폴더)를 돌려준다. 실제 교체는 launch() 로."""
+def prepare(rel: Release, progress=None, opener=None, work: Path | None = None, stage=None) -> tuple[Path, Path]:
+    """받아서 풀어 두고 (작업 폴더, 새 프로그램 폴더)를 돌려준다. 실제 교체는 launch() 로.
+    stage(이름): 'download' → 'extract' 단계가 바뀔 때 부른다 (화면 표시용)."""
     target = install_dir()
     if target is None:
         raise UpdateError("소스로 실행 중이라 자동 설치를 할 수 없어요.")
     exe_name = Path(sys.executable).name
     work = work or Path(tempfile.mkdtemp(prefix="contract-update-"))
+    if stage:
+        stage("download")
     z = download(rel, work, progress, opener)
+    if stage:
+        stage("extract")
     new_dir = extract(z, work / "new", exe_name)
     return work, new_dir
 
