@@ -1119,3 +1119,33 @@ def test_update_dialog_is_stable(tmp_path, monkeypatch):
     pump(0.6)
     assert shown == ["업데이트했어요"]
     d2.close()
+
+
+def test_reset_all(tmp_path, monkeypatch):
+    """[전체 초기화]: 확인하면 한 건 만들기 입력이 모두 처음 상태로, 서식 선택·거래처 기록은 그대로. 취소하면 그대로."""
+    pytest.importorskip("PySide6")
+    import datetime as dt
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen import partners
+    app = QApplication.instance() or QApplication([])
+    lib = Library(tmp_path / "lib")
+    partners.remember(lib, "123-45-67890", company="그린", ceo="홍길동")
+    d = cg.ContractDialog(lib)
+    d.tpl_list.selectRow(2)
+    chosen = d._selected_template()["path"]
+    d.bizno.setText("123-45-67890"); d.company.setText("그린"); d.ceo.setText("홍길동"); d.address.setText("전주")
+    d.start_date.setText("2019. 3. 5.")
+    d._add_row(d.patents, ["10-2020-0123456", "", "발명", "대한민국"])
+    d._add_row(d.products, ["제품A", "10", "개", "1000", "10", "3", "100", ""])
+    d.years.setValue(5); d.use_date.setChecked(True); d.special.setPlainText("특약")
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.No))
+    assert d._reset_all() is False and d.company.text() == "그린"                     # 취소하면 그대로
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.Yes))
+    assert d._reset_all() is True
+    assert [e.text() for e in (d.bizno, d.company, d.ceo, d.address, d.start_date, d.pat_no)] == [""] * 6
+    assert d.patents.rowCount() == 0 and d.products.rowCount() == 1 and d._input().products == []
+    assert d.years.value() == 3 and not d.use_date.isChecked() and d.special.toPlainText() == ""
+    assert d.start.date().toPython() == dt.date.today()
+    assert d._selected_template()["path"] == chosen and partners.get(lib, "1234567890")["company"] == "그린"
+    d.close()
