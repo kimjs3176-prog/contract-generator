@@ -24,6 +24,7 @@ from pathlib import Path
 from .hwpxio import HP, HwpxPackage, cell_paragraphs, iter_cells, local, para_text, parse_xml, run_texts, set_t, \
     t_text, tables_in, to_bytes
 from .korean import hangul_amount
+from .placeholders import fields_in, fill_placeholders
 
 
 @dataclass
@@ -48,6 +49,7 @@ class PatentRow:
     application_number: str = ""     # 10-2020-0123456
     register_number: str = ""        # 10-2345678 (등록 전이면 빈칸)
     title: str = ""
+    holder: str = ""                 # 권리자·출원인 (예: 대한민국(농림축산검역본부장)) — 서식 자동 선택에 쓴다
 
     def number_text(self) -> str:
         if self.register_number:
@@ -374,6 +376,8 @@ def fill_contract(template: str | Path | bytes, data: ContractInput, unify: bool
     pkg = HwpxPackage.open(template)
     sec_path = pkg.section_paths()[0]
     root = parse_xml(pkg.files[sec_path])
+    if any(fields_in(parse_xml(pkg.files[sp])) for sp in pkg.section_paths()):
+        return _fill_by_placeholders(pkg, data, unify)       # 사용자 서식: {{자리표시}} 로 채운다
     paras = _top_paras(root)
     missing = []
 
@@ -480,13 +484,36 @@ def fill_contract(template: str | Path | bytes, data: ContractInput, unify: bool
     if lines and not fill_special(paras, lines):
         missing.append("특약사항 조항('(특약사항) 없음')")
 
-    for e in list(root.iter(f"{{{HP}}}linesegarray")):   # 옛 줄 배치 정보는 모두 지운다 (한글이 열 때 다시 계산)
-        e.getparent().remove(e)
+    return _finish(pkg, {sec_path: root}, unify), missing
+
+
+def _finish(pkg, roots: dict, unify: bool) -> bytes:
+    """채운 구역들을 패키지에 넣는다 (줄 배치 정보 지우기·서식 통일·미리보기 글)."""
     files = dict(pkg.files)
+    for sp, root in roots.items():
+        for e in list(root.iter(f"{{{HP}}}linesegarray")):   # 옛 줄 배치 정보는 모두 지운다 (한글이 열 때 다시 계산)
+            e.getparent().remove(e)
+    first = roots[pkg.section_paths()[0]]
     if unify:
-        unify_style(files, root)
-    files[sec_path] = to_bytes(root)
-    text = "\r\n".join(para_text(p).strip() for p in root.iter(f"{{{HP}}}p") if para_text(p).strip())
+        unify_style(files, first)
+    for sp, root in roots.items():
+        files[sp] = to_bytes(root)
+    text = "\r\n".join(para_text(p).strip() for p in first.iter(f"{{{HP}}}p") if para_text(p).strip())
     if "Preview/PrvText.txt" in files:
         files["Preview/PrvText.txt"] = text[:1024].encode("utf-8")
-    return HwpxPackage(files).to_bytes(), missing
+    return HwpxPackage(files).to_bytes()
+
+
+def _fill_by_placeholders(pkg, data: ContractInput, unify: bool) -> tuple[bytes, list[str]]:
+    roots = {sp: parse_xml(pkg.files[sp]) for sp in pkg.section_paths()}
+    missing = []
+    for root in roots.values():
+        missing += [m for m in fill_placeholders(root, data) if m not in missing]
+    return _finish(pkg, roots, unify), missing
+
+
+def template_report(template, data: ContractInput) -> tuple[str, list[str]]:
+    """서식을 시험 삼아 채워 보고 (방식, 채우지 못한 자리) — '자리표시' 또는 '문구'."""
+    pkg = HwpxPackage.open(template)
+    mode = "자리표시" if any(fields_in(parse_xml(pkg.files[sp])) for sp in pkg.section_paths()) else "문구"
+    return mode, fill_contract(template, data, unify=False)[1]

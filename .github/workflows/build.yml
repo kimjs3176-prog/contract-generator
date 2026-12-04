@@ -43,22 +43,12 @@ jobs:
           PYTHONUTF8: "1"
         run: python tools/collect_licenses.py build/notices
 
-      # 조회용 인증키는 저장소 Settings › Secrets and variables › Actions 의 KIPRIS_API_KEY, DATAGOKR_API_KEY 를
-      # 빌드할 때만 contractgen/_build_keys.py 로 만들어 exe 에 넣는다 (저장소에는 없음). PR 빌드에는 넣지 않는다.
-      - name: 조회용 인증키 넣기
-        if: github.event_name != 'pull_request'
-        env:
-          KIPRIS_API_KEY: ${{ secrets.KIPRIS_API_KEY }}
-          DATAGOKR_API_KEY: ${{ secrets.DATAGOKR_API_KEY }}
-          PYTHONUTF8: "1"
-        run: python tools/embed_keys.py
-
       - name: exe 빌드
         env:
           PYTHONUTF8: "1"
         run: pyinstaller --noconfirm contract.spec
 
-      - name: 확인 (서식·PDF·인증키)과 압축
+      - name: 확인 (서식·PDF·인증키 없음)과 압축
         env:
           PYTHONUTF8: "1"
         shell: pwsh
@@ -70,22 +60,18 @@ jobs:
           if ($n -lt 4) { throw "기본 서식이 $n 개뿐입니다" }
           python tools/check_bundle.py $exe --has win32com.client
           if ($LASTEXITCODE -ne 0) { throw "PDF 저장(pywin32)이 빠졌습니다" }
-          if (Test-Path "contractgen/_build_keys.py") {
-            python tools/check_bundle.py $exe --has contractgen._build_keys
-            if ($LASTEXITCODE -ne 0) { throw "인증키가 빠졌습니다" }
-          } else {
-            Write-Host "::warning::조회용 인증키 Secrets 가 없어 직접 입력 방식으로 빌드했습니다"
-          }
+          # 배포 파일에는 조회용 인증키를 넣지 않는다 (저장소 공개) — 들어 있으면 빌드 실패
+          python tools/check_bundle.py $exe --lacks contractgen._build_keys
+          if ($LASTEXITCODE -ne 0) { throw "배포 파일에 인증키 모듈이 들어 있습니다" }
           python -c "import keyring; b = type(keyring.get_keyring()).__module__; print(b); assert 'Windows' in b"
           Copy-Item "build/notices/THIRD_PARTY_NOTICES.txt" "$app/"
           Copy-Item "build/notices/licenses" "$app/licenses" -Recurse
           if (-not (Test-Path "$app/licenses/PySide6/LGPL-3.0.txt")) { throw "LGPL 전문이 빠졌습니다" }
           Compress-Archive -Path $app -DestinationPath "dist/contract-generator-windows.zip"
-          Remove-Item "contractgen/_build_keys.py" -ErrorAction SilentlyContinue
 
       - name: 빌드 파일 올리기 (3일 보관)
         if: github.event_name != 'pull_request'
-        # 빌드 파일(artifact)은 잠깐 받아 보는 용도 — 배포는 릴리스로 한다. GitHub Actions 저장 공간이 차지 않게
+        # 빌드 파일(artifact)은 잠깐 받아 보는 용도 — 배포는 릴리스로 한다. GitHub Actions 저장 공간(무료 500MB)이 차지 않게
         # PR 빌드는 올리지 않고 3일만 둔다. 저장 공간이 차서 못 올려도 릴리스는 만들도록 실패를 넘긴다.
         continue-on-error: true
         uses: actions/upload-artifact@v4
@@ -106,7 +92,7 @@ jobs:
           $tag = "v$ver"
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) { Write-Host "릴리스 $tag 이(가) 이미 있어 건너뜁니다"; exit 0 }
-          $notes = "Windows용 기술이전계약서 생성기 $ver. 압축을 풀고 '기술이전계약서 생성기.exe' 를 실행하세요. 기관 안에서만 나눠 주세요(조회용 인증키가 들어 있습니다)."
+          $notes = "Windows용 기술이전계약서 생성기 $ver. 처음이면 압축을 풀고 '기술이전계약서 생성기.exe' 를 실행하세요. 이미 쓰고 있으면 프로그램의 [업데이트]로 바로 설치됩니다. 조회용 인증키는 들어 있지 않으니 [인증키 설정…]에서 넣으세요."
           gh release create $tag "dist/contract-generator-windows.zip" --target "${{ github.sha }}" `
             --title "기술이전계약서 생성기 $ver" --notes $notes --generate-notes
           exit $LASTEXITCODE

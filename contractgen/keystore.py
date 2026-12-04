@@ -1,5 +1,6 @@
-"""조회용 인증키 보관: 직접 넣은 키는 운영체제의 안전한 저장소(Windows 자격 증명 관리자 등)에,
-안전한 저장소가 없는 PC에서만 설정 파일(config.json)에 둔다. 없으면 환경변수, 그다음 빌드 때 넣은 키를 쓴다.
+"""조회용 인증키 보관: 사용자가 [인증키 설정…]에서 넣은 키를 운영체제의 안전한 저장소(Windows 자격 증명 관리자 등)에,
+안전한 저장소가 없는 PC에서만 설정 파일(config.json)에 둔다. 없으면 환경변수를 쓴다.
+프로그램(배포 파일)에는 키를 넣지 않는다 — 각자 KIPRIS Plus·공공데이터포털에서 발급받아 넣는다.
 """
 from __future__ import annotations
 
@@ -42,22 +43,15 @@ SECRETS = {"kipris": "kipris_api_key", "datagokr": "datagokr_api_key"}
 
 def get_secret(lib, name: str) -> str | None:
     """KIPRIS Plus·공공데이터포털 키. 직접 넣은 키(안전한 저장소 → 설정 파일) → 환경변수(KIPRIS_API_KEY,
-    DATAGOKR_API_KEY) → 빌드 때 넣은 키 순."""
-    return _own_secret(lib, name) or os.environ.get(f"{name.upper()}_API_KEY") or _embedded(name)
-
-
-def _embedded(name: str) -> str | None:
-    from .embedded_keys import embedded
-    return embedded(name)
+    DATAGOKR_API_KEY) 순."""
+    return _own_secret(lib, name) or os.environ.get(f"{name.upper()}_API_KEY")
 
 
 def secret_source(lib, name: str) -> str:
-    """'직접 넣은 키' / '환경변수' / '프로그램에 들어 있는 키' / '' (없음)."""
+    """'직접 넣은 키' / '환경변수' / '' (없음)."""
     if _own_secret(lib, name):
         return "직접 넣은 키"
-    if os.environ.get(f"{name.upper()}_API_KEY"):
-        return "환경변수"
-    return "프로그램에 들어 있는 키" if _embedded(name) else ""
+    return "환경변수" if os.environ.get(f"{name.upper()}_API_KEY") else ""
 
 
 def _own_secret(lib, name: str) -> str | None:

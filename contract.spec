@@ -1,6 +1,6 @@
 # PyInstaller 빌드 설정:  pyinstaller --noconfirm contract.spec
 # 결과: dist/기술이전계약서 생성기/기술이전계약서 생성기.exe
-# 빌드 전에 python tools/embed_keys.py 로 조회용 인증키(contractgen/_build_keys.py)를 만들면 함께 들어간다.
+# 조회용 인증키는 넣지 않는다 — 사용자가 프로그램의 [인증키 설정…]에서 넣는다.
 import glob
 import os
 
@@ -18,8 +18,6 @@ excludes = ["tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", 
 hidden = ["keyring.backends.Windows", "keyring.backends.fail",
           # PDF: 이 PC의 한글을 자동화로 부른다 (pywin32)
           "win32com", "win32com.client", "pythoncom", "pywintypes"]
-if os.path.exists("contractgen/_build_keys.py"):    # 이름으로 불러오므로 직접 알려 준다
-    hidden.append("contractgen._build_keys")
 
 a = Analysis(["main.py"], pathex=["."], datas=datas, excludes=excludes, noarchive=False, hiddenimports=hidden)
 pyz = PYZ(a.pure)

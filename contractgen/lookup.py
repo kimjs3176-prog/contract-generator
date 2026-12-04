@@ -155,7 +155,9 @@ def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -
                   register_number=format_registration(reg) if reg else "",
                   title=(info.findtext("inventionTitle") or "").strip(),
                   status=(info.findtext("registerStatus") or "").strip(),
-                  applicants=[a.findtext("name") or "" for a in root.iter("applicantInfo") if a.findtext("name")])
+                  applicants=list(dict.fromkeys(
+                      (a.findtext("name") or "").strip() for a in root.iter()
+                      if a.tag in ("applicantInfo", "rightHolderInfo", "rightholderInfo") and (a.findtext("name") or "").strip())))
 
 
 # ---------------------------------------------------------------- 사업자
@@ -168,6 +170,13 @@ class Business:
     status: str = ""         # 계속사업자 / 휴업자 / 폐업자
     tax_type: str = ""
     notes: list[str] = field(default_factory=list)   # 사람이 확인할 점
+    candidates: list = field(default_factory=list)   # 국민연금 사업장 후보 (개인사업자, 여럿이면 사람이 고른다)
+    source: str = ""         # 'fsc' 금융위 기업기본정보 / 'nps' 국민연금 사업장 (확인 안 된 후보) / '' 못 찾음
+    ceo_verified: bool = False   # 국세청 진위확인으로 고른 현행 대표자인지
+    start_date: str = ""         # 진위확인에 맞은 개업일자 (YYYY. M. D.)
+    ceo_names: list = field(default_factory=list)    # 자료에서 모은 대표자 후보 (최근 것 먼저)
+    start_hints: list = field(default_factory=list)  # 자료에서 모은 개업일자 후보 (설립일·국민연금 적용일 등)
+    extra: list = field(default_factory=list)        # 참고 정보 [(이름, 값)] — 계약서에는 넣지 않는다
 
 
 def _post_json(url: str, params: dict, body: dict) -> bytes:
@@ -178,8 +187,40 @@ def _post_json(url: str, params: dict, body: dict) -> bytes:
     return _open(req)
 
 
-def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=None) -> Business:
-    """사업자등록번호로 상태(국세청)와 상호·대표자·주소(금융위 기업기본정보, 법인만)를 찾는다."""
+def status_note(row: dict) -> str:
+    """국세청 상태조회 한 건 → 확인할 점 (계속사업자면 빈 글). 폐업이면 폐업일자도."""
+    cd, stt = row.get("b_stt_cd"), row.get("b_stt") or ""
+    if cd in ("02", "03"):
+        end = row.get("end_dt") or ""
+        end = f" (폐업일 {end[:4]}. {int(end[4:6])}. {int(end[6:8])}.)" if cd == "03" and len(end) == 8 and end.isdigit() else ""
+        return f"국세청 상태가 '{stt}'입니다{end}. 계약 가능한지 확인하세요."
+    if not cd:
+        return "국세청에 등록되지 않은 사업자등록번호입니다. 번호를 확인하세요."
+    return ""
+
+
+def business_statuses(biznos: list[str], key: str, post=None) -> dict[str, dict]:
+    """여러 사업자번호의 국세청 상태를 한 번에 (요청 한 번에 100건까지). {숫자10자리: 응답 한 건}"""
+    post = post or _post_json
+    nums = sorted({digits(b) for b in biznos if len(digits(b)) == 10})
+    out: dict[str, dict] = {}
+    for i in range(0, len(nums), 100):
+        chunk = nums[i:i + 100]
+        try:
+            res = json.loads(post(NTS_STATUS, {"serviceKey": _service_key(key), "returnType": "JSON"}, {"b_no": chunk}))
+        except ValueError as e:
+            raise LookupError("국세청 상태조회 응답을 읽지 못했습니다.") from e
+        for row in res.get("data") or []:
+            if digits(str(row.get("b_no", ""))) in chunk:
+                out[digits(str(row["b_no"]))] = row
+    return out
+
+
+def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=None,
+                    known_names=(), known_starts=()) -> Business:
+    """사업자등록번호로 상태(국세청)와 상호·대표자·주소(금융위 기업기본정보 → 국민연금 사업장)를 찾고,
+    자료마다 다를 수 있는 대표자 가운데 현행 대표자를 국세청 진위확인으로 고른다.
+    known_names·known_starts: 화면·거래처 기록에서 아는 대표자·개업일자 (후보에 더한다)."""
     if not key:
         raise LookupError("공공데이터포털 인증키가 없습니다. [설정]에 키를 넣으세요.")
     d = digits(bizno)
@@ -193,29 +234,360 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
         row = (st.get("data") or [{}])[0]
         biz.status = row.get("b_stt") or ""
         biz.tax_type = row.get("tax_type") or ""
-        if row.get("b_stt_cd") in ("02", "03"):
-            biz.notes.append(f"국세청 상태가 '{biz.status}'입니다. 계약 가능한지 확인하세요.")
-        elif not row.get("b_stt_cd"):
-            biz.notes.append("국세청에 등록되지 않은 사업자등록번호입니다. 번호를 확인하세요.")
+        note = status_note(row)
+        if note:
+            biz.notes.append(note)
     except (ValueError, KeyError, IndexError):
         biz.notes.append("국세청 상태조회 응답을 읽지 못했습니다.")
-    params = {"serviceKey": skey, "resultType": "json", "numOfRows": "20", "pageNo": "1", "bzno": d}
-    if name_hint:
-        params["corpNm"] = name_hint
-    rows = []
-    try:
+    def outline(hint: str) -> list:
+        params = {"serviceKey": skey, "resultType": "json", "numOfRows": "20", "pageNo": "1", "bzno": d}
+        if hint:
+            params["corpNm"] = hint
         data = json.loads(get(CORP_OUTLINE, params))
         items = ((data.get("response") or {}).get("body") or {}).get("items") or {}
-        rows = items.get("item") or []
-        rows = rows if isinstance(rows, list) else [rows]
+        found = items.get("item") or []
+        found = found if isinstance(found, list) else [found]
+        return [r for r in found if digits(str(r.get("bzno", ""))) == d]
+
+    rows = []
+    try:
+        rows = outline(name_hint)
+        if not rows and name_hint:      # 상호 힌트가 틀리면(예: 앞서 조회한 다른 회사 이름) 번호만으로 다시
+            rows = outline("")
     except (ValueError, AttributeError):
         biz.notes.append("기업기본정보 응답을 읽지 못했습니다.")
-    rows = [r for r in rows if digits(str(r.get("bzno", ""))) == d] or []
     if rows:                    # 같은 법인이 여러 행이면 가장 최근 변경분
-        r = max(rows, key=lambda x: str(x.get("fssCorpChgDtm") or x.get("basDt") or ""))
+        rows = sorted(rows, key=lambda x: str(x.get("fssCorpChgDtm") or x.get("basDt") or ""), reverse=True)
+        r = rows[0]
         biz.name = (r.get("corpNm") or "").strip()
         biz.ceo = (r.get("enpRprFnm") or "").strip()
+        biz.ceo_names = [(x.get("enpRprFnm") or "").strip() for x in rows]      # 변경 이력의 대표자도 후보로
+        biz.start_hints = [str(r.get("enpEstbDt") or "")]
         biz.address = " ".join(x for x in ((r.get("enpBsadr") or "").strip(), (r.get("enpDtadr") or "").strip()) if x)
+        biz.source = "fsc"
+        biz.extra = pick_extra(r, FSC_EXTRA)
     else:
-        biz.notes.append("기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 상호·대표자·주소를 직접 입력하세요.")
+        _from_pension(biz, d, skey, get, name_hint)
+        biz.ceo_names = [biz.ceo] if biz.ceo else []
+    _resolve_ceo(biz, d, skey, post, known_names, known_starts)
     return biz
+
+
+def _split_names(text: str) -> list[str]:
+    """'홍길동, 김철수' / '홍길동 외 1명' 같은 공동대표 표기를 이름별로 (원래 글도 함께)."""
+    t = (text or "").strip()
+    parts = [p.strip() for p in re.split(r"[,，·/]|\s외\s*\d*\s*명?", t) if p.strip()]
+    return [t] + [p for p in parts if p != t] if t else []
+
+
+def current_representative(bizno: str, key: str, names, starts, post=None, encoded: bool = False):
+    """대표자 후보 × 개업일자 후보를 국세청 진위확인 한 번(최대 100건)으로 보내 맞는 조합을 찾는다.
+    (대표자, 개업일자 'YYYY. M. D.') 또는 None. 국세청 자료와 맞는 대표자가 현행 대표자다."""
+    d = digits(bizno)
+    ns = list(dict.fromkeys(n for name in names for n in _split_names(name)))
+    ss = list(dict.fromkeys(x for x in (start_date_digits(s) for s in starts) if x))
+    combos = [(n, x) for n in ns for x in ss][:100]
+    if len(d) != 10 or not combos:
+        return None
+    body = {"businesses": [{"b_no": d, "start_dt": x, "p_nm": n} for n, x in combos]}
+    try:
+        res = json.loads((post or _post_json)(NTS_VALIDATE, {"serviceKey": key if encoded else _service_key(key),
+                                                             "returnType": "JSON"}, body))
+    except ValueError:
+        return None
+    for (n, x), row in zip(combos, res.get("data") or []):
+        if isinstance(row, dict) and row.get("valid") == "01":
+            return n, f"{x[:4]}. {int(x[4:6])}. {int(x[6:8])}."
+    return None
+
+
+def _resolve_ceo(biz: Business, d: str, skey: str, post, known_names, known_starts) -> None:
+    """자료마다 다른 대표자 가운데 현행 대표자를 국세청으로 고른다 (개업일자 후보가 있을 때)."""
+    names = [n for n in [biz.ceo, *biz.ceo_names, *known_names] if n]
+    starts = [s for s in [*known_starts, *biz.start_hints] if s]
+    if not names:
+        return
+    if not starts:
+        biz.notes.append("개업일자를 넣으면 대표자가 현행인지 국세청으로 확인할 수 있어요.")
+        return
+    try:
+        found = current_representative(d, skey, names, starts, post=post, encoded=True)
+    except LookupError as e:
+        biz.notes.append(f"현행 대표자를 국세청으로 확인하지 못했어요: {e}")
+        return
+    if found:
+        ceo, start = found
+        if biz.ceo and biz.ceo != ceo:
+            biz.notes.append(f"조회된 대표자 '{biz.ceo}'는 예전 정보로 보여요 — 국세청 자료와 맞는 현행 대표자 '{ceo}'로 채웠어요.")
+        else:
+            biz.notes.append(f"대표자 '{ceo}'는 국세청 자료와 맞아요 (현행 대표자).")
+        biz.ceo, biz.ceo_verified, biz.start_date = ceo, True, start
+    else:
+        biz.notes.append("자료의 대표자가 국세청 자료와 맞지 않아요 — 대표자가 바뀌었을 수 있으니 사업자등록증의 현행 대표자와 "
+                         "개업일자를 넣고 [진위확인] 하세요.")
+
+
+def _from_pension(biz: Business, d: str, skey: str, get, name_hint: str = "") -> None:
+    """기업기본정보에 없으면(개인사업자) 국민연금 사업장에서 찾는다.
+    사업자번호는 앞 6자리(세무서·구분·일련번호 첫 자리)만 공개돼 같은 앞자리를 쓰는 사업자가 많다 —
+    상호(name_hint)로 좁혀 하나일 때만 채우고, 상호 없이 찾은 후보는 사람이 확인해 고르게 둔다."""
+    try:
+        cands = pension_workplaces(d, skey, get=get, encoded=True, name_hint=name_hint)
+    except LookupError as e:
+        biz.notes.append(f"기업기본정보에 없는 사업자입니다(개인사업자이거나 등록 전). 국민연금 사업장 조회도 하지 못했어요: {e} "
+                         "상호·대표자·주소를 직접 입력하세요.")
+        return
+    biz.candidates = cands
+    if len(cands) == 1 and name_hint.strip():
+        c = pension_detail(cands[0], skey, get=get, encoded=True)
+        biz.extra = c.extra
+        biz.name, biz.address, biz.ceo, biz.source = c.name, c.address, c.ceo, "nps"
+        biz.start_hints = [c.start_hint] if c.start_hint else []
+        what = "상호·대표자·주소" if c.ceo else "상호·주소"
+        biz.notes.append(f"국민연금 사업장 자료({c.data_month} 기준)로 {what}를 채웠어요. "
+                         + ("" if c.ceo else "대표자는 직접 넣고 ") + "개업일자를 넣어 [진위확인]으로 맞는지 확인하세요.")
+    elif cands:
+        biz.notes.append(f"국민연금 사업장 자료에 사업자번호 앞 6자리가 같은 곳이 {len(cands)}곳 있어요"
+                         + (f" ('{name_hint}' 포함)" if name_hint.strip() else
+                            " — 앞 6자리는 같은 세무서의 여러 사업자가 함께 써서, 상호를 넣고 조회하거나 목록에서 확인해 고르세요")
+                         + ".")
+    else:
+        biz.notes.append("기업기본정보·국민연금 사업장 자료에 없는 사업자입니다(직원 없는 개인사업자 등). "
+                         "상호·대표자·주소를 직접 입력하세요.")
+
+
+# ---------------------------------------------------------------- 국민연금 가입 사업장 (개인사업자 보완)
+NPS_BASES = ("https://apis.data.go.kr/B552015/NpsBplcInfoInqireServiceV2/getBassInfoSearchV2",
+             "https://apis.data.go.kr/B552015/NpsBplcInfoInqireService/getBassInfoSearch")
+
+
+@dataclass
+class Workplace:
+    name: str = ""          # 사업장명 (상호)
+    address: str = ""       # 사업장 도로명 주소
+    ceo: str = ""           # 대표자 (응답에 있을 때만 — 항목 이름이 정해져 있지 않아 여러 이름을 본다)
+    bizno6: str = ""        # 사업자등록번호 앞 6자리 (공개 범위)
+    personal: bool = True   # 개인 사업장 (법인이 아니면)
+    active: bool = True     # 가입 상태 (탈퇴가 아니면)
+    data_month: str = ""    # 자료 생성 연월 (YYYY-MM)
+    seq: str = ""           # 상세 조회 번호
+    start_hint: str = ""    # 국민연금 적용일 (개업일자 후보)
+    extra: list = field(default_factory=list)   # 참고 정보 [(이름, 값)] — 업종·가입자 수·적용일 등
+
+
+# 참고로 보여 줄 항목 (응답에 있을 때만): (응답 항목 이름들, 화면 이름, 꼴)
+FSC_EXTRA = ((("crno",), "법인등록번호", "crno"), (("enpEstbDt",), "설립일", "date"),
+             (("sicNm", "enpMainBizNm"), "업종·주요사업", ""), (("enpEmpeCnt",), "종업원", "people"),
+             (("enpTlno",), "전화", ""), (("enpHmpgUrl",), "홈페이지", ""))
+NPS_EXTRA = ((("vldtVlKrnNm", "wkplIntpNm", "bzowrIntpNm"), "업종", ""), (("jnngpCnt",), "국민연금 가입자", "people"),
+             (("adptDt",), "국민연금 적용일", "date"), (("scsnDt",), "탈퇴일", "date"),
+             (("wkplStylDvcd",), "사업장 형태", "style"))
+
+
+def _fmt(value: str, kind: str) -> str:
+    v = str(value or "").strip()
+    d = digits(v)
+    if kind == "date" and len(d) >= 8:
+        return f"{d[:4]}. {int(d[4:6])}. {int(d[6:8])}."
+    if kind == "people" and d:
+        return f"{int(d):,}명"
+    if kind == "crno" and len(d) == 13:
+        return f"{d[:6]}-{d[6:]}"
+    if kind == "style":
+        return {"1": "법인", "2": "개인"}.get(v, v)
+    return v
+
+
+def pick_extra(row: dict, spec) -> list[tuple[str, str]]:
+    """응답 한 건에서 참고 정보 [(이름, 값)] — 있는 것만, 같은 이름은 한 번."""
+    out, seen = [], set()
+    for keys, label, kind in spec:
+        if label in seen:
+            continue
+        val = next((row.get(k) for k in keys if str(row.get(k) or "").strip() not in ("", "0", "00000000")), "")
+        if val:
+            out.append((label, _fmt(val, kind)))
+            seen.add(label)
+    return out
+
+
+def extra_text(extra) -> str:
+    return " · ".join(f"{k} {v}" for k, v in extra)
+
+
+def _rows(data: bytes) -> list[dict]:
+    """공공데이터포털 응답(JSON·XML 둘 다)의 item 들."""
+    text = data.decode("utf-8", errors="replace").strip()
+    if text.startswith("{"):
+        body = (json.loads(text).get("response") or {}).get("body") or {}
+        items = body.get("items") or {}
+        rows = items.get("item") if isinstance(items, dict) else items
+        rows = rows or []
+        return rows if isinstance(rows, list) else [rows]
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        raise LookupError("국민연금 사업장 응답을 읽지 못했어요.") from e
+    msg = (root.findtext(".//returnAuthMsg") or root.findtext(".//resultMsg") or "").upper()
+    code = root.findtext(".//returnReasonCode") or root.findtext(".//resultCode") or "00"
+    if code not in ("00", "0", "000") or "SERVICE_KEY" in msg or "NOT_REGISTERED" in msg:
+        raise LookupError("공공데이터포털에서 '국민연금공단_국민연금 가입 사업장 내역'을 활용신청한 키인지 확인하세요"
+                          + (f" ({msg or code})" if (msg or code) else "") + ".")
+    return [{c.tag: (c.text or "").strip() for c in it} for it in root.iter("item")]
+
+
+CEO_KEYS = ("rprsntvNm", "rprsntvFnm", "reprsntvNm", "rpsntvNm", "reprNm", "rprsNm", "ceoNm", "ceoFnm", "wkplRprsntvNm")
+
+
+def _ceo_of(row: dict) -> str:
+    """응답 한 건에서 대표자 이름 (알려진 이름 → 'rprs'·'repr'·'ceo'·'대표'가 든 항목)."""
+    for k in CEO_KEYS:
+        if (row.get(k) or "").strip():
+            return row[k].strip()
+    for k, v in row.items():
+        if isinstance(v, str) and v.strip() and any(t in k.lower() for t in ("rprs", "repr", "ceo", "대표")):
+            return v.strip()
+    return ""
+
+
+NPS_DETAIL = ("https://apis.data.go.kr/B552015/NpsBplcInfoInqireServiceV2/getDetailInfoSearchV2",
+              "https://apis.data.go.kr/B552015/NpsBplcInfoInqireService/getDetailInfoSearch")
+
+
+def pension_detail(w: Workplace, key: str, get=None, encoded: bool = False) -> Workplace:
+    """고른 사업장 한 곳의 상세(업종·가입자 수·적용일·대표자 등)를 더한다. 안 되면 그대로 돌려준다."""
+    if not w.seq:
+        return w
+    get = get or _get
+    skey = key if encoded else _service_key(key)
+    for base in NPS_DETAIL:
+        try:
+            rows = _rows(get(base, {"serviceKey": skey, "seq": w.seq, "dataType": "json"}))
+        except (LookupError, ValueError):
+            continue
+        if rows:
+            r = rows[0]
+            have = {k for k, _ in w.extra}
+            w.extra += [x for x in pick_extra(r, NPS_EXTRA) if x[0] not in have]
+            w.ceo = w.ceo or _ceo_of(r)
+            w.start_hint = w.start_hint or str(r.get("adptDt") or "")
+            w.address = w.address or (r.get("wkplRoadNmDtlAddr") or "").strip()
+            return w
+    return w
+
+
+def pension_fields(key: str, get=None, sample: str = "2208162517") -> list[str]:
+    """국민연금 사업장 응답에 실제로 들어 있는 항목 이름 ([키 확인]에서 보여 준다 — 대표자 항목이 있는지 확인용).
+    sample: 공개된 큰 사업장의 사업자번호 (앞 6자리로 찾는다)."""
+    get = get or _get
+    last = None
+    for base in NPS_BASES:
+        try:
+            rows = _rows(get(base, {"serviceKey": _service_key(key), "bzowr_rgst_no": sample[:6], "pageNo": "1",
+                                    "numOfRows": "1", "dataType": "json"}))
+            return sorted(rows[0]) if rows else []
+        except LookupError as e:
+            last = e
+    raise last or LookupError("국민연금 사업장 조회를 하지 못했어요.")
+
+
+def pension_workplaces(bizno: str, key: str, get=None, encoded: bool = False, name_hint: str = "") -> list[Workplace]:
+    """사업자등록번호 앞 6자리(+상호)로 국민연금 가입 사업장을 찾는다 (가입 중인 개인 사업장 먼저, 같은 곳은 하나로).
+    앞 6자리는 같은 세무서·구분의 많은 사업자가 함께 쓰므로 상호를 주면 그 글자가 든 곳만 남긴다.
+    직원이 국민연금에 가입된 사업장만 나온다."""
+    hint = re.sub(r"\s|\(주\)|주식회사|㈜", "", name_hint or "")
+    d = digits(bizno)
+    if len(d) < 6:
+        raise LookupError("사업자등록번호를 넣으세요.")
+    get = get or _get
+    skey = key if encoded else _service_key(key)
+    last = None
+    for base in NPS_BASES:                               # 새 버전(V2) 먼저, 안 되면 예전 서비스
+        params = {"serviceKey": skey, "bzowr_rgst_no": d[:6], "pageNo": "1", "numOfRows": "100", "dataType": "json"}
+        if hint:
+            params["wkpl_nm"] = hint
+        try:
+            rows = _rows(get(base, params))
+            break
+        except LookupError as e:
+            last = e
+    else:
+        raise last or LookupError("국민연금 사업장 조회를 하지 못했어요.")
+    out, seen = [], set()
+    for r in rows:
+        name = (r.get("wkplNm") or "").strip()
+        addr = (r.get("wkplRoadNmDtlAddr") or r.get("wkplRoadNmAddr") or "").strip()
+        if not name or digits(str(r.get("bzowrRgstNo", "")))[:6] not in ("", d[:6]):
+            continue
+        if hint and hint not in re.sub(r"\s|\(주\)|주식회사|㈜", "", name):      # 서버가 상호로 걸러 주지 않아도
+            continue
+        if (name, addr) in seen:
+            continue
+        seen.add((name, addr))
+        ym = str(r.get("dataCrtYm") or "")
+        out.append(Workplace(name=name, address=addr, bizno6=d[:6], ceo=_ceo_of(r), seq=str(r.get("seq") or ""),
+                             start_hint=str(r.get("adptDt") or ""),
+                             extra=pick_extra(r, NPS_EXTRA),
+                             personal=str(r.get("wkplStylDvcd", "2")) != "1",
+                             active=str(r.get("wkplJnngStcd", "1")) == "1",
+                             data_month=f"{ym[:4]}-{ym[4:6]}" if len(ym) >= 6 else ym))
+    out.sort(key=lambda w: (not w.active, not w.personal, w.name))
+    return out
+
+
+# ---------------------------------------------------------------- 사업자 진위확인 (개인사업자도)
+NTS_VALIDATE = "https://api.odcloud.kr/api/nts-businessman/v1/validate"
+
+
+@dataclass
+class Validation:
+    valid: bool = False          # 사업자번호·대표자·개업일자가 국세청 자료와 맞는지
+    name_ok: bool | None = None  # 상호도 맞는지 (상호를 보냈을 때만)
+    status: str = ""             # 계속사업자 / 휴업자 / 폐업자
+    message: str = ""            # 사람이 읽을 결과 한 줄
+
+
+def start_date_digits(text: str) -> str:
+    """개업일자 → YYYYMMDD. '2019. 3. 5.' / '2019-03-05' / '20190305' 모두. 못 읽으면 빈 글."""
+    nums = re.findall(r"\d+", text or "")
+    if len(nums) == 1 and len(nums[0]) == 8:
+        return nums[0]
+    if len(nums) >= 3 and len(nums[0]) == 4:
+        y, m, d = int(nums[0]), int(nums[1]), int(nums[2])
+        if 1 <= m <= 12 and 1 <= d <= 31:
+            return f"{y:04d}{m:02d}{d:02d}"
+    return ""
+
+
+def validate_business(bizno: str, key: str, ceo: str, start_date: str, company: str = "", post=None) -> Validation:
+    """국세청 진위확인: 사업자등록번호·대표자 성명·개업일자가 국세청 자료와 맞는지 (법인·개인사업자 모두).
+    상호를 주면 상호까지 맞는지 따로 알려 준다 (한 번의 요청에 두 건으로 보내 어느 것이 틀렸는지 가린다)."""
+    if not key:
+        raise LookupError("공공데이터포털 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
+    d = digits(bizno)
+    if len(d) != 10:
+        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")
+    if not (ceo or "").strip():
+        raise LookupError("대표자 성명을 넣어야 진위확인을 할 수 있어요.")
+    start = start_date_digits(start_date)
+    if not start:
+        raise LookupError("개업일자를 2019. 3. 5. 처럼 넣어 주세요 (사업자등록증의 '개업연월일').")
+    post = post or _post_json
+    base = {"b_no": d, "start_dt": start, "p_nm": ceo.strip()}
+    rows = [base] + ([dict(base, b_nm=company.strip())] if (company or "").strip() else [])
+    try:
+        res = json.loads(post(NTS_VALIDATE, {"serviceKey": _service_key(key), "returnType": "JSON"}, {"businesses": rows}))
+        data = res.get("data") or []
+        first = data[0]
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        raise LookupError("국세청 진위확인 응답을 읽지 못했습니다.") from e
+    v = Validation(valid=first.get("valid") == "01", status=((first.get("status") or {}).get("b_stt") or ""))
+    if len(rows) > 1 and len(data) > 1 and v.valid:
+        v.name_ok = data[1].get("valid") == "01"
+    if not v.valid:
+        v.message = "국세청 자료와 맞지 않아요 — 사업자등록번호·대표자 성명·개업일자를 사업자등록증과 다시 확인하세요."
+    elif v.name_ok is False:
+        v.message = "사업자번호·대표자·개업일자는 맞지만 상호가 국세청 자료와 달라요. 사업자등록증의 상호로 고치세요."
+    else:
+        v.message = "국세청 자료와 일치해요" + (" (상호 포함)" if v.name_ok else "") + (f" · {v.status}" if v.status else "")
+    return v

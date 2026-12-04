@@ -2,7 +2,7 @@
 
 엑셀 한 줄 = 계약 하나의 제품 하나. 같은 '계약번호' 줄은 한 계약으로 묶인다
 (계약 정보는 처음 채운 줄 값, 특허는 출원번호로 중복 없이 모으고, 제품은 줄마다 하나씩).
-'서식' 칸이 비면 화면에서 고른 기본 서식을 쓴다. 빈 칸은 (키가 있으면) KIPRIS·공공데이터로 채울 수 있다.
+'서식' 칸이 비면 화면에서 고른 기본 서식을 쓰고, 고르면 특허 종류(등록·출원)에 맞는 서식으로 바꾼다. 빈 칸은 (키가 있으면) KIPRIS·공공데이터로 채울 수 있다.
 
 결과: 계약마다 HWPX 파일 하나와, 계약별 결과·확인할 점을 적은 '생성결과.xlsx'.
 """
@@ -17,22 +17,26 @@ from .xlsx import date_value, read_sheets, write_xlsx
 
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
            "출원번호", "등록번호", "발명의 명칭", "실시 시작일", "실시기간(년)", "계약일",
-           "실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "특약사항"]
-WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40]
+           "실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "특약사항",
+           "개업일자", "권리자"]
+WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40, 13, 24]
 GUIDE = [
     ["엑셀로 계약서 여러 건 만들기 — 작성 방법"],
     [""],
     ["· '계약' 시트에 한 줄에 제품 하나씩 적습니다. 같은 계약번호 줄은 한 계약서로 묶입니다."],
     ["· 계약 정보(상호·대표자·특허·기간 등)는 그 계약의 첫 줄에만 적어도 됩니다."],
     ["· 특허가 여럿이면 줄마다 출원번호·발명의 명칭을 다르게 적으면 모두 제1조에 들어갑니다."],
-    ["· '서식'에는 프로그램에 등록한 서식 이름을 적습니다. 비우면 화면에서 고른 기본 서식을 씁니다."],
+    ["· '서식'에는 프로그램에 등록한 서식 이름을 적습니다. 비우면 화면에서 고른 기본 서식을 쓰되, '특허 종류에 맞춰 서식 자동 선택'을"],
+    ["  켜 두면 특허가 모두 출원 중인 계약은 출원 중 직무발명 서식으로, 등록 특허가 있으면 등록 특허 서식으로 만듭니다."],
     ["· 날짜는 2026. 1. 1. / 2026-01-01 / 엑셀 날짜 모두 됩니다. 기본율이 비면 3%, 단위가 비면 '개'입니다."],
     ["· 등록번호·발명의 명칭·상호·대표자·주소가 비어 있으면, 설정에 인증키가 있을 때 KIPRIS·공공데이터포털로 채웁니다."],
     ["· 예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (프로그램이 계산합니다)."],
     ["· 특약사항은 비우면 서식의 '없음' 그대로입니다. 한 칸 안에서 Alt+Enter 로 줄을 바꾸면 줄마다 한 문단이 됩니다."],
+    ["· 상호·대표자·주소가 비어 있으면 이 PC의 거래처 기록(전에 계약서를 만든 사업자)으로 채웁니다. 개인사업자도 됩니다."],
+    ["· 개업일자(사업자등록증의 개업연월일, 선택)를 적으면 인증키가 있을 때 사업자번호·대표자·개업일자가 국세청 자료와 맞는지 확인합니다."],
 ]
 EXAMPLE = ["2026-001", "", "주식회사 예시바이오", "홍길동", "대표이사", "123-45-67890", "○○도 ○○시 ○○로 123",
-           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, ""]
+           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", "", ""]
 
 
 def template_xlsx(template_names: list[str] | None = None) -> bytes:
@@ -50,6 +54,9 @@ class BatchItem:
     notes: list[str] = field(default_factory=list)
     output: str = ""
     ok: bool = False
+    used_template: str = ""                               # 실제로 쓴 서식 (자동 선택이면 그 결과)
+    start_date: str = ""                                  # 개업일자 (국세청 진위확인용, 선택)
+    auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
 
 
 def _num(t: str, kind=float):
@@ -82,6 +89,7 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         it.rows.append(n)
         d = it.data
         it.template = it.template or g("서식")
+        it.start_date = it.start_date or g("개업일자")
         d.company = d.company or g("상호")
         d.ceo = d.ceo or g("대표자")
         if g("대표자 직함"):
@@ -100,7 +108,7 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
         if app or reg or title:
             if not any((p.application_number == app and app) or (p.register_number == reg and reg) for p in d.patents):
-                d.patents.append(PatentRow(app, reg, title))
+                d.patents.append(PatentRow(app, reg, title, g("권리자")))
         if g("실시제품명") or g("총판매예정수량"):
             d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int), g("단위") or "개",
                                       _num(g("제품판매단가(원)"), int), _num(g("점유율(%)")),
@@ -114,6 +122,55 @@ def read_contracts(path: str | Path) -> list[BatchItem]:
     return parse_rows(rows)
 
 
+def fill_from_partners(items: list[BatchItem], lib) -> None:
+    """비어 있는 상호·대표자·주소·개업일자를 거래처 기록으로 채운다 (개인사업자도)."""
+    from . import partners
+    for it in items:
+        done = partners.fill(lib, it.data)
+        rec = partners.get(lib, it.data.bizno) or {}
+        if not it.start_date and rec.get("start_date"):
+            it.start_date = rec["start_date"]
+        if done:
+            note = f"거래처 기록으로 {'·'.join(done)} 채움"
+            if note not in it.notes:
+                it.notes.append(note)
+
+
+def check_statuses(items: list[BatchItem], data_key: str, status_post=None) -> None:
+    """모든 계약의 사업자번호를 국세청 상태조회로 한 번에 확인 — 휴업·폐업·미등록이면 확인할 점으로.
+    (상호·대표자·주소를 엑셀에 다 적은 계약도 확인한다.)"""
+    from .lookup import LookupError, business_statuses, digits, status_note
+    if not data_key:
+        return
+    try:
+        rows = business_statuses([it.data.bizno for it in items], data_key, post=status_post)
+    except LookupError as e:
+        for it in items:
+            it.notes.append(f"국세청 상태조회 실패: {e}")
+        return
+    for it in items:
+        d = digits(it.data.bizno)
+        if len(d) == 10:
+            note = status_note(rows.get(d, {}))
+            if note and note not in it.notes:
+                it.notes.append(note)
+
+
+def verify_business(item: BatchItem, data_key: str, validate=None) -> None:
+    """개업일자가 있으면 국세청 진위확인 — 맞지 않으면 확인할 점으로 남긴다 (계약서는 만든다)."""
+    from .lookup import LookupError, validate_business
+    d = item.data
+    if not (data_key and item.start_date and d.bizno and d.ceo):
+        return
+    try:
+        v = (validate or validate_business)(d.bizno, data_key, d.ceo, item.start_date, d.company)
+    except LookupError as e:
+        item.notes.append(f"국세청 진위확인 실패: {e}")
+        return
+    if not v.valid or v.name_ok is False:
+        item.notes.append("국세청 진위확인: " + v.message)
+
+
 def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None) -> None:
     """비어 있는 특허·사업자 정보를 조회로 채운다 (키가 있을 때만). 조회 실패는 확인할 점으로 남긴다."""
     from .lookup import LookupError, format_application, format_bizno, lookup_business, lookup_patent
@@ -122,7 +179,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
     d = item.data
     if kipris_key:
         for p in d.patents:
-            if p.title and p.application_number and p.register_number:      # 다 채운 줄은 조회하지 않는다
+            if p.title and p.application_number and p.register_number and p.holder:   # 다 채운 줄은 조회하지 않는다
                 continue
             try:
                 found = patent_lookup(p.application_number or p.register_number, kipris_key,
@@ -130,6 +187,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 p.application_number = p.application_number or found.application_number
                 p.register_number = p.register_number or found.register_number
                 p.title = p.title or found.title
+                p.holder = p.holder or ", ".join(found.applicants)
                 if found.status and found.status != "등록" and p.register_number == "":
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
@@ -139,14 +197,121 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
             p.application_number = format_application(p.application_number)
     if data_key and d.bizno and not (d.company and d.ceo and d.address):
         try:
-            biz = business_lookup(d.bizno, data_key, d.company)
+            known = dict(known_names=[d.ceo] if d.ceo else [], known_starts=[item.start_date] if item.start_date else [])
+            try:
+                biz = business_lookup(d.bizno, data_key, d.company, **known)
+            except TypeError:                                 # 대표자·개업일자 후보를 받지 않는 조회 함수
+                biz = business_lookup(d.bizno, data_key, d.company)
             d.company = d.company or biz.name
+            if getattr(biz, "ceo_verified", False):          # 국세청으로 고른 현행 대표자가 엑셀 값보다 먼저
+                if d.ceo and d.ceo != biz.ceo:
+                    item.notes.append(f"엑셀의 대표자 '{d.ceo}' 대신 국세청 자료와 맞는 현행 대표자 '{biz.ceo}'로 만들었어요")
+                d.ceo = biz.ceo
+                item.start_date = item.start_date or biz.start_date
             d.ceo = d.ceo or biz.ceo
             d.address = d.address or biz.address
-            item.notes += biz.notes
+            item.notes += [n for n in biz.notes if n not in item.notes]
         except LookupError as e:
             item.notes.append(f"사업자 조회 실패: {e}")
     d.bizno = format_bizno(d.bizno) if d.bizno else d.bizno
+
+
+# ---------------------------------------------------------------- 특허 종류에 맞는 서식
+_KIND_CACHE: dict[tuple, str | None] = {}
+
+
+def template_kind(path: str | Path) -> str | None:
+    """서식이 어떤 특허용인지: '등록'(특허번호(출원번호)·{{특허번호}}) / '출원'(출원 중 직무발명) / None(모름)."""
+    from .hwpxio import HP, HwpxPackage, para_text, parse_xml
+    from .placeholders import fields_in
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_mtime, st.st_size)
+    except OSError:
+        return None
+    if key in _KIND_CACHE:
+        return _KIND_CACHE[key]
+    kind = None
+    try:
+        pkg = HwpxPackage.open(path)
+        roots = [parse_xml(pkg.files[sp]) for sp in pkg.section_paths()]
+        names = {n for r in roots for n in fields_in(r)}
+        if names:
+            if names & {"특허번호", "등록번호"}:
+                kind = "등록"
+            elif "출원번호" in names:
+                kind = "출원"
+        else:
+            text = " ".join(para_text(p) for r in roots for p in r.iter(f"{{{HP}}}p"))
+            if re.search(r"특허번호\s*\(\s*출원번호\s*\)\s*[:：]", text):
+                kind = "등록"
+            elif re.search(r"출원번호\s*[:：]", text):
+                kind = "출원"
+    except Exception:  # noqa: BLE001 — 못 읽는 서식은 '모름'
+        kind = None
+    _KIND_CACHE[key] = kind
+    return kind
+
+
+def patent_kind(data: ContractInput) -> str:
+    """계약 특허가 하나라도 등록번호가 있으면 '등록', 모두 출원 중이면 '출원'."""
+    return "등록" if any(p.register_number for p in data.patents) else "출원"
+
+
+def template_holder(name: str, path: str | Path = "") -> str:
+    """서식의 보유기관 표시 — 이름(또는 파일 이름) 맨 앞 '기관명_' (예: '검역본부_계약서…' → '검역본부'). 없으면 빈 글."""
+    for n in (name or "", Path(path).stem if path else ""):
+        n = n.strip("“”\" ")
+        if "_" in n:
+            head = n.split("_", 1)[0].strip()
+            if len(head) >= 2:
+                return head
+    return ""
+
+
+def choose_template(templates: dict[str, str], kind: str, holders, n_products: int,
+                    default: str = "") -> tuple[str, str]:
+    """특허 종류(등록·출원)·보유기관·제품 수에 맞는 서식 (이름, 까닭). 맞는 서식이 없으면 (default, '').
+    - 종류: 서식 안의 자리표시·문구로 가린 등록용/출원용 (template_kind)
+    - 보유기관: 서식 이름 맨 앞 '기관명_'이 특허 권리자·출원인 글에 들어 있으면 그 서식, 없으면 기관 표시 없는 서식
+    - 제품 수: 같은 조건이면 제품이 여럿일 때 '여러' 서식, 하나일 때 '여러'가 아닌 서식"""
+    holder_text = " ".join(h for h in holders if h)
+    seen, cands = set(), []
+    for name, path in templates.items():
+        if path in seen or not Path(path).exists():
+            continue
+        seen.add(path)
+        if template_kind(path) == kind:
+            cands.append((name, path, template_holder(name, path)))
+    if not cands:
+        return default, ""
+    if holder_text.strip():
+        pool = [c for c in cands if c[2] and c[2] in holder_text] or [c for c in cands if not c[2]] or cands
+    else:                                    # 권리자를 모르면 고른 서식이 맞는 종류면 그대로
+        pool = [c for c in cands if c[0] == default] or [c for c in cands if not c[2]] or cands
+
+    def multi(c):
+        return "여러" in c[0] or "여러" in Path(c[1]).stem
+    pool.sort(key=lambda c: (multi(c) != (n_products > 1), c[0] != default))
+    name, path, tag = pool[0]
+    why = ["등록 특허" if kind == "등록" else "출원 중 특허"]
+    if tag and tag in holder_text:
+        why.append(f"보유기관 {tag}")
+    if any(multi(c) for c in pool) and any(not multi(c) for c in pool):
+        why.append(f"제품 {max(n_products, 1)}개")
+    return name, " · ".join(why)
+
+
+def pick_template(it: BatchItem, templates: dict[str, str], default: str, auto: bool) -> tuple[str, str]:
+    """쓸 서식 이름과 (자동으로 바꿨으면) 그 까닭.
+    엑셀 '서식' 칸에 적었으면 그대로. 비었으면 기본 서식, auto 면 특허 종류(등록·출원)·보유기관·제품 수에 맞는 서식."""
+    if it.template or not auto:
+        return it.template or default, ""
+    name, why = choose_template(templates, patent_kind(it.data), [p.holder for p in it.data.patents],
+                                len(it.data.products), default)
+    if not why or name == default:
+        return default, ""
+    return name, f"{why}에 맞춰 '{name}' 서식으로 만들었어요"
 
 
 def _safe(name: str) -> str:
@@ -155,19 +320,29 @@ def _safe(name: str) -> str:
 
 def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, out_dir: str | Path,
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
-              patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None) -> Path:
+              patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
+              auto_kind: bool = False, partners_lib=None, validate=None, status_post=None) -> Path:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
-    pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용)."""
+    pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
+    auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
+    partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
     from .verify import verify
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if partners_lib is not None:
+        fill_from_partners(items, partners_lib)
+    check_statuses(items, data_key, status_post)          # 휴·폐업 확인 (한 번에)
     stack = contextlib.ExitStack()
     maker = None
     with stack:
         for k, it in enumerate(items):
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-                 patent_lookup, business_lookup, verify)
+                 patent_lookup, business_lookup, verify, auto_kind, validate)
+            if it.ok and partners_lib is not None:
+                from . import partners
+                partners.remember(partners_lib, it.data.bizno, company=it.data.company, ceo=it.data.ceo,
+                                  ceo_title=it.data.ceo_title, address=it.data.address, start_date=it.start_date)
             if pdf and it.ok:
                 try:
                     if maker is None:
@@ -181,16 +356,18 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
 
 
 def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-         patent_lookup, business_lookup, verify) -> None:
+         patent_lookup, business_lookup, verify, auto_kind=False, validate=None) -> None:
     if progress:
         progress(k, len(items), it.key)
-    name = it.template or default
+    if kipris_key or data_key:                       # 조회로 등록번호를 채운 뒤에 특허 종류를 본다
+        enrich(it, kipris_key, data_key, patent_lookup, business_lookup)
+    verify_business(it, data_key, validate)
+    name, why = pick_template(it, templates, default, auto_kind)
+    it.used_template, it.auto_reason = name, why
     path = templates.get(name)
     if not path or not Path(path).exists():
         it.notes.append(f"서식 '{name}'을(를) 찾지 못했습니다. 등록한 서식 이름을 확인하세요.")
         return
-    if kipris_key or data_key:
-        enrich(it, kipris_key, data_key, patent_lookup, business_lookup)
     problems = it.data.problems()
     if problems:
         it.notes += problems
@@ -209,7 +386,7 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
 def _report(items, default, out_dir: Path) -> Path:
     report = [["계약번호", "엑셀 줄", "상호", "서식", "총예정실시료(원)", "결과", "파일", "확인할 점"]]
     for it in items:
-        report.append([it.key, ", ".join(map(str, it.rows)), it.data.company, it.template or default,
+        report.append([it.key, ", ".join(map(str, it.rows)), it.data.company, (it.used_template or it.template or default) + (" (특허 종류로 자동)" if it.auto_reason else ""),
                        it.data.total_royalty, "만듦" if it.ok else "못 만듦", it.output, " / ".join(it.notes)])
     out = out_dir / "생성결과.xlsx"
     out.write_bytes(write_xlsx({"결과": report}, {"결과": [10, 9, 22, 22, 15, 8, 48, 80]}))
