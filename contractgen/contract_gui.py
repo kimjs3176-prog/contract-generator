@@ -484,6 +484,10 @@ class ContractDialog(QDialog):
         self.single_auto.setChecked(cfg.get("single_auto_template", True))
         self.single_auto.toggled.connect(lambda v: (self.lib.set_config(single_auto_template=v), self._auto_template()))
         btns.addWidget(self.single_auto)
+        self.reset_all_btn = QPushButton("전체 초기화")
+        self.reset_all_btn.setToolTip("실시권자·특허·실시기간·제품·계약일·특약사항을 모두 처음 상태로 (서식·설정·거래처 기록은 그대로)")
+        self.reset_all_btn.clicked.connect(lambda: self._reset_all(ask=True))
+        btns.addWidget(self.reset_all_btn)
         self.pdf = self._pdf_box(cfg)
         btns.addWidget(self.pdf)
         make = QPushButton("이 계약서 만들기")
@@ -1512,6 +1516,28 @@ class ContractDialog(QDialog):
         self.ceo_title.setCurrentIndex(0)
         self._apply_key_state()                 # 안내 문구를 처음 상태로
         self.bizno.setFocus()
+
+    def _reset_all(self, ask: bool = True) -> bool:
+        """한 건 만들기의 입력을 모두 처음 상태로. 서식 목록·인증키·설정·거래처 기록은 그대로 둔다."""
+        if ask and QMessageBox.question(
+                self, "전체 초기화", "입력한 실시권자·특허·실시기간·제품·계약일·특약사항을 모두 지울까요?\n"
+                "(등록한 서식·설정·거래처 기록은 그대로예요)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        self._reset_business()
+        self._reset_patents()
+        self.products.setRowCount(0)
+        self._add_row(self.products, ["", "", "개", "", "", "3", "100", ""])
+        self.start.setDate(QDate.currentDate())
+        self.years.setValue(3)
+        self.use_date.setChecked(False)
+        self.cdate.setDate(QDate.currentDate())
+        self.special.clear()
+        self._auto_why = ""
+        self._update_using()
+        self._recalc()
+        self.bizno.setFocus()
+        return True
 
     def _reset_patents(self):
         self.pat_no.clear()
