@@ -69,11 +69,15 @@ jobs:
           if (-not (Test-Path "$app/licenses/PySide6/LGPL-3.0.txt")) { throw "LGPL 전문이 빠졌습니다" }
           Compress-Archive -Path $app -DestinationPath "dist/contract-generator-windows.zip"
 
-      - uses: actions/upload-artifact@v4
+      - name: 빌드 파일 올리기 (3일 보관)
+        if: github.event_name != 'pull_request'
+        # 빌드 파일(artifact)은 잠깐 받아 보는 용도 — 배포는 릴리스로 한다. GitHub Actions 저장 공간(무료 500MB)이 차지 않게
+        # PR 빌드는 올리지 않고 3일만 둔다.
+        uses: actions/upload-artifact@v4
         with:
           name: contract-generator-windows
           path: dist/contract-generator-windows.zip
-          retention-days: 7
+          retention-days: 3
 
       # 자동 릴리스: main 에 올라온 버전(contractgen/__init__.py 의 __version__)의 릴리스가 없으면 만든다.
       - name: 릴리스
