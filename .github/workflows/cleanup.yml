@@ -1,0 +1,61 @@
+name: 저장 공간 정리
+
+# 오래된 릴리스·빌드 파일(artifact)·캐시를 자동으로 지운다.
+#  · 릴리스: 최신 KEEP_RELEASES 개만 남기고 태그와 함께 지운다.
+#    자동 업데이트는 가장 최신 릴리스만 보므로 남은 직원 PC 업데이트에는 영향이 없다.
+#  · 빌드 파일: 이름마다 가장 최근 것 하나만 남긴다 (GitHub Actions 저장 공간 한도의 대부분을 차지).
+#  · 캐시: PR 에서 만든 캐시는 지운다 (main 캐시는 남겨 빌드 속도 유지).
+# main 빌드가 끝날 때마다, 그리고 매주 월요일에 돈다. Actions 탭에서 직접 돌릴 수도 있다.
+on:
+  workflow_run:
+    workflows: ["기술이전계약서 생성기 Windows 빌드"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "17 18 * * 0"          # 매주 월요일 03:17 (한국 시간)
+  workflow_dispatch:
+    inputs:
+      keep:
+        description: 프로그램별로 남길 릴리스 개수
+        default: "3"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      KEEP_RELEASES: ${{ inputs.keep || '3' }}
+    steps:
+      - name: 오래된 릴리스 지우기
+        run: |
+          gh api "repos/$R/releases?per_page=100" --paginate --jq '.[] | select(.draft | not) | [.tag_name, .created_at] | @tsv' > rel.tsv
+          sort -t$'\t' -k2 -r rel.tsv | tail -n +$((KEEP_RELEASES + 1)) | cut -f1 | while read -r tag; do
+            echo "릴리스 삭제: $tag"
+            gh release delete "$tag" --repo "$R" --cleanup-tag --yes
+          done
+          echo "남은 릴리스:"; gh release list --repo "$R" --limit 20
+
+      - name: 오래된 빌드 파일(artifact) 지우기
+        run: |
+          gh api "repos/$R/actions/artifacts?per_page=100" --paginate --jq '.artifacts[] | select(.expired | not) | [.name, .created_at, .id, .size_in_bytes] | @tsv' \
+            | sort -t$'\t' -k1,1 -k2,2r | awk -F'\t' 'seen[$1]++ { print $3, $1, $4 }' | while read -r id name size; do
+              echo "빌드 파일 삭제: $name ($((size / 1048576))MB)"
+              gh api -X DELETE "repos/$R/actions/artifacts/$id"
+            done
+
+      - name: PR 캐시 지우기
+        run: |
+          gh api "repos/$R/actions/caches?per_page=100" --paginate --jq '.actions_caches[] | select(.ref | startswith("refs/pull/")) | .id' | while read -r id; do
+            echo "캐시 삭제: $id"
+            gh api -X DELETE "repos/$R/actions/caches/$id"
+          done
+          gh api "repos/$R/actions/cache/usage" --jq '"남은 캐시: \(.active_caches_count)개, \(.active_caches_size_in_bytes / 1048576 | floor)MB"'
