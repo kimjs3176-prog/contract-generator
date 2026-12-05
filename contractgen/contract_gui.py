@@ -1035,6 +1035,10 @@ class ContractDialog(QDialog):
         self.batch_open.hide()
         self.batch_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._batch_out)))
         top.addWidget(self.batch_open)
+        self.batch_reset = QPushButton("전체 초기화")
+        self.batch_reset.setToolTip("읽어 들인 엑셀·계약 목록·만든 결과를 비워요 (기본 서식·옵션·설정은 그대로)")
+        self.batch_reset.clicked.connect(lambda: self._reset_batch(ask=True))
+        top.addWidget(self.batch_reset)
         self.batch_go = QPushButton("모두 만들기")
         self.batch_go.setObjectName("primary")
         self.batch_go.setEnabled(False)
@@ -1194,6 +1198,7 @@ class ContractDialog(QDialog):
         self.batch_now.show()
         self.batch_go.setEnabled(False)
         self.batch_reload.setEnabled(False)
+        self.batch_reset.setEnabled(False)               # 만드는 중에는 비우지 않게
         self.batch_open.hide()
         self._batch_out = out
         self._batch_progress = None
@@ -1209,6 +1214,7 @@ class ContractDialog(QDialog):
 
         def finish_ui():
             self.batch_timer.stop()
+            self.batch_reset.setEnabled(True)
             self.batch_bar.hide()
             self.batch_now.hide()
             self.batch_go.setEnabled(True)
@@ -1516,6 +1522,33 @@ class ContractDialog(QDialog):
         self.ceo_title.setCurrentIndex(0)
         self._apply_key_state()                 # 안내 문구를 처음 상태로
         self.bizno.setFocus()
+
+    def _reset_batch(self, ask: bool = True) -> bool:
+        """엑셀 일괄 탭을 처음 상태로: 읽어 들인 엑셀·계약 목록·만든 결과를 비운다. 만드는 중에는 하지 않는다.
+        기본 서식·자동 선택·조회·PDF 옵션과 설정은 그대로 둔다."""
+        if self.batch_timer.isActive():
+            QMessageBox.information(self, "전체 초기화", "계약서를 만드는 중이에요. 다 만든 뒤에 초기화하세요.")
+            return False
+        if ask and self.batch_items and QMessageBox.question(
+                self, "전체 초기화", "읽어 들인 엑셀과 계약 목록·만든 결과를 모두 지울까요?\n"
+                "(만들어 저장한 파일과 기본 서식·옵션은 그대로예요)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        self.batch_items = []
+        self._batch_path = ""
+        self._batch_base = []
+        self._batch_ran = False
+        self._batch_out = ""
+        self._batch_progress = None
+        self.batch_file.setText("")
+        self.batch_file.setToolTip("")
+        self.batch_reload.setEnabled(False)
+        self.batch_go.setEnabled(False)
+        self.batch_open.hide()
+        self.batch_bar.hide()
+        self.batch_now.hide()
+        self._show_batch()
+        return True
 
     def _reset_all(self, ask: bool = True) -> bool:
         """한 건 만들기의 입력을 모두 처음 상태로. 서식 목록·인증키·설정·거래처 기록은 그대로 둔다."""
