@@ -1149,3 +1149,30 @@ def test_reset_all(tmp_path, monkeypatch):
     assert d.start.date().toPython() == dt.date.today()
     assert d._selected_template()["path"] == chosen and partners.get(lib, "1234567890")["company"] == "그린"
     d.close()
+
+
+def test_reset_batch(tmp_path, monkeypatch):
+    """엑셀 일괄 [전체 초기화]: 엑셀·목록·결과를 비우고, 옵션은 그대로. 취소하면 그대로, 만드는 중에는 하지 않는다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen.contract_batch import COLUMNS, EXAMPLE, parse_rows
+    app = QApplication.instance() or QApplication([])
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    d.batch_items = parse_rows([COLUMNS, [str(c) for c in EXAMPLE]])
+    d._batch_path, d._batch_ran = str(tmp_path / "a.xlsx"), True
+    d.batch_file.setText("a.xlsx — 계약 1건"); d.batch_reload.setEnabled(True); d.batch_go.setEnabled(True)
+    d.batch_auto.setChecked(False)
+    d._show_batch()
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.No))
+    assert d._reset_batch() is False and len(d.batch_items) == 1                       # 취소
+    d.batch_timer.start()
+    monkeypatch.setattr(cg.QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    assert d._reset_batch(ask=False) is False and len(d.batch_items) == 1             # 만드는 중
+    d.batch_timer.stop()
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.Yes))
+    assert d._reset_batch() is True
+    assert d.batch_items == [] and d._batch_path == "" and not d._batch_ran and d.batch_file.text() == ""
+    assert not d.batch_reload.isEnabled() and not d.batch_go.isEnabled() and d.batch_table.rowCount() == 0
+    assert not d.batch_auto.isChecked()                                                 # 옵션은 그대로
+    d.close()
