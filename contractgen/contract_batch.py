@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contract import ContractInput, PatentRow, Product, fill_contract, to_number
+from .contract import ContractInput, PatentRow, Product, fill_contract, parse_percent, to_number
 from .xlsx import date_value, read_sheets, write_xlsx
 
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
@@ -57,6 +57,18 @@ class BatchItem:
     used_template: str = ""                               # 실제로 쓴 서식 (자동 선택이면 그 결과)
     start_date: str = ""                                  # 개업일자 (국세청 진위확인용, 선택)
     auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
+
+    @property
+    def royalty_for_display(self) -> int | str:
+        return "" if any(p.invalid_rates() for p in self.data.products) else self.data.total_royalty
+
+
+def _rate(text: str, bad: list[str], label: str, *, default: float = 0.0) -> float:
+    value = parse_percent(text, default=default)
+    if value is None:
+        bad.append(f"{label} '{text}'을(를) 유효한 비율로 읽지 못했습니다")
+        return 0.0
+    return value
 
 
 def _num(t: str, kind=float, bad: list | None = None, label: str = ""):
@@ -116,15 +128,15 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
             d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int, bad, "총판매예정수량"),
                                       g("단위") or "개",
                                       _num(g("제품판매단가(원)"), int, bad, "제품판매단가"),
-                                      _num(g("점유율(%)"), float, bad, "점유율"),
-                                      _num(g("기본율(%)"), float, bad, "기본율") or 3.0,
-                                      _num(g("국가지분율(%)"), float, bad, "국가지분율")))
+                                      _rate(g("점유율(%)"), bad, "점유율"),
+                                      _rate(g("기본율(%)"), bad, "기본율", default=3.0),
+                                      _rate(g("국가지분율(%)"), bad, "국가지분율")))
         it.notes += [f"{n}행: {b}" for b in bad]
     return list(items.values())
 
 
 def read_contracts(path: str | Path) -> list[BatchItem]:
-    sheets = read_sheets(Path(path).read_bytes())
+    sheets = read_sheets(Path(path).read_bytes(), percentage_columns=("점유율", "기본율", "국가지분율"))
     rows = next((r for name, r in sheets if name.strip() == "계약"), sheets[0][1] if sheets else [])
     return parse_rows(rows)
 
@@ -325,6 +337,35 @@ def _safe(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|\s]+', "_", name).strip("_")[:60] or "계약"
 
 
+def _write_unique(path: Path, data: bytes, *, paired_pdf: bool = False, retry_locked: bool = False) -> Path:
+    """기존 결과를 보존하고 비어 있는 이름에만 쓴다(Windows 대소문자도 무시)."""
+    from itertools import count
+
+    taken = {p.name.casefold() for p in path.parent.iterdir()}
+    for n in count(1):
+        target = path if n == 1 else path.with_name(f"{path.stem} ({n}){path.suffix}")
+        if target.name.casefold() in taken or (paired_pdf and target.with_suffix(".pdf").name.casefold() in taken):
+            continue
+        try:
+            f = target.open("xb")                 # 목록 확인 후 다른 실행이 만들었어도 덮어쓰지 않는다
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if not retry_locked or n >= 100:      # 결과 엑셀 잠금은 다음 이름으로 다시 시도한다
+                raise
+            continue
+        try:
+            with f:
+                f.write(data)
+        except OSError:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            raise
+        return target
+
+
 def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, out_dir: str | Path,
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
               patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
@@ -334,6 +375,7 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
     partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
+    from tempfile import TemporaryDirectory
     from .verify import verify
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -345,7 +387,7 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     with stack:
         for k, it in enumerate(items):
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-                 patent_lookup, business_lookup, verify, auto_kind, validate)
+                 patent_lookup, business_lookup, verify, auto_kind, validate, pdf=pdf)
             if it.ok and partners_lib is not None:
                 from . import partners
                 partners.remember(partners_lib, it.data.bizno, company=it.data.company, ceo=it.data.ceo,
@@ -355,7 +397,12 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
                     if maker is None:
                         from .pdf_export import HancomPdf
                         maker = stack.enter_context(pdf_maker or HancomPdf())
-                    p = maker.convert(out_dir / it.output, (out_dir / it.output).with_suffix(".pdf"))
+                    src = out_dir / it.output
+                    pdf_path = src.with_suffix(".pdf")
+                    # 한글 변환기는 대상 파일을 먼저 지운다. 작업 폴더에서 변환한 뒤 새 파일로만 내보낸다.
+                    with TemporaryDirectory(prefix=".contract-pdf-", dir=out_dir) as tmp:
+                        p = maker.convert(src, Path(tmp) / pdf_path.name)
+                        p = _write_unique(pdf_path, p.read_bytes())
                     it.output += f", {p.name}"
                 except Exception as e:  # noqa: BLE001
                     it.notes.append(f"PDF 를 만들지 못했어요: {e}")
@@ -363,7 +410,8 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
 
 
 def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-         patent_lookup, business_lookup, verify, auto_kind=False, validate=None) -> None:
+         patent_lookup, business_lookup, verify, auto_kind=False, validate=None, *, pdf=False) -> None:
+    it.output, it.ok = "", False
     if progress:
         progress(k, len(items), it.key)
     if kipris_key or data_key:                       # 조회로 등록번호를 채운 뒤에 특허 종류를 본다
@@ -386,13 +434,8 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
         return
     it.notes += missing + verify(data)
     f = out_dir / f"{_safe(it.key)}_{_safe(it.data.company)}_통상실시권_실시계약서.hwpx"
-    taken = {x.output.split(", ")[0] for x in items if x is not it and x.output}
-    n = 2
-    while f.name in taken:                           # 계약번호가 달라도 파일 이름이 같아지면 (예: 2026/1 · 2026:1) 덮어쓰지 않게
-        f = f.with_name(f"{f.stem.rsplit(' (', 1)[0]} ({n}){f.suffix}")
-        n += 1
     try:
-        f.write_bytes(data)
+        f = _write_unique(f, data, paired_pdf=pdf)
     except OSError as e:                             # 한글에서 열어 둔 파일 등 — 이 계약만 못 만들고 나머지는 계속
         it.notes.append(f"'{f.name}'에 저장하지 못했어요 — 한글에서 열려 있으면 닫고 다시 만드세요 ({e.strerror or e}).")
         return
@@ -403,14 +446,6 @@ def _report(items, default, out_dir: Path) -> Path:
     report = [["계약번호", "엑셀 줄", "상호", "서식", "총예정실시료(원)", "결과", "파일", "확인할 점"]]
     for it in items:
         report.append([it.key, ", ".join(map(str, it.rows)), it.data.company, (it.used_template or it.template or default) + (" (특허 종류로 자동)" if it.auto_reason else ""),
-                       it.data.total_royalty, "만듦" if it.ok else "못 만듦", it.output, " / ".join(it.notes)])
+                       it.royalty_for_display, "만듦" if it.ok else "못 만듦", it.output, " / ".join(it.notes)])
     data = write_xlsx({"결과": report}, {"결과": [10, 9, 22, 22, 15, 8, 48, 80]})
-    out = out_dir / "생성결과.xlsx"
-    for n in range(2, 100):                          # 엑셀에서 열어 둔 지난 결과 파일이면 다른 이름으로
-        try:
-            out.write_bytes(data)
-            return out
-        except PermissionError:
-            out = out_dir / f"생성결과 ({n}).xlsx"
-    out.write_bytes(data)
-    return out
+    return _write_unique(out_dir / "생성결과.xlsx", data, retry_locked=True)

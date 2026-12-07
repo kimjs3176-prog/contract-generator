@@ -1203,13 +1203,13 @@ def test_batch_continues_when_files_are_locked(tmp_path, monkeypatch):
     계약번호가 달라도 파일 이름이 같아지면 덮어쓰지 않는다."""
     from contractgen.contract_batch import BatchItem, run_batch
     items = [BatchItem("2026/1", data=_input()), BatchItem("2026:1", data=_input()), BatchItem("잠김", data=_input())]
-    real = Path.write_bytes
+    real = Path.open
 
-    def write_bytes(self, data):
-        if self.name.startswith("잠김") or self.name == "생성결과.xlsx":
+    def open_file(self, mode="r", *args, **kwargs):
+        if mode == "xb" and (self.name.startswith("잠김") or self.name == "생성결과.xlsx"):
             raise PermissionError(13, "Permission denied")
-        return real(self, data)
-    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+        return real(self, mode, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", open_file)
     report = run_batch(items, {"문단": FORMS["para"]}, "문단", tmp_path)
     assert report.name == "생성결과 (2).xlsx" and report.exists()
     assert [i.ok for i in items] == [True, True, False]

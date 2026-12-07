@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import ContractInput, PatentRow, Product, fill_contract, to_number, won
+from .contract import ContractInput, PatentRow, Product, fill_contract, parse_percent, to_number, won
 from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -1139,7 +1139,8 @@ class ContractDialog(QDialog):
                 ready += 1
             tpl_text, tpl_tip = self._batch_template_text(it)
             vals = [state, it.key, it.data.company, tpl_text, str(len(it.data.patents)),
-                    str(len(it.data.products)), f"{it.data.total_royalty:,}원",
+                    str(len(it.data.products)),
+                    f"{it.royalty_for_display:,}원" if it.royalty_for_display != "" else "비율 확인",
                     " / ".join(x for x in ([f"파일: {it.output}"] if it.output else []) + notes if x)]
             for c, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
@@ -1311,8 +1312,9 @@ class ContractDialog(QDialog):
             g = lambda c: self._cell(self.products, r, c)
             if not any(g(c) for c in (0, 1, 3, 4)):
                 continue
-            out.append(Product(g(0), _num(g(1), int), g(2) or "개", _num(g(3), int), _num(g(4)),
-                               _num(g(5)) or 3.0, _num(g(6))))
+            out.append(Product(g(0), _num(g(1), int), g(2) or "개", _num(g(3), int),
+                               parse_percent(g(4)) or 0.0, parse_percent(g(5), default=3.0) or 0.0,
+                               parse_percent(g(6)) or 0.0))
         return out
 
     def _input(self) -> ContractInput:
@@ -1341,10 +1343,13 @@ class ContractDialog(QDialog):
             k += 1
             it = self.products.item(r, len(PRODUCT_COLS) - 1)
             if it is not None:
-                it.setText(f"{p.royalty:,}원")
+                it.setText("비율 확인" if p.invalid_rates() else f"{p.royalty:,}원")
         self.products.blockSignals(False)
-        self.total.setText(f"총예정실시료: {won(data.total_royalty)}" if data.total_royalty else
-                           "총예정실시료: 제품의 수량·단가·점유율을 넣으면 계산돼요")
+        if any(p.invalid_rates() for p in data.products):
+            self.total.setText("총예정실시료: 제품의 비율을 확인해 주세요")
+        else:
+            self.total.setText(f"총예정실시료: {won(data.total_royalty)}" if data.total_royalty else
+                               "총예정실시료: 제품의 수량·단가·점유율을 넣으면 계산돼요")
         if data.end:
             self.period.setText(f"→ {data.end.year}. {data.end.month}. {data.end.day}.까지")
 
