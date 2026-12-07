@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import datetime as _dt
-import json
 import re
 from pathlib import Path
+
+from .store import read_json, write_json
 
 FIELDS = ("company", "ceo", "ceo_title", "address", "start_date")
 
@@ -22,15 +23,11 @@ def _path(lib) -> Path:
 
 
 def load(lib) -> dict[str, dict]:
-    try:
-        data = json.loads(_path(lib).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_json(_path(lib), {})
 
 
 def _save(lib, data: dict) -> None:
-    _path(lib).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_json(_path(lib), data)
 
 
 def get(lib, bizno: str) -> dict | None:

@@ -31,6 +31,12 @@ TIMEOUT = 15
 
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
+    "1.6.5": ["예정 실시료를 원 단위까지 정확히 계산해요 — 금액이 아주 클 때 드물게 1원 적게 나오던 문제를 고쳤어요.",
+              "한글·엑셀에서 열어 둔 파일에 저장하면 까닭을 알려 줘요. 엑셀 일괄은 그 계약만 빼고 나머지를 만들고, "
+              "열려 있는 '생성결과.xlsx' 대신 '생성결과 (2).xlsx'에 결과를 남겨요.",
+              "엑셀·제품 표에 '1,000개'·'10,000원'처럼 단위를 붙여 적어도 숫자로 읽어요. 못 읽는 칸은 확인할 점으로 알려 줘요.",
+              "특허 조회(KIPRIS)도 암호화 연결(HTTPS)로 해요 — 인증키가 그대로 네트워크에 오가지 않아요.",
+              "설정·거래처 기록을 안전하게 저장해요 — 저장 중 꺼져도 파일이 깨지지 않고, 깨진 파일은 '.broken'으로 남겨 둬요."],
     "1.6.4": ["한 건 만들기 아래 줄에 [전체 초기화] — 실시권자·특허·실시기간·제품·계약일·특약사항을 한 번에 처음 상태로 "
               "(서식·설정·거래처 기록은 그대로, 누르면 한 번 확인해요)."],
     "1.6.3": ["업데이트 창이 깜빡이거나 사라졌다 다시 뜨던 문제를 고쳤어요 — 한 창에서 내려받기(MB)·풀기·다시 열기 단계를 보여 줘요.",
@@ -197,9 +203,11 @@ def extract(zip_path: Path, dest: Path, exe_name: str) -> Path:
     """zip 을 풀고, exe_name 과 _internal 이 함께 든 폴더(새 프로그램 폴더)를 돌려준다."""
     try:
         with zipfile.ZipFile(zip_path) as z:
+            root = dest.resolve()
             for m in z.infolist():                       # zip 밖으로 나가는 경로는 막는다
                 target = (dest / m.filename).resolve()
-                if not str(target).startswith(str(dest.resolve())):
+                # 글 앞부분 비교(startswith)는 'new' 폴더 옆 'new2' 같은 폴더를 막지 못한다 → 경로로 비교
+                if target != root and not target.is_relative_to(root):
                     raise UpdateError("설치 파일에 잘못된 경로가 있어요.")
             z.extractall(dest)
     except zipfile.BadZipFile as e:

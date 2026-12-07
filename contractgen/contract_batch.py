@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contract import ContractInput, PatentRow, Product, fill_contract
+from .contract import ContractInput, PatentRow, Product, fill_contract, to_number
 from .xlsx import date_value, read_sheets, write_xlsx
 
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
@@ -59,12 +59,14 @@ class BatchItem:
     auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
 
 
-def _num(t: str, kind=float):
-    t = (t or "").replace(",", "").replace("%", "").replace("원", "").strip()
-    try:
-        return kind(float(t)) if t else kind(0)
-    except ValueError:
+def _num(t: str, kind=float, bad: list | None = None, label: str = ""):
+    """칸 글 → 숫자 ('1,000개'·'10,000원'·'30%'도). 숫자를 못 읽으면 0, bad 에 사람이 읽을 까닭을 더한다."""
+    v = to_number(t, kind)
+    if v is None:
+        if bad is not None:
+            bad.append(f"{label} '{t}'을(를) 숫자로 읽지 못했습니다")
         return kind(0)
+    return v
 
 
 def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
@@ -101,8 +103,9 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
             d.start = date_value(g("실시 시작일"))
             if d.start is None:
                 it.notes.append(f"{n}행: 실시 시작일 '{g('실시 시작일')}'을 날짜로 읽지 못했습니다.")
+        bad: list[str] = []
         if g("실시기간(년)"):
-            d.years = max(1, _num(g("실시기간(년)"), int))
+            d.years = max(1, _num(g("실시기간(년)"), int, bad, "실시기간"))
         if d.contract_date is None and g("계약일"):
             d.contract_date = date_value(g("계약일"))
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
@@ -110,9 +113,13 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
             if not any((p.application_number == app and app) or (p.register_number == reg and reg) for p in d.patents):
                 d.patents.append(PatentRow(app, reg, title, g("권리자")))
         if g("실시제품명") or g("총판매예정수량"):
-            d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int), g("단위") or "개",
-                                      _num(g("제품판매단가(원)"), int), _num(g("점유율(%)")),
-                                      _num(g("기본율(%)")) or 3.0, _num(g("국가지분율(%)"))))
+            d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int, bad, "총판매예정수량"),
+                                      g("단위") or "개",
+                                      _num(g("제품판매단가(원)"), int, bad, "제품판매단가"),
+                                      _num(g("점유율(%)"), float, bad, "점유율"),
+                                      _num(g("기본율(%)"), float, bad, "기본율") or 3.0,
+                                      _num(g("국가지분율(%)"), float, bad, "국가지분율")))
+        it.notes += [f"{n}행: {b}" for b in bad]
     return list(items.values())
 
 
@@ -379,7 +386,16 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
         return
     it.notes += missing + verify(data)
     f = out_dir / f"{_safe(it.key)}_{_safe(it.data.company)}_통상실시권_실시계약서.hwpx"
-    f.write_bytes(data)
+    taken = {x.output.split(", ")[0] for x in items if x is not it and x.output}
+    n = 2
+    while f.name in taken:                           # 계약번호가 달라도 파일 이름이 같아지면 (예: 2026/1 · 2026:1) 덮어쓰지 않게
+        f = f.with_name(f"{f.stem.rsplit(' (', 1)[0]} ({n}){f.suffix}")
+        n += 1
+    try:
+        f.write_bytes(data)
+    except OSError as e:                             # 한글에서 열어 둔 파일 등 — 이 계약만 못 만들고 나머지는 계속
+        it.notes.append(f"'{f.name}'에 저장하지 못했어요 — 한글에서 열려 있으면 닫고 다시 만드세요 ({e.strerror or e}).")
+        return
     it.output, it.ok = f.name, True
 
 
@@ -388,6 +404,13 @@ def _report(items, default, out_dir: Path) -> Path:
     for it in items:
         report.append([it.key, ", ".join(map(str, it.rows)), it.data.company, (it.used_template or it.template or default) + (" (특허 종류로 자동)" if it.auto_reason else ""),
                        it.data.total_royalty, "만듦" if it.ok else "못 만듦", it.output, " / ".join(it.notes)])
+    data = write_xlsx({"결과": report}, {"결과": [10, 9, 22, 22, 15, 8, 48, 80]})
     out = out_dir / "생성결과.xlsx"
-    out.write_bytes(write_xlsx({"결과": report}, {"결과": [10, 9, 22, 22, 15, 8, 48, 80]}))
+    for n in range(2, 100):                          # 엑셀에서 열어 둔 지난 결과 파일이면 다른 이름으로
+        try:
+            out.write_bytes(data)
+            return out
+        except PermissionError:
+            out = out_dir / f"생성결과 ({n}).xlsx"
+    out.write_bytes(data)
     return out

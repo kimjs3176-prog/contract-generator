@@ -19,12 +19,33 @@ import copy
 import datetime as _dt
 import re
 from dataclasses import dataclass, field
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 
 from .hwpxio import HP, HwpxPackage, cell_paragraphs, iter_cells, local, para_text, parse_xml, run_texts, set_t, \
     t_text, tables_in, to_bytes
 from .korean import hangul_amount
 from .placeholders import fields_in, fill_placeholders
+
+
+def _dec(v) -> Decimal:
+    """숫자 → 10진수 (부동소수는 보이는 값 그대로: 77.6 → Decimal('77.6'))."""
+    try:
+        return Decimal(str(v))
+    except InvalidOperation:
+        return Decimal(0)
+
+
+def to_number(text, kind=float):
+    """칸 글 → 숫자. '1,000개'·'10,000 원'·'30 %'·'₩5,000' 처럼 단위가 붙어도 앞의 숫자를 읽는다.
+    읽을 숫자가 없으면 None (빈 칸은 0)."""
+    t = str(text if text is not None else "").replace(",", "").strip()
+    if not t:
+        return kind(0)
+    m = re.search(r"-?\d+(?:\.\d+)?", t)
+    if not m:
+        return None
+    return kind(float(m.group(0)))
 
 
 @dataclass
@@ -39,9 +60,10 @@ class Product:
 
     @property
     def royalty(self) -> int:
-        """예정 실시료 (원 단위 아래 버림)."""
-        v = self.quantity * self.price * self.share * self.base_rate * self.gov_share / 1_000_000
-        return int(v + 1e-9)
+        """예정 실시료 (원 단위 아래 버림). 소수 오차로 1원 모자라지 않게 10진수로 정확히 계산한다
+        (부동소수로는 467,300 × 865,875 × 77.6% × 3% 같은 큰 금액이 1원 적게 나왔다)."""
+        v = _dec(self.quantity) * _dec(self.price) * _dec(self.share) * _dec(self.base_rate) * _dec(self.gov_share)
+        return int((v / 1_000_000).to_integral_value(ROUND_FLOOR))
 
 
 @dataclass

@@ -81,7 +81,7 @@ def date_value(text: str) -> _dt.date | None:
     t = (text or "").strip()
     if not t:
         return None
-    if re.fullmatch(r"\d{5}(\.0+)?", t):                         # 엑셀 일련번호 (1900 날짜 체계)
+    if re.fullmatch(r"\d{5}(\.\d+)?", t):                       # 엑셀 일련번호 (1900 날짜 체계, 시각이 붙은 날짜도)
         return _dt.date(1899, 12, 30) + _dt.timedelta(days=int(float(t)))
     m = re.fullmatch(r"(\d{4})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})\s*[.일]?", t) or \
         re.fullmatch(r"(\d{4})(\d{2})(\d{2})", t)
