@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import ContractInput, PatentRow, Product, fill_contract, won
+from .contract import ContractInput, PatentRow, Product, fill_contract, to_number, won
 from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -32,11 +32,21 @@ TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자
 
 
 def _num(text: str, kind=float):
-    t = (text or "").replace(",", "").replace("%", "").strip()
+    """표 칸 글 → 숫자 ('1,000개'·'30%'도). 못 읽으면 0 (만들기 전 입력 확인에서 걸린다)."""
+    v = to_number(text, kind)
+    return kind(0) if v is None else v
+
+
+def _write_file(parent, path: str, data: bytes, app: str) -> bool:
+    """파일 저장. 못 쓰면(같은 파일을 한글·엑셀에서 열어 둠, 쓸 수 없는 폴더) 까닭을 보여 주고 False."""
     try:
-        return kind(float(t)) if t else kind(0)
-    except ValueError:
-        return kind(0)
+        Path(path).write_bytes(data)
+        return True
+    except OSError as e:
+        QMessageBox.warning(parent, "저장하지 못했어요",
+                            f"{Path(path).name} 에 저장하지 못했어요.\n\n같은 파일이 {app}에서 열려 있으면 닫고 다시 저장하거나, "
+                            f"다른 이름·폴더로 저장하세요.\n\n({e.strerror or e})")
+        return False
 
 
 BUILTIN_DIR = ("assets", "contract_templates")
@@ -1068,7 +1078,8 @@ class ContractDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(self, "엑셀 양식 저장", str(Path.home() / "계약서_일괄작성.xlsx"),
                                               "엑셀 (*.xlsx)")
         if path:
-            Path(path).write_bytes(template_xlsx([t["name"] for t in self._templates()]))
+            if not _write_file(self, path, template_xlsx([t["name"] for t in self._templates()]), "엑셀"):
+                return
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _load_xlsx(self, path: str = ""):
@@ -1731,7 +1742,8 @@ class ContractDialog(QDialog):
         path, _ = QFileDialog.getSaveFileName(self, "계약서 저장", str(default), "한글 문서 (*.hwpx)")
         if not path:
             return
-        Path(path).write_bytes(out)
+        if not _write_file(self, path, out, "한글"):
+            return
         self.lib.set_config(save_dir=str(Path(path).parent))
         self._remember_partner(data)                  # 다음에 같은 사업자번호면 자동으로 채운다
         msg = f"{Path(path).name} 로 저장했어요."

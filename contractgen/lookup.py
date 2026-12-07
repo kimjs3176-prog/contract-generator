@@ -18,7 +18,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
-KIPRIS = "http://plus.kipris.or.kr/kipo-api/kipi/patUtiModInfoSearchSevice"
+KIPRIS = "https://plus.kipris.or.kr/kipo-api/kipi/patUtiModInfoSearchSevice"
 NTS_STATUS = "https://api.odcloud.kr/api/nts-businessman/v1/status"
 CORP_OUTLINE = "https://apis.data.go.kr/1160100/service/GetCorpBasicInfoService_V2/getCorpOutline_V2"
 TIMEOUT = 15
@@ -75,7 +75,7 @@ def _open(req) -> bytes:
             return r.read()
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다. [설정]의 키를 확인하세요.") from e
+            raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다. [인증키 설정…]의 키를 확인하세요.") from e
         raise LookupError(f"조회 서버 오류 ({e.code}). 잠시 뒤 다시 시도하세요.") from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         raise LookupError("조회 서버에 연결하지 못했습니다. 인터넷·사내 방화벽을 확인하세요.") from e
@@ -112,7 +112,7 @@ def _xml_items(data: bytes) -> ET.Element:
     msg = root.findtext(".//resultMsg") or ""
     if code not in (None, "00", "Y", "0") and "NORMAL" not in msg.upper():
         if "KEY" in msg.upper() or code in ("30", "31", "20", "22"):
-            raise LookupError("KIPRIS 인증키가 올바르지 않거나 사용 기간이 지났습니다. [설정]의 키를 확인하세요.")
+            raise LookupError("KIPRIS 인증키가 올바르지 않거나 사용 기간이 지났습니다. [인증키 설정…]의 키를 확인하세요.")
         raise LookupError(f"KIPRIS 조회 오류: {msg or code}")
     return root
 
@@ -131,7 +131,7 @@ def number_kind(number: str) -> str:
 def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -> Patent:
     """출원번호(10-2020-0123456)나 등록번호(10-2345678)로 특허 정보를 찾는다. kind: '출원'/'등록' (없으면 번호 꼴로)."""
     if not key:
-        raise LookupError("KIPRIS Plus 인증키가 없습니다. [설정]에 키를 넣으세요.")
+        raise LookupError("KIPRIS Plus 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
     fetch = opener or _get
     d = digits(number)
     if len(d) not in (9, 10, 13):
@@ -222,7 +222,7 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
     자료마다 다를 수 있는 대표자 가운데 현행 대표자를 국세청 진위확인으로 고른다.
     known_names·known_starts: 화면·거래처 기록에서 아는 대표자·개업일자 (후보에 더한다)."""
     if not key:
-        raise LookupError("공공데이터포털 인증키가 없습니다. [설정]에 키를 넣으세요.")
+        raise LookupError("공공데이터포털 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
     d = digits(bizno)
     if len(d) != 10:
         raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")

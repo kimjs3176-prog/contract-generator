@@ -1149,3 +1149,96 @@ def test_reset_all(tmp_path, monkeypatch):
     assert d.start.date().toPython() == dt.date.today()
     assert d._selected_template()["path"] == chosen and partners.get(lib, "1234567890")["company"] == "그린"
     d.close()
+
+
+def test_royalty_is_exact_to_the_won():
+    """예정 실시료는 10진수로 정확히 (부동소수로는 큰 금액이 1원 모자랐다)."""
+    from contractgen.contract import Product
+    assert Product("x", 467300, "개", 865875, 77.6, 3, 100).royalty == 9419632461
+    assert Product("x", 1000, "개", 10000, 30, 3, 100).royalty == 90000
+    assert Product("x", 3, "개", 333, 33.3, 3.3, 50).royalty == 5         # 5.489… → 버림
+
+
+def test_numbers_with_units_in_cells():
+    """'1,000개'·'10,000원'·'30%'도 숫자로 읽고, 못 읽는 칸은 확인할 점으로 남긴다."""
+    from contractgen.contract import to_number
+    from contractgen.contract_batch import COLUMNS, parse_rows
+    assert to_number("1,000개", int) == 1000 and to_number("₩10,000 원", int) == 10000
+    assert to_number("30 %") == 30.0 and to_number("") == 0 and to_number("많이") is None
+    row = dict.fromkeys(COLUMNS, "")
+    row.update({"계약번호": "1", "실시제품명": "제품", "총판매예정수량": "1,000개", "제품판매단가(원)": "10,000원",
+                "점유율(%)": "30%", "국가지분율(%)": "많이"})
+    [it] = parse_rows([COLUMNS, [row[c] for c in COLUMNS]])
+    p = it.data.products[0]
+    assert (p.quantity, p.price, p.share, p.gov_share) == (1000, 10000, 30.0, 0.0)
+    assert any("국가지분율 '많이'" in n for n in it.notes)
+
+
+def test_excel_date_serial_with_time():
+    from contractgen.xlsx import date_value
+    import datetime as dt
+    assert date_value("46023.5") == date_value("46023") == dt.date(2026, 1, 1)
+
+
+def test_kipris_uses_https():
+    from contractgen import lookup
+    assert lookup.KIPRIS.startswith("https://")
+
+
+def test_settings_survive_broken_file(tmp_path):
+    """깨진 설정·거래처 파일은 .broken 으로 남기고, 저장은 임시 파일을 거쳐 한 번에 바꾼다."""
+    from contractgen import partners
+    lib = Library(tmp_path)
+    (tmp_path / "partners.json").write_text('{"1234567890": {"company": "예시"', encoding="utf-8")
+    assert partners.load(lib) == {}
+    assert (tmp_path / "partners.json.broken").read_text(encoding="utf-8").startswith('{"1234567890"')
+    assert partners.remember(lib, "123-45-67890", company="예시", ceo="홍길동")
+    assert partners.get(lib, "1234567890")["ceo"] == "홍길동"
+    lib.set_config(save_dir="x")
+    assert lib.config()["save_dir"] == "x" and not list(tmp_path.glob("*.tmp"))
+
+
+def test_batch_continues_when_files_are_locked(tmp_path, monkeypatch):
+    """한글·엑셀에서 열어 둔 파일이 있어도 나머지 계약은 만들고, 결과 엑셀은 다른 이름으로 남긴다.
+    계약번호가 달라도 파일 이름이 같아지면 덮어쓰지 않는다."""
+    from contractgen.contract_batch import BatchItem, run_batch
+    items = [BatchItem("2026/1", data=_input()), BatchItem("2026:1", data=_input()), BatchItem("잠김", data=_input())]
+    real = Path.write_bytes
+
+    def write_bytes(self, data):
+        if self.name.startswith("잠김") or self.name == "생성결과.xlsx":
+            raise PermissionError(13, "Permission denied")
+        return real(self, data)
+    monkeypatch.setattr(Path, "write_bytes", write_bytes)
+    report = run_batch(items, {"문단": FORMS["para"]}, "문단", tmp_path)
+    assert report.name == "생성결과 (2).xlsx" and report.exists()
+    assert [i.ok for i in items] == [True, True, False]
+    assert items[0].output != items[1].output and (tmp_path / items[1].output).exists()
+    assert any("저장하지 못했어요" in n for n in items[2].notes)
+
+
+def test_updater_rejects_sibling_folder_paths(tmp_path):
+    import zipfile
+    from contractgen import updater
+    z = tmp_path / "u.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("../new2/evil.txt", "x")
+    with pytest.raises(updater.UpdateError):
+        updater.extract(z, tmp_path / "new", "app.exe")
+    assert not (tmp_path / "new2").exists()
+
+
+def test_gui_save_reports_locked_file(tmp_path, monkeypatch):
+    """한글에서 열어 둔 파일에 저장하면 조용히 멈추지 않고 까닭을 알려 준다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from contractgen import contract_gui
+    QApplication.instance() or QApplication([])
+    shown = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a[2]))
+
+    def locked(self, data):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(Path, "write_bytes", locked)
+    assert contract_gui._write_file(None, str(tmp_path / "계약서.hwpx"), b"x", "한글") is False
+    assert shown and "한글에서 열려 있으면" in shown[0]
