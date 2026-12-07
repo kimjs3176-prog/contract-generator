@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import math
 import re
 from dataclasses import dataclass, field
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
@@ -48,6 +49,21 @@ def to_number(text, kind=float):
     return kind(float(m.group(0)))
 
 
+def parse_percent(text: str, *, default: float = 0.0) -> float | None:
+    """비율은 퍼센트 단위의 한 숫자만 허용한다. 빈칸과 잘못된 값은 구분한다."""
+    value = text.strip()
+    if not value:
+        return default
+    m = re.fullmatch(r"((?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*[%％]?", value)
+    if not m:
+        return None
+    try:
+        number = Decimal(m.group(1))
+    except InvalidOperation:
+        return None
+    return (float(number) or None) if 0 < number <= 100 else None
+
+
 @dataclass
 class Product:
     name: str = ""
@@ -57,6 +73,10 @@ class Product:
     share: float = 0.0           # 점유율 %
     base_rate: float = 3.0       # 기본율 %
     gov_share: float = 100.0     # 국가지분율 %
+
+    def invalid_rates(self) -> list[str]:
+        return [name for name, value in (("점유율", self.share), ("기본율", self.base_rate), ("국가지분율", self.gov_share))
+                if not math.isfinite(value) or not 0 < value <= 100]
 
     @property
     def royalty(self) -> int:
@@ -123,8 +143,10 @@ class ContractInput:
         if not self.products:
             out.append("제품을 하나 이상 입력하세요.")
         for i, p in enumerate(self.products, 1):
-            if not p.name or p.quantity <= 0 or p.price <= 0 or p.share <= 0 or p.gov_share <= 0:
-                out.append(f"제품 {i}: 제품명·수량·단가·점유율·국가지분율을 모두 입력하세요.")
+            if not p.name or p.quantity <= 0 or p.price <= 0:
+                out.append(f"제품 {i}: 제품명·수량·단가를 모두 입력하세요.")
+            for name in p.invalid_rates():
+                out.append(f"제품 {i}: {name}은(는) 0% 초과 100% 이하의 숫자로 입력하세요.")
         return out
 
 
