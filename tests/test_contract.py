@@ -1151,6 +1151,33 @@ def test_reset_all(tmp_path, monkeypatch):
     d.close()
 
 
+def test_reset_batch(tmp_path, monkeypatch):
+    """엑셀 일괄 [전체 초기화]: 엑셀·목록·결과를 비우고, 옵션은 그대로. 취소하면 그대로, 만드는 중에는 하지 않는다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    from contractgen.contract_batch import COLUMNS, EXAMPLE, parse_rows
+    app = QApplication.instance() or QApplication([])
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    d.batch_items = parse_rows([COLUMNS, [str(c) for c in EXAMPLE]])
+    d._batch_path, d._batch_ran = str(tmp_path / "a.xlsx"), True
+    d.batch_file.setText("a.xlsx — 계약 1건"); d.batch_reload.setEnabled(True); d.batch_go.setEnabled(True)
+    d.batch_auto.setChecked(False)
+    d._show_batch()
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.No))
+    assert d._reset_batch() is False and len(d.batch_items) == 1                       # 취소
+    d.batch_timer.start()
+    monkeypatch.setattr(cg.QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    assert d._reset_batch(ask=False) is False and len(d.batch_items) == 1             # 만드는 중
+    d.batch_timer.stop()
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.Yes))
+    assert d._reset_batch() is True
+    assert d.batch_items == [] and d._batch_path == "" and not d._batch_ran and d.batch_file.text() == ""
+    assert not d.batch_reload.isEnabled() and not d.batch_go.isEnabled() and d.batch_table.rowCount() == 0
+    assert not d.batch_auto.isChecked()                                                 # 옵션은 그대로
+    d.close()
+
+
 def test_royalty_is_exact_to_the_won():
     """예정 실시료는 10진수로 정확히 (부동소수로는 큰 금액이 1원 모자랐다)."""
     from contractgen.contract import Product
@@ -1242,3 +1269,20 @@ def test_gui_save_reports_locked_file(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "write_bytes", locked)
     assert contract_gui._write_file(None, str(tmp_path / "계약서.hwpx"), b"x", "한글") is False
     assert shown and "한글에서 열려 있으면" in shown[0]
+
+
+def test_numbers_with_korean_units():
+    """'1만개'를 1로 읽으면 실시료가 만 배 작아진다 — 한글 단위를 읽고, 정수 칸의 소수는 못 읽음으로 알린다."""
+    from contractgen.contract import to_number
+    from contractgen.contract_batch import COLUMNS, parse_rows
+    assert to_number("1만개", int) == 10000 and to_number("5천원", int) == 5000
+    assert to_number("1억 2천만원", int) == 120_000_000 and to_number("1.5만", int) == 15000
+    assert to_number("1만5천", int) == 15000 and to_number("₩10,000 원", int) == 10000
+    assert to_number("1.5", int) is None and to_number("1.5") == 1.5
+    row = dict.fromkeys(COLUMNS, "")
+    row.update({"계약번호": "1", "실시제품명": "제품", "총판매예정수량": "2.5", "제품판매단가(원)": "3만원",
+                "점유율(%)": "30", "국가지분율(%)": "100"})
+    [it] = parse_rows([COLUMNS, [row[c] for c in COLUMNS]])
+    p = it.data.products[0]
+    assert (p.quantity, p.price) == (0, 30000)
+    assert any("총판매예정수량 '2.5'" in n for n in it.notes)

@@ -39,14 +39,39 @@ def _dec(v) -> Decimal:
 
 def to_number(text, kind=float):
     """칸 글 → 숫자. '1,000개'·'10,000 원'·'30 %'·'₩5,000' 처럼 단위가 붙어도 앞의 숫자를 읽는다.
-    읽을 숫자가 없으면 None (빈 칸은 0)."""
+    '1만개'·'5천원'·'1억 2천만원'·'1.5만' 같은 한글 단위도 읽는다 (예전엔 '1만'을 1로 읽어 실시료가 만 배 작아졌다).
+    읽을 숫자가 없거나, 정수 칸(kind=int)에 '1.5'처럼 소수가 오면 None (빈 칸은 0)."""
     t = str(text if text is not None else "").replace(",", "").strip()
     if not t:
         return kind(0)
     m = re.search(r"-?\d+(?:\.\d+)?", t)
     if not m:
         return None
-    return kind(float(m.group(0)))
+    neg, pos = m.group(0).startswith("-"), m.start() + (1 if m.group(0).startswith("-") else 0)
+    small = {"십": 10, "백": 100, "천": 1000}
+    big = {"만": 10 ** 4, "억": 10 ** 8, "조": 10 ** 12}
+    total = group = Decimal(0)
+    rx = re.compile(r"\s*(\d+(?:\.\d+)?)?\s*([십백천만억조])?")
+    while pos < len(t):
+        u = rx.match(t, pos)
+        num, unit = u.group(1), u.group(2)
+        if not num and not unit:
+            break
+        if not unit:                                 # 단위 없는 숫자로 끝난다 ('1억 5000')
+            group += Decimal(num)
+            pos = u.end()
+            break
+        if unit in small:
+            group += (Decimal(num) if num else Decimal(1)) * small[unit]
+        else:                                        # 만·억·조: 앞의 묶음('2천', '1.5')에 곱한다
+            g = group + (Decimal(num) if num else 0)
+            total += (g or Decimal(1)) * big[unit]
+            group = Decimal(0)
+        pos = u.end()
+    v = -(total + group) if neg else total + group
+    if kind is int:
+        return int(v) if v == v.to_integral_value() else None
+    return kind(v)
 
 
 def parse_percent(text: str, *, default: float = 0.0) -> float | None:

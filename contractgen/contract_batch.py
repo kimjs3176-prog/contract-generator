@@ -76,7 +76,7 @@ def _num(t: str, kind=float, bad: list | None = None, label: str = ""):
     v = to_number(t, kind)
     if v is None:
         if bad is not None:
-            bad.append(f"{label} '{t}'을(를) 숫자로 읽지 못했습니다")
+            bad.append(f"{label} '{t}'을(를) 숫자로 읽지 못했습니다 (글자만 있거나, 개수·금액에 소수가 있어요)")
         return kind(0)
     return v
 
