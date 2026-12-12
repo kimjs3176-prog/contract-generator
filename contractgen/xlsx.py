@@ -9,6 +9,7 @@ import datetime as _dt
 import io
 import re
 import zipfile
+from decimal import Decimal, InvalidOperation
 from xml.sax.saxutils import escape
 
 from lxml import etree
@@ -33,11 +34,42 @@ def _col_name(i: int) -> str:
     return s
 
 
-def read_sheets(data: bytes) -> list[tuple[str, list[list[str]]]]:
-    """[(시트 이름, 행들)] — 숨긴 시트는 뺀다. 칸 글은 문자열 (숫자는 엑셀에 적힌 값 그대로)."""
+def _percentage_styles(styles: bytes) -> list[bool | None]:
+    """cellXfs 별로 실제 %, 숫자 서식, 또는 해석이 모호한 혼합 서식을 구분한다."""
+    root = etree.fromstring(styles)
+    custom = {}
+    for item in root.iter(f"{_XL}numFmt"):
+        # 따옴표, 이스케이프, 정렬 문자와 조건/색상에 들어간 퍼센트 기호는 숫자 서식이 아니다.
+        code = re.sub(r'"[^"]*"|[\\_*].|\[[^\]]*\]', '', item.get("formatCode", ""))
+        counts = [section.count("%") for section in code.split(";")[:3] if section and section != "@"]
+        custom[item.get("numFmtId")] = (True if counts and all(n == 1 for n in counts) else
+                                      None if any(counts) else False)
+    formats = root.find(f"{_XL}cellXfs")
+    if formats is None:
+        return []
+    return [custom.get(xf.get("numFmtId"), xf.get("numFmtId") in ("9", "10")) for xf in formats]
+
+
+def _percentage_text(value: str, style: bool | None) -> str:
+    if style is False:
+        return value
+    if style is not None and value:
+        try:
+            rate = Decimal(value)
+            if rate.is_finite() and 0 <= rate <= 1:
+                return f"{rate * 100}%"
+        except InvalidOperation:
+            pass
+    # 빈 셀은 호출하지 않는다. 계산 캐시 없는 수식과 해석할 수 없는 값은 기본율로 넘어가지 않는다.
+    return "백분율 값을 확인하세요"
+
+
+def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> list[tuple[str, list[list[str]]]]:
+    """[(시트 이름, 행들)] — 숨긴 시트는 뺀다. 옵션을 켜면 백분율 서식 숫자는 표시 단위로 읽는다."""
     out = []
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         names = set(z.namelist())
+        pct_styles = _percentage_styles(z.read("xl/styles.xml")) if percentage_columns and "xl/styles.xml" in names else []
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
             for si in etree.fromstring(z.read("xl/sharedStrings.xml")).iter(f"{_XL}si"):
@@ -55,9 +87,12 @@ def read_sheets(data: bytes) -> list[tuple[str, list[list[str]]]]:
             if path not in names:
                 continue
             rows: list[list[str]] = []
+            pct_columns: set[int] = set()
             for row in etree.fromstring(z.read(path)).iter(f"{_XL}row"):
                 cells: dict[int, str] = {}
                 for c in row.iter(f"{_XL}c"):
+                    ref = c.get("r")
+                    col = _col_index(ref) if ref else len(cells)
                     t, v = c.get("t"), c.find(f"{_XL}v")
                     if t == "s" and v is not None:
                         val = shared[int(v.text)] if v.text and int(v.text) < len(shared) else ""
@@ -65,11 +100,22 @@ def read_sheets(data: bytes) -> list[tuple[str, list[list[str]]]]:
                         val = "".join(x.text or "" for x in c.iter(f"{_XL}t"))
                     else:
                         val = v.text if v is not None and v.text else ""
-                        if re.fullmatch(r"-?\d+\.\d{6,}", val):       # 부동소수 잔여 자리 정리
+                        style_index = c.get("s", "0")
+                        style = (pct_styles[int(style_index)]
+                                 if style_index.isascii() and style_index.isdecimal()
+                                 and int(style_index) < len(pct_styles) else False)
+                        formula = c.find(f"{_XL}f") is not None
+                        if col in pct_columns and formula and not val:
+                            val = "수식의 계산값이 없습니다"
+                        elif col in pct_columns and t in (None, "n") and (val or formula) and style is not False:
+                            val = _percentage_text(val, style)
+                        elif re.fullmatch(r"-?\d+\.\d{6,}", val):       # 부동소수 잔여 자리 정리
                             val = f"{float(val):.10g}"
-                    ref = c.get("r")
-                    cells[_col_index(ref) if ref else len(cells)] = val
+                    cells[col] = val
                 if cells:
+                    if not rows and percentage_columns:
+                        pct_columns = {i for i, title in cells.items()
+                                       if re.sub(r"\s", "", title).startswith(percentage_columns)}
                     width = max(cells) + 1
                     rows.append([cells.get(i, "") for i in range(width)])
             out.append((sh.get("name"), rows))
@@ -81,7 +127,7 @@ def date_value(text: str) -> _dt.date | None:
     t = (text or "").strip()
     if not t:
         return None
-    if re.fullmatch(r"\d{5}(\.0+)?", t):                         # 엑셀 일련번호 (1900 날짜 체계)
+    if re.fullmatch(r"\d{5}(\.\d+)?", t):                       # 엑셀 일련번호 (1900 날짜 체계, 시각이 붙은 날짜도)
         return _dt.date(1899, 12, 30) + _dt.timedelta(days=int(float(t)))
     m = re.fullmatch(r"(\d{4})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})\s*[.일]?", t) or \
         re.fullmatch(r"(\d{4})(\d{2})(\d{2})", t)

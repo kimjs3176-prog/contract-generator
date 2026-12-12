@@ -17,14 +17,76 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import math
 import re
 from dataclasses import dataclass, field
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 
 from .hwpxio import HP, HwpxPackage, cell_paragraphs, iter_cells, local, para_text, parse_xml, run_texts, set_t, \
     t_text, tables_in, to_bytes
 from .korean import hangul_amount
 from .placeholders import fields_in, fill_placeholders
+
+
+def _dec(v) -> Decimal:
+    """숫자 → 10진수 (부동소수는 보이는 값 그대로: 77.6 → Decimal('77.6'))."""
+    try:
+        return Decimal(str(v))
+    except InvalidOperation:
+        return Decimal(0)
+
+
+def to_number(text, kind=float):
+    """칸 글 → 숫자. '1,000개'·'10,000 원'·'30 %'·'₩5,000' 처럼 단위가 붙어도 앞의 숫자를 읽는다.
+    '1만개'·'5천원'·'1억 2천만원'·'1.5만' 같은 한글 단위도 읽는다 (예전엔 '1만'을 1로 읽어 실시료가 만 배 작아졌다).
+    읽을 숫자가 없거나, 정수 칸(kind=int)에 '1.5'처럼 소수가 오면 None (빈 칸은 0)."""
+    t = str(text if text is not None else "").replace(",", "").strip()
+    if not t:
+        return kind(0)
+    m = re.search(r"-?\d+(?:\.\d+)?", t)
+    if not m:
+        return None
+    neg, pos = m.group(0).startswith("-"), m.start() + (1 if m.group(0).startswith("-") else 0)
+    small = {"십": 10, "백": 100, "천": 1000}
+    big = {"만": 10 ** 4, "억": 10 ** 8, "조": 10 ** 12}
+    total = group = Decimal(0)
+    rx = re.compile(r"\s*(\d+(?:\.\d+)?)?\s*([십백천만억조])?")
+    while pos < len(t):
+        u = rx.match(t, pos)
+        num, unit = u.group(1), u.group(2)
+        if not num and not unit:
+            break
+        if not unit:                                 # 단위 없는 숫자로 끝난다 ('1억 5000')
+            group += Decimal(num)
+            pos = u.end()
+            break
+        if unit in small:
+            group += (Decimal(num) if num else Decimal(1)) * small[unit]
+        else:                                        # 만·억·조: 앞의 묶음('2천', '1.5')에 곱한다
+            g = group + (Decimal(num) if num else 0)
+            total += (g or Decimal(1)) * big[unit]
+            group = Decimal(0)
+        pos = u.end()
+    v = -(total + group) if neg else total + group
+    if kind is int:
+        return int(v) if v == v.to_integral_value() else None
+    return kind(v)
+
+
+def parse_percent(text: str, *, default: float = 0.0) -> float | None:
+    """비율은 퍼센트 단위의 한 숫자만 허용한다. 빈칸과 잘못된 값은 구분한다."""
+    value = text.strip()
+    if not value:
+        return default
+    m = re.fullmatch(r"((?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)\s*[%％]?", value)
+    if not m:
+        return None
+    try:
+        number = Decimal(m.group(1))
+    except InvalidOperation:
+        return None
+    return (float(number) or None) if 0 < number <= 100 else None
 
 
 @dataclass
@@ -37,11 +99,16 @@ class Product:
     base_rate: float = 3.0       # 기본율 %
     gov_share: float = 100.0     # 국가지분율 %
 
+    def invalid_rates(self) -> list[str]:
+        return [name for name, value in (("점유율", self.share), ("기본율", self.base_rate), ("국가지분율", self.gov_share))
+                if not math.isfinite(value) or not 0 < value <= 100]
+
     @property
     def royalty(self) -> int:
-        """예정 실시료 (원 단위 아래 버림)."""
-        v = self.quantity * self.price * self.share * self.base_rate * self.gov_share / 1_000_000
-        return int(v + 1e-9)
+        """예정 실시료 (원 단위 아래 버림). 소수 오차로 1원 모자라지 않게 10진수로 정확히 계산한다
+        (부동소수로는 467,300 × 865,875 × 77.6% × 3% 같은 큰 금액이 1원 적게 나왔다)."""
+        v = _dec(self.quantity) * _dec(self.price) * _dec(self.share) * _dec(self.base_rate) * _dec(self.gov_share)
+        return int((v / 1_000_000).to_integral_value(ROUND_FLOOR))
 
 
 @dataclass
@@ -101,8 +168,10 @@ class ContractInput:
         if not self.products:
             out.append("제품을 하나 이상 입력하세요.")
         for i, p in enumerate(self.products, 1):
-            if not p.name or p.quantity <= 0 or p.price <= 0 or p.share <= 0 or p.gov_share <= 0:
-                out.append(f"제품 {i}: 제품명·수량·단가·점유율·국가지분율을 모두 입력하세요.")
+            if not p.name or p.quantity <= 0 or p.price <= 0:
+                out.append(f"제품 {i}: 제품명·수량·단가를 모두 입력하세요.")
+            for name in p.invalid_rates():
+                out.append(f"제품 {i}: {name}은(는) 0% 초과 100% 이하의 숫자로 입력하세요.")
         return out
 
 
