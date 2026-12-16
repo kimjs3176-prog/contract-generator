@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -31,6 +33,10 @@ TIMEOUT = 15
 
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
+    "1.7.1": ["업데이트가 더 안정적이에요 — 새 파일을 모두 옮겨 확인한 뒤 한꺼번에 바꾸고, 새 버전이 켜지지 않으면 예전 버전으로 되돌려요.",
+              "내려받다 끊기면 이어서 다시 받고, 받은 파일이 온전한지 확인한 뒤 설치해요.",
+              "기관 인터넷에서 '새 버전 확인'이 막히던 경우(GitHub 조회 한도)에도 다른 길로 확인해요.",
+              "프로그램 창이 여러 개 열려 있어도 모두 닫힌 뒤에 바꿔요. 업데이트가 남긴 임시 파일은 알아서 치워요."],
     "1.7.0": ["[특허 검색] 탭 — 번호(여러 건)나 낱말(발명의 명칭·출원인)로 특허만 찾아보고, 복사·엑셀 저장·계약서에 바로 넣기.",
               "실시기간이 특허 존속기간(출원일 + 20년, 실용신안 10년)을 넘으면 알려 줘요 — 한 건·엑셀 모두. "
               "조회하면 '출원일'이 채워져요.",
@@ -121,6 +127,7 @@ class Release:
     size: int = 0
     notes: str = ""
     page: str = RELEASES_PAGE
+    digest: str = ""      # 'sha256:…' (GitHub 이 알려 주면) — 내려받은 파일 확인용
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -141,7 +148,7 @@ def _get(url: str, accept: str = "application/vnd.github+json") -> bytes:
     except urllib.error.HTTPError as e:
         if e.code == 404:
             raise UpdateError("릴리스를 찾지 못했어요 (저장소가 비공개이거나 아직 릴리스가 없어요).") from e
-        if e.code == 403:
+        if e.code in (403, 429):
             raise UpdateError("GitHub 조회 한도를 넘었어요. 잠시 뒤 다시 확인하세요.") from e
         raise UpdateError(f"업데이트 서버 오류 ({e.code}).") from e
     except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -149,7 +156,7 @@ def _get(url: str, accept: str = "application/vnd.github+json") -> bytes:
 
 
 def latest_release(fetch=None) -> Release:
-    """최신 릴리스 (zip 첨부가 있는 것)."""
+    """최신 릴리스 (zip 첨부가 있는 것) — GitHub API."""
     try:
         data = json.loads((fetch or _get)(LATEST))
     except ValueError as e:
@@ -159,12 +166,35 @@ def latest_release(fetch=None) -> Release:
         raise UpdateError("최신 릴리스에 설치 파일(zip)이 없어요.")
     return Release(version=str(data.get("tag_name", "")).lstrip("vV"), url=asset["browser_download_url"],
                    size=int(asset.get("size") or 0), notes=(data.get("body") or "").strip(),
-                   page=data.get("html_url") or RELEASES_PAGE)
+                   page=data.get("html_url") or RELEASES_PAGE, digest=str(asset.get("digest") or ""))
 
 
-def check(fetch=None) -> Release | None:
-    """새 버전이 있으면 그 릴리스, 없으면 None."""
-    rel = latest_release(fetch)
+def latest_by_redirect(opener=None) -> Release:
+    """API 없이 최신 릴리스 찾기 — 릴리스 페이지의 '최신' 주소가 넘겨 주는 곳(…/releases/tag/v1.2.3)에서 버전을 읽는다.
+    GitHub API 는 한 IP 에서 한 시간에 60번까지만 돼, 여럿이 같은 회선을 쓰는 기관에서는 자주 막힌다. 이 길은 막히지 않는다."""
+    req = urllib.request.Request(RELEASES_PAGE, headers={"User-Agent": "contract-generator-updater"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=TIMEOUT) as r:
+            final = r.geturl()
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise UpdateError("업데이트 서버에 연결하지 못했어요. 인터넷·사내 방화벽을 확인하세요.") from e
+    m = re.search(r"/releases/tag/([^/?#]+)", final or "")
+    if not m:
+        raise UpdateError("릴리스를 찾지 못했어요 (아직 릴리스가 없어요).")
+    tag = urllib.parse.unquote(m.group(1))
+    return Release(version=tag.lstrip("vV"), url=f"https://github.com/{REPO}/releases/download/{tag}/{ASSET}",
+                   page=f"https://github.com/{REPO}/releases/tag/{tag}")
+
+
+def check(fetch=None, redirect=None) -> Release | None:
+    """새 버전이 있으면 그 릴리스, 없으면 None. API 가 막히면(조회 한도·서버 오류) 릴리스 페이지 주소로 다시 확인한다."""
+    try:
+        rel = latest_release(fetch)
+    except UpdateError as first:
+        try:
+            rel = (redirect or latest_by_redirect)()
+        except UpdateError:
+            raise first from None
     return rel if is_newer(rel.version) else None
 
 
@@ -189,32 +219,75 @@ def can_self_update(folder: Path | None = None) -> bool:
         return False
 
 
-def download(rel: Release, dest: Path, progress=None, opener=None) -> Path:
-    """zip 을 dest 폴더에 받는다. progress(받은 바이트, 전체 바이트)."""
+DOWNLOAD_TRIES = 4
+
+
+def download(rel: Release, dest: Path, progress=None, opener=None, sleep=None) -> Path:
+    """zip 을 dest 폴더에 받는다. progress(받은 바이트, 전체 바이트).
+    중간에 끊기면 받은 데까지 이어서 다시 받는다 (최대 DOWNLOAD_TRIES 번). 크기·해시가 다르면 받은 파일을 버린다."""
+    import hashlib
+    import time
     dest.mkdir(parents=True, exist_ok=True)
     out = dest / ASSET
-    req = urllib.request.Request(rel.url, headers={"User-Agent": "contract-generator-updater"})
-    try:
-        with (opener or urllib.request.urlopen)(req, timeout=60) as r, open(out, "wb") as f:
-            total = int(r.headers.get("Content-Length") or rel.size or 0)
-            got = 0
-            while True:
-                chunk = r.read(256 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-                got += len(chunk)
-                if progress:
-                    progress(got, total)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-        raise UpdateError(f"새 버전을 내려받지 못했어요: {e}") from e
+    out.unlink(missing_ok=True)
+    last: Exception | None = None
+    done = False
+    for attempt in range(DOWNLOAD_TRIES):
+        have = out.stat().st_size if out.exists() else 0
+        headers = {"User-Agent": "contract-generator-updater"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        req = urllib.request.Request(rel.url, headers=headers)
+        try:
+            with (opener or urllib.request.urlopen)(req, timeout=60) as r:
+                if have and getattr(r, "status", 200) != 206:      # 이어받기를 못 하는 응답 → 처음부터
+                    have = 0
+                length = int(r.headers.get("Content-Length") or 0)
+                total = (have + length) if length else int(rel.size or 0)
+                with open(out, "ab" if have else "wb") as f:
+                    got = have
+                    while True:
+                        chunk = r.read(256 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        got += len(chunk)
+                        if progress:
+                            progress(got, total)
+            if total and out.stat().st_size < total:               # 서버가 말한 크기보다 덜 왔다 → 이어받기
+                raise OSError(f"연결이 끊겼어요 ({out.stat().st_size:,}/{total:,}바이트)")
+            done = True
+            break
+        except urllib.error.HTTPError as e:
+            last = e
+            if e.code == 416:                                      # 이어받을 범위가 맞지 않음 → 처음부터
+                out.unlink(missing_ok=True)
+            elif e.code in (401, 403, 404):                        # 다시 해도 같다
+                break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            last = e
+        if attempt + 1 < DOWNLOAD_TRIES:
+            (sleep or time.sleep)(1.5 * (attempt + 1))
+    if not done:
+        out.unlink(missing_ok=True)
+        raise UpdateError(f"새 버전을 내려받지 못했어요 (여러 번 다시 시도했어요): {last}")
     if rel.size and out.stat().st_size != rel.size:
+        out.unlink(missing_ok=True)
         raise UpdateError("내려받은 파일 크기가 맞지 않아요. 다시 시도하세요.")
+    if rel.digest.lower().startswith("sha256:"):
+        h = hashlib.sha256()
+        with open(out, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
+        if h.hexdigest() != rel.digest.split(":", 1)[1].strip().lower():
+            out.unlink(missing_ok=True)
+            raise UpdateError("내려받은 파일이 릴리스의 파일과 달라요 (내려받는 중에 깨졌을 수 있어요). 다시 시도하세요.")
     return out
 
 
 def extract(zip_path: Path, dest: Path, exe_name: str) -> Path:
-    """zip 을 풀고, exe_name 과 _internal 이 함께 든 폴더(새 프로그램 폴더)를 돌려준다."""
+    """zip 을 풀고, exe_name 과 _internal 이 함께 든 폴더(새 프로그램 폴더)를 돌려준다.
+    풀기 전에 zip 안의 파일이 온전한지(CRC) 모두 확인한다 — 깨진 파일로 프로그램을 바꾸지 않게."""
     try:
         with zipfile.ZipFile(zip_path) as z:
             root = dest.resolve()
@@ -223,8 +296,11 @@ def extract(zip_path: Path, dest: Path, exe_name: str) -> Path:
                 # 글 앞부분 비교(startswith)는 'new' 폴더 옆 'new2' 같은 폴더를 막지 못한다 → 경로로 비교
                 if target != root and not target.is_relative_to(root):
                     raise UpdateError("설치 파일에 잘못된 경로가 있어요.")
+            bad = z.testzip()
+            if bad:
+                raise UpdateError(f"내려받은 설치 파일이 깨졌어요 ({bad}). 다시 시도하세요.")
             z.extractall(dest)
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, EOFError, zlib_error()) as e:
         raise UpdateError("내려받은 설치 파일이 깨졌어요. 다시 시도하세요.") from e
     for exe in dest.rglob(exe_name):
         if (exe.parent / "_internal").is_dir():
@@ -232,50 +308,172 @@ def extract(zip_path: Path, dest: Path, exe_name: str) -> Path:
     raise UpdateError("설치 파일 안에서 프로그램을 찾지 못했어요.")
 
 
+def zlib_error():
+    import zlib
+    return zlib.error
+
+
 def _ps(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
+MARKER = "update.ok"        # 새 버전이 켜지면 설정 폴더에 남기는 표식 — 교체 스크립트가 보고 '잘 켜졌다'고 판단한다
+
+
 def script(pid: int, new_dir: Path, target: Path, exe_name: str, work: Path, log: Path | None = None,
-           version: str = "") -> str:
+           version: str = "", marker: Path | None = None, health_wait: int = 120) -> str:
     """프로그램이 끝나기를 기다렸다가 파일을 바꾸고 다시 실행하는 PowerShell 스크립트.
+
+    설치 폴더가 반쯤 바뀐 채 남지 않게 '준비 → 한 번에 바꾸기 → 확인' 순서로 한다.
+      1) 새 파일을 설치 폴더 안에 '이름.new'로 미리 복사하고 원본과 크기를 맞춰 본다 (프로그램이 켜져 있어도 된다).
+      2) 프로그램이 끝나면 '이름' → '이름.old', '이름.new' → '이름' 으로 이름만 바꾼다 (복사가 없어 금방 끝난다).
+         하나라도 안 되면 모두 되돌린다.
+      3) marker 가 있으면 새 버전을 켠 뒤 표식 파일을 기다린다 — health_wait 초 안에 안 생기면 예전 버전으로 되돌린다.
     log: 단계마다 남기는 기록 (설정 폴더에 두면 다음에 켰을 때 실패 까닭을 보여 줄 수 있다)."""
     log = log or (work / "update.log")
     return f"""$ErrorActionPreference = 'Stop'
 $src = {_ps(new_dir)}
 $dst = {_ps(target)}
 $log = {_ps(log)}
-function Log($m) {{ try {{ Add-Content -Path $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 }} catch {{ }} }}
-Log ('시작: ' + {_ps(version)} + ' 설치, 프로그램(PID {int(pid)})이 끝나기를 기다림')
-for ($w = 0; $w -lt 120; $w++) {{
-  if (-not (Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue)) {{ break }}
-  Start-Sleep -Milliseconds 500
+$exe = Join-Path $dst {_ps(exe_name)}
+$marker = {_ps(marker or "")}
+$appPid = {int(pid)}
+function Log($m) {{ try {{ Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 }} catch {{ }} }}
+function Others() {{
+  $found = @()
+  foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {{
+    try {{ if ($p.Id -ne $PID -and $p.Path -and ($p.Path -ieq $exe)) {{ $found += $p }} }} catch {{ }}
+  }}
+  return ,$found
 }}
-if (Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue) {{ Log '60초가 지나도 프로그램이 끝나지 않음 — 그래도 시도' }}
-Start-Sleep -Milliseconds 800
-$int = Join-Path $dst '_internal'
-$old = Join-Path $dst '_internal.old'
-$ok = $false
-for ($i = 0; $i -lt 15 -and -not $ok; $i++) {{
-  try {{
-    if (Test-Path $old) {{ Remove-Item $old -Recurse -Force }}
-    if (Test-Path $int) {{ Rename-Item $int '_internal.old' }}
-    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
-    $ok = $true
-  }} catch {{
-    Log ('[' + $i + '] ' + $_)
-    if ((Test-Path $old) -and -not (Test-Path $int)) {{ try {{ Rename-Item $old '_internal' }} catch {{ Log ('되돌리기 실패: ' + $_) }} }}
-    Start-Sleep -Seconds 1
+function Measure-Item($p) {{
+  if (Test-Path -LiteralPath $p -PathType Container) {{
+    $n = 0; $s = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $p -Recurse -Force -File)) {{ $n++; $s += $f.Length }}
+    return ('' + $n + '/' + $s)
+  }}
+  return ('1/' + (Get-Item -LiteralPath $p -Force).Length)
+}}
+function Remove-New() {{
+  foreach ($n in $names) {{
+    $new = Join-Path $dst ($n + '.new')
+    if (Test-Path -LiteralPath $new) {{ Remove-Item -LiteralPath $new -Recurse -Force -ErrorAction SilentlyContinue }}
   }}
 }}
-if ($ok) {{
-  Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue
-  Log '파일을 바꿨음 — 새 버전으로 다시 실행'
-}} else {{
-  Log '실패: 파일을 바꾸지 못해 예전 버전을 그대로 둠'
+function Restore-Old() {{
+  # '.old' 가 있는 항목은 바꾸던 중이거나 바꾼 것 — 예전 것으로 되돌린다
+  foreach ($n in $names) {{
+    $cur = Join-Path $dst $n; $old = Join-Path $dst ($n + '.old'); $new = Join-Path $dst ($n + '.new')
+    if (Test-Path -LiteralPath $old) {{
+      for ($r = 0; $r -lt 20; $r++) {{
+        try {{
+          if (Test-Path -LiteralPath $cur) {{
+            if (Test-Path -LiteralPath $new) {{ Remove-Item -LiteralPath $new -Recurse -Force }}
+            Rename-Item -LiteralPath $cur -NewName ($n + '.new')
+          }}
+          Rename-Item -LiteralPath $old -NewName $n
+          break
+        }} catch {{ Log ('되돌리기 [' + $r + '] ' + $n + ': ' + $_); Start-Sleep -Milliseconds 500 }}
+      }}
+    }}
+    elseif ((Test-Path -LiteralPath $cur) -and -not (Test-Path -LiteralPath $new)) {{
+      # 예전에 없던 새 항목을 이미 넣은 경우 — 다시 '.new' 로 돌려 둔다
+      try {{ Rename-Item -LiteralPath $cur -NewName ($n + '.new') }} catch {{ Log ('되돌리기 ' + $n + ': ' + $_) }}
+    }}
+  }}
 }}
-try {{ Start-Process -FilePath (Join-Path $dst {_ps(exe_name)}) -WorkingDirectory $dst }} catch {{ Log ('다시 실행하지 못함: ' + $_) }}
-if ($ok) {{ Start-Sleep -Seconds 2; Remove-Item {_ps(work)} -Recurse -Force -ErrorAction SilentlyContinue }}
+function Start-App() {{
+  try {{ return (Start-Process -FilePath $exe -WorkingDirectory $dst -PassThru) }} catch {{ Log ('다시 실행하지 못함: ' + $_); return $null }}
+}}
+
+Log ('시작: ' + {_ps(version)} + ' 설치, 프로그램(PID ' + $appPid + ')')
+$names = @(Get-ChildItem -LiteralPath $src -Force | ForEach-Object {{ $_.Name }})
+
+# 1) 준비: 새 파일을 '이름.new' 로 미리 복사하고 크기를 맞춰 본다
+$staged = $false
+for ($i = 0; $i -lt 5 -and -not $staged; $i++) {{
+  try {{
+    foreach ($n in $names) {{
+      $new = Join-Path $dst ($n + '.new'); $old = Join-Path $dst ($n + '.old')
+      if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Recurse -Force }}   # 지난 업데이트가 남긴 것 — 되돌릴 때 섞이지 않게
+      if (Test-Path -LiteralPath $new) {{ Remove-Item -LiteralPath $new -Recurse -Force }}
+      Copy-Item -LiteralPath (Join-Path $src $n) -Destination $new -Recurse -Force
+      if ((Measure-Item (Join-Path $src $n)) -ne (Measure-Item $new)) {{ throw ($n + ': 복사한 파일이 원본과 달라요') }}
+    }}
+    $staged = $true
+  }} catch {{
+    Log ('준비 [' + $i + '] ' + $_)
+    Start-Sleep -Seconds 2
+  }}
+}}
+
+# 프로그램이 끝나기를 기다린다 (60초). 그래도 안 끝나면 끝낸다 — 사용자가 설치를 눌렀고, 창은 이미 닫혔다
+for ($w = 0; $w -lt 120; $w++) {{
+  if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{ break }}
+  Start-Sleep -Milliseconds 500
+}}
+if (Get-Process -Id $appPid -ErrorAction SilentlyContinue) {{
+  Log '60초가 지나도 프로그램이 끝나지 않아 끝냄'
+  try {{ Stop-Process -Id $appPid -Force }} catch {{ Log ('끝내지 못함: ' + $_) }}
+}}
+for ($w = 0; $w -lt 20 -and (Others).Count -gt 0; $w++) {{ Start-Sleep -Milliseconds 500 }}
+if ((Others).Count -gt 0) {{ Log '프로그램이 다른 창에서도 켜져 있음 — 켜져 있으면 파일을 바꿀 수 없어요' }}
+Start-Sleep -Milliseconds 500
+
+# 2) 바꾸기: 이름만 바꾼다. 하나라도 안 되면 모두 되돌리고 다시
+$ok = $false
+if ($staged) {{
+  for ($i = 0; $i -lt 30 -and -not $ok; $i++) {{
+    try {{
+      foreach ($n in $names) {{
+        $cur = Join-Path $dst $n; $old = Join-Path $dst ($n + '.old'); $new = Join-Path $dst ($n + '.new')
+        if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Recurse -Force }}
+        if (Test-Path -LiteralPath $cur) {{ Rename-Item -LiteralPath $cur -NewName ($n + '.old') }}
+        Rename-Item -LiteralPath $new -NewName $n
+      }}
+      $ok = $true
+    }} catch {{
+      Log ('[' + $i + '] ' + $_)
+      Restore-Old
+      Start-Sleep -Seconds 1
+    }}
+  }}
+}}
+if (-not $ok) {{
+  Remove-New
+  if ((Others).Count -gt 0) {{ Log '실패: 프로그램이 다른 창에서도 켜져 있어 파일을 바꾸지 못함 — 창을 모두 닫고 다시 업데이트하세요' }}
+  else {{ Log '실패: 파일을 바꾸지 못해 예전 버전을 그대로 둠' }}
+  [void](Start-App)
+  exit 0
+}}
+
+# 3) 새 버전을 켜고, 잘 켜졌는지 확인한다
+if ($marker) {{ Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue }}
+$app = Start-App
+if ($marker) {{
+  $good = $false
+  for ($h = 0; $h -lt {int(health_wait) * 2}; $h++) {{
+    if (Test-Path -LiteralPath $marker) {{ $good = $true; break }}
+    Start-Sleep -Milliseconds 500
+  }}
+  if (-not $good) {{
+    Log '실패: 새 버전이 켜지지 않아 예전 버전으로 되돌림'
+    try {{ if ($app -and -not $app.HasExited) {{ Stop-Process -Id $app.Id -Force }} }} catch {{ }}
+    foreach ($p in (Others)) {{ try {{ Stop-Process -Id $p.Id -Force }} catch {{ }} }}
+    Start-Sleep -Seconds 1
+    Restore-Old
+    Remove-New
+    [void](Start-App)
+    exit 0
+  }}
+}}
+foreach ($n in $names) {{
+  $old = Join-Path $dst ($n + '.old')
+  if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue }}
+}}
+Log '파일을 바꿨음 — 새 버전으로 다시 실행'
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath {_ps(work)} -Recurse -Force -ErrorAction SilentlyContinue
 """
 
 
@@ -287,12 +485,16 @@ def prepare(rel: Release, progress=None, opener=None, work: Path | None = None, 
         raise UpdateError("소스로 실행 중이라 자동 설치를 할 수 없어요.")
     exe_name = Path(sys.executable).name
     work = work or Path(tempfile.mkdtemp(prefix="contract-update-"))
-    if stage:
-        stage("download")
-    z = download(rel, work, progress, opener)
-    if stage:
-        stage("extract")
-    new_dir = extract(z, work / "new", exe_name)
+    try:
+        if stage:
+            stage("download")
+        z = download(rel, work, progress, opener)
+        if stage:
+            stage("extract")
+        new_dir = extract(z, work / "new", exe_name)
+    except Exception:
+        cleanup(work)                                  # 실패하면 받은 파일을 남기지 않는다
+        raise
     return work, new_dir
 
 
@@ -304,14 +506,15 @@ CREATE_NO_WINDOW = 0x08000000
 
 
 def launch(work: Path, new_dir: Path, log: Path | None = None, version: str = "", popen=None,
-           target: Path | None = None, exe_name: str | None = None, pid: int | None = None) -> Path:
+           target: Path | None = None, exe_name: str | None = None, pid: int | None = None,
+           marker: Path | None = None, health_wait: int = 120) -> Path:
     """교체 스크립트를 띄운다. 부른 뒤에는 프로그램을 바로 끝내야 한다. 스크립트 경로를 돌려준다.
     프로그램이 끝날 때 함께 끝나지 않도록 부모의 작업(Job)에서 떼어 내고(되면), 입출력은 비워 둔다
     (창만 있는 exe 에는 콘솔 입출력이 없어 그대로 물려주면 실패할 수 있다)."""
     target = target or install_dir()
     exe_name = exe_name or Path(sys.executable).name
     ps1 = work / "update.ps1"
-    ps1.write_text(script(pid or os.getpid(), new_dir, target, exe_name, work, log, version),
+    ps1.write_text(script(pid or os.getpid(), new_dir, target, exe_name, work, log, version, marker, health_wait),
                    encoding="utf-8-sig")                                   # BOM: 한글 경로
     cmd = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
            "-File", str(ps1)]
@@ -329,6 +532,44 @@ def launch(work: Path, new_dir: Path, log: Path | None = None, version: str = ""
     finally:
         out.close()                                    # 자식은 자기 핸들을 따로 가진다
     return ps1
+
+
+def exit_soon(seconds: float = 5.0, exit_=None) -> None:
+    """교체 스크립트를 띄운 뒤: 정해진 시간 안에 프로그램이 끝나지 않으면(조회 중인 작업 등으로) 강제로 끝낸다.
+    프로그램이 끝나야 스크립트가 파일을 바꿀 수 있다."""
+    import threading
+    t = threading.Timer(seconds, exit_ or (lambda: os._exit(0)))
+    t.daemon = True
+    t.start()
+
+
+def mark_started(lib, current: str = __version__) -> None:
+    """프로그램이 켜졌다는 표식을 설정 폴더에 남긴다 — 교체 스크립트가 보고 새 버전이 잘 켜졌는지 판단한다."""
+    try:
+        (Path(lib.home) / MARKER).write_text(current, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clean_leftovers(folder: Path | None = None, temp: Path | None = None, max_age: float = 86400.0) -> int:
+    """지난 업데이트가 남긴 것 치우기: 설치 폴더의 '이름.old'·'이름.new', 하루 넘은 임시 작업 폴더. 치운 개수."""
+    import time
+    n = 0
+    folder = folder or install_dir()
+    if folder is not None:
+        for p in list(folder.glob("*.old")) + list(folder.glob("*.new")):
+            if (folder / p.name[:-4]).exists():        # 짝(지금 쓰는 것)이 있을 때만 — 바꾸던 중이면 건드리지 않는다
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+                n += 1
+    temp = temp or Path(tempfile.gettempdir())
+    try:
+        old = [p for p in temp.glob("contract-update-*") if p.is_dir() and time.time() - p.stat().st_mtime > max_age]
+    except OSError:
+        old = []
+    for p in old:
+        shutil.rmtree(p, ignore_errors=True)
+        n += 1
+    return n
 
 
 def last_log_lines(log: Path, n: int = 8) -> str:
@@ -349,7 +590,8 @@ def check_pending(lib, current: str = __version__) -> str:
     tail = last_log_lines(Path(lib.home) / "update.log")
     return (f"새 버전 {want} 을(를) 설치하지 못하고 {current} 그대로예요.\n\n"
             + (f"설치 기록:\n{tail}\n\n" if tail else "설치 스크립트가 실행되지 않았어요 (보안 프로그램이 막았을 수 있어요).\n\n")
-            + "프로그램 폴더를 바탕화면·문서 폴더처럼 쓸 수 있는 곳에 두고 다시 시도하거나, 릴리스 페이지에서 직접 받으세요.")
+            + "예전 버전은 그대로라 계속 쓸 수 있어요. 프로그램 창을 모두 닫고 다시 업데이트하거나, "
+              "프로그램 폴더를 바탕화면·문서 폴더처럼 쓸 수 있는 곳에 두고 다시 시도하세요. 릴리스 페이지에서 직접 받을 수도 있어요.")
 
 
 def cleanup(work: Path) -> None:

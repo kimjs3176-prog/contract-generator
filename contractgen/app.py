@@ -25,7 +25,10 @@ def run(argv=None) -> int:
     app._focus_filter = KeyboardFocusOnly(app)
     app.installEventFilter(app._focus_filter)
     app.setWindowIcon(app_icon())
-    dlg = ContractDialog(Library())
+    lib = Library()
+    dlg = ContractDialog(lib)
     dlg.setWindowTitle(f"{APP_NAME} {__version__}")
     dlg.showMaximized()                     # 처음부터 크게 — 입력칸을 한 화면에서
+    from .updater import mark_started
+    mark_started(lib)                       # 업데이트 직후라면 교체 스크립트가 이 표식을 보고 '잘 켜졌다'고 판단한다
     return app.exec()

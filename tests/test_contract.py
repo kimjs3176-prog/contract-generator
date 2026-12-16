@@ -647,8 +647,10 @@ def test_updater_release_check_and_extract(tmp_path):
 
     target = Path("C:/Program Files/O'Brien 앱")                     # 작은따옴표는 '' 로 (경로 꼴은 운영체제 따라)
     ps = updater.script(4321, new_dir, target, "앱.exe", tmp_path)
-    assert "Get-Process -Id 4321" in ps and "'" + str(target).replace("'", "''") + "'" in ps
-    assert "_internal.old" in ps and "Start-Process" in ps
+    assert "$appPid = 4321" in ps and "'" + str(target).replace("'", "''") + "'" in ps
+    assert ".old" in ps and ".new" in ps and "Restore-Old" in ps and "Start-Process" in ps
+    assert "$marker = ''" in ps                                       # 표식을 안 주면 켜짐 확인은 건너뛴다
+    assert str(tmp_path / "ok") in updater.script(1, new_dir, target, "앱.exe", tmp_path, marker=tmp_path / "ok")
     assert updater.install_dir() is None and not updater.can_self_update()     # 소스로 실행 중
 
 

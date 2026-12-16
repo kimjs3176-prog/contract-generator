@@ -284,6 +284,9 @@ class ContractDialog(QDialog):
         import sys as _sys
         if getattr(_sys, "frozen", False) and cfg.get("auto_update_check", True):   # exe 로 켰을 때만, 조금 뒤에
             QTimer.singleShot(1500, lambda: self._check_update(quiet=True))
+        if getattr(_sys, "frozen", False):               # 지난 업데이트가 남긴 파일은 한참 뒤에 치운다 (교체 확인이 끝난 뒤)
+            from .updater import clean_leftovers
+            QTimer.singleShot(180_000, lambda: clean_leftovers())
         outer.addLayout(head)
 
         # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
@@ -789,7 +792,8 @@ class ContractDialog(QDialog):
             try:
                 log.unlink(missing_ok=True)            # 이번 설치 기록만 남게
                 self.lib.set_config(pending_update=rel.version)   # 다음에 켰을 때 실제로 깔렸는지 확인
-                updater.launch(work, new_dir, log=log, version=rel.version)
+                # 새 버전이 켜지면 남기는 표식 — 스크립트가 기다렸다가, 안 생기면 예전 버전으로 되돌린다
+                updater.launch(work, new_dir, log=log, version=rel.version, marker=Path(self.lib.home) / updater.MARKER)
             except OSError as e:
                 self.lib.set_config(pending_update="")
                 updater.cleanup(work)
@@ -798,6 +802,7 @@ class ContractDialog(QDialog):
             dlg.show_stage(state)
             # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
             QTimer.singleShot(700, QApplication.instance().quit)
+            updater.exit_soon(6)                     # 조회 중인 작업 등으로 안 끝나면 강제로 — 끝나야 파일을 바꾼다
 
         def fail(msg):
             finish_failed(msg + f"\n\n릴리스 페이지에서 직접 받을 수도 있어요: {rel.page}")
