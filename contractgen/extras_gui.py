@@ -91,8 +91,15 @@ class LedgerDialog(QDialog):
         self.summary = label("", "faint", wrap=True)
         lay.addWidget(self.summary)
         row = QHBoxLayout()
-        for text, fn in (("파일 열기", self._open), ("선택한 줄 지우기", self._remove)):
+        self.picked = None                              # (기록, 갱신인지) — 닫힌 뒤 '한 건 만들기'에 불러온다
+        for text, fn, tip in (
+                ("파일 열기", self._open, "만들어 둔 계약서 파일을 열어요 (줄을 두 번 눌러도 돼요)"),
+                ("불러오기", lambda: self._pick(False), "이 계약의 내용을 '한 건 만들기'에 그대로 불러와요 — 고쳐서 다시 만들 때"),
+                ("갱신 계약 만들기", lambda: self._pick(True),
+                 "같은 내용에 실시 시작일만 이 계약이 끝난 다음 날로 바꿔 '한 건 만들기'에 불러와요"),
+                ("선택한 줄 지우기", self._remove, "")):
             b = QPushButton(text)
+            b.setToolTip(tip)
             b.clicked.connect(fn)
             row.addWidget(b)
         row.addStretch(1)
@@ -164,6 +171,14 @@ class LedgerDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(f))
         else:
             QMessageBox.information(self, "파일이 없어요", f"파일을 찾지 못했어요 (옮겼거나 지웠을 수 있어요).\n\n{f or '(파일 위치 기록 없음)'}")
+
+    def _pick(self, renew: bool):
+        sel = self._selected()
+        if not sel:
+            QMessageBox.information(self, "계약 대장", "먼저 목록에서 계약을 고르세요.")
+            return
+        self.picked = (sel[0], renew)
+        self.accept()
 
     def _remove(self):
         sel = self._selected()

@@ -261,3 +261,48 @@ def test_ledger_and_laws_dialogs(win, monkeypatch):
     from urllib.parse import unquote
     assert [unquote(u).split("법령/")[1] for u in opened] == \
         ["국가공무원등직무발명의처분ㆍ관리및보상등에관한규정", "국가공무원등직무발명의처분ㆍ관리및보상등에관한규정/제11조", "국유재산법"]
+
+
+def test_ledger_load_and_renew(tmp_path):
+    """대장 기록에서 입력을 되살린다 — 갱신은 앞 계약이 끝난 다음 날부터, 계약일은 비운다."""
+    lib = Library(tmp_path)
+    src = _data(contract_date=dt.date(2026, 1, 2), special="특약 한 줄", ceo_title="대표")
+    src.patents[0].application_date = dt.date(2020, 9, 24)
+    rec = ledger.add(lib, src, "a.hwpx", "서식")
+    [rec] = ledger.load(lib)                                         # 파일에 적혔다 읽힌 것으로
+    assert ledger.has_input(rec) and ledger.to_input(rec) == src
+    again = ledger.renewal(rec)
+    assert again.start == dt.date(2029, 1, 1) and again.contract_date is None and again.years == 3
+    assert again.products == src.products and again.patents == src.patents and again.special == "특약 한 줄"
+    old = {k: v for k, v in rec.items() if k != "input"}             # 1.7.1 까지의 기록 — 대장에 있는 것만
+    got = ledger.to_input(old)
+    assert not ledger.has_input(old) and got.company == "예시(주)" and got.products == [] and got.address == ""
+    assert got.patents[0].application_number == "10-2020-0123456" and got.patents[0].register_number == "10-2345678"
+    assert ledger.renewal(old).start == dt.date(2029, 1, 1)
+    assert ledger.to_input({"input": {"years": "x", "products": [{"quantity": None}, "bad"], "start": "어제"}}).years == 1
+
+
+def test_ledger_pick_loads_into_single(win, monkeypatch):
+    import contractgen.contract_gui as cg
+    import contractgen.extras_gui as eg
+    said = []
+    for mod in (cg, eg):
+        monkeypatch.setattr(mod.QMessageBox, "information", staticmethod(lambda *a, **k: said.append(a[2])))
+        monkeypatch.setattr(mod.QMessageBox, "question", staticmethod(lambda *a, **k: mod.QMessageBox.Yes))
+    rec = ledger.add(win.lib, _data(), "a.hwpx", "")
+    dlg = eg.LedgerDialog(win.lib, win)
+    dlg._pick(True)                                                  # 고르지 않으면 알리기만
+    assert dlg.picked is None and said
+    dlg.table.selectRow(0)
+    dlg._pick(True)
+    assert dlg.picked == (ledger.load(win.lib)[0], True)
+    said.clear()
+    assert win.load_from_ledger(*dlg.picked)
+    got = win._input()
+    assert got.company == "예시(주)" and got.address == "서울" and got.start == dt.date(2029, 1, 1) and got.years == 3
+    assert got.products[0].name == "제품" and got.products[0].quantity == 1000 and got.patents[0].title == "발명"
+    assert len(said) == 1 and "다음 날" in said[0]
+    assert win.load_from_ledger(rec) and win._input().start == dt.date(2026, 1, 1)       # 그대로 불러오기
+    said.clear()
+    assert win.load_from_ledger({k: v for k, v in rec.items() if k != "input"})
+    assert "예전 버전" in said[0] and win._input().company == "예시(주)"
