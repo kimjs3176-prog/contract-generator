@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contract import ContractInput, PatentRow, Product, fill_contract, parse_percent, to_number
+from .contract import DEAD_STATUS, ContractInput, PatentRow, Product, date_text, fill_contract, parse_percent, to_number
 from .xlsx import date_value, read_sheets, write_xlsx
 
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
@@ -43,6 +43,38 @@ def template_xlsx(template_names: list[str] | None = None) -> bytes:
     """빈 엑셀 양식 (예시 한 줄 + 작성 방법 + 등록한 서식 이름)."""
     guide = GUIDE + ([[""], ["등록한 서식 이름"]] + [[n] for n in template_names] if template_names else [])
     return write_xlsx({"계약": [COLUMNS, EXAMPLE], "작성 방법": guide}, {"계약": WIDTHS, "작성 방법": [110]})
+
+
+def rows_from_inputs(entries) -> list[list]:
+    """[(계약번호, 서식, ContractInput)] → '계약' 시트 행들 (머리행 포함). parse_rows 의 반대 —
+    계약 정보는 첫 줄에, 특허·제품이 여럿이면 줄을 늘려 적는다."""
+    out = [list(COLUMNS)]
+    for key, template, d in entries:
+        n = max(1, len(d.patents), len(d.products))
+        for i in range(n):
+            row = {c: "" for c in COLUMNS}
+            row["계약번호"] = key
+            if i == 0:
+                row.update({"서식": template or "", "상호": d.company, "대표자": d.ceo, "대표자 직함": d.ceo_title,
+                            "사업자등록번호": d.bizno, "주소": d.address,
+                            "실시 시작일": date_text(d.start) if d.start else "", "실시기간(년)": d.years,
+                            "계약일": date_text(d.contract_date) if d.contract_date else "", "특약사항": d.special or ""})
+            if i < len(d.patents):
+                p = d.patents[i]
+                row.update({"출원번호": p.application_number, "등록번호": p.register_number, "발명의 명칭": p.title,
+                            "권리자": p.holder})
+            if i < len(d.products):
+                p = d.products[i]
+                row.update({"실시제품명": p.name, "총판매예정수량": p.quantity or "", "단위": p.unit,
+                            "제품판매단가(원)": p.price or "", "점유율(%)": p.share or "", "기본율(%)": p.base_rate or "",
+                            "국가지분율(%)": p.gov_share or ""})
+            out.append([row[c] for c in COLUMNS])
+    return out
+
+
+def contracts_xlsx(entries) -> bytes:
+    """계약 여러 건을 엑셀 일괄 양식으로 (갱신용 — 고쳐서 [엑셀 일괄 만들기]에서 다시 읽는다)."""
+    return write_xlsx({"계약": rows_from_inputs(entries), "작성 방법": GUIDE}, {"계약": WIDTHS, "작성 방법": [110]})
 
 
 @dataclass
@@ -208,7 +240,8 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 p.title = p.title or found.title
                 p.holder = p.holder or ", ".join(found.applicants)
                 p.application_date = p.application_date or getattr(found, "application_date", None)
-                if found.status and found.status != "등록" and p.register_number == "":
+                p.status = found.status or p.status
+                if found.status and found.status != "등록" and p.register_number == "" and found.status not in DEAD_STATUS:
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
                 item.notes.append(f"특허 조회 실패({p.application_number or p.register_number}): {e}")
@@ -433,7 +466,7 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
     except Exception as e:  # noqa: BLE001
         it.notes.append(f"만들지 못했습니다: {e}")
         return
-    it.notes += missing + verify(data) + [n for n in it.data.term_notes() if n not in it.notes]
+    it.notes += missing + verify(data) + [n for n in it.data.check_notes() if n not in it.notes]
     f = out_dir / f"{_safe(it.key)}_{_safe(it.data.company)}_통상실시권_실시계약서.hwpx"
     try:
         f = _write_unique(f, data, paired_pdf=pdf)

@@ -111,6 +111,11 @@ class Product:
         return int((v / 1_000_000).to_integral_value(ROUND_FLOOR))
 
 
+# 권리가 살아 있지 않은 KIPRIS 등록상태 → 까닭 ('등록'·'공개'는 계약할 수 있다 — 공개는 출원 중)
+DEAD_STATUS = {"소멸": "권리가 이미 끝났어요(존속기간 만료·등록료 미납 등).", "거절": "등록이 거절된 출원이에요.",
+               "취하": "취하된 출원이에요.", "포기": "포기된 출원·권리예요.", "무효": "무효가 된 권리예요."}
+
+
 def add_years(d: _dt.date, years: int) -> _dt.date:
     try:
         return d.replace(year=d.year + years)
@@ -125,6 +130,7 @@ class PatentRow:
     title: str = ""
     holder: str = ""                 # 권리자·출원인 (예: 대한민국(농림축산검역본부장)) — 서식 자동 선택에 쓴다
     application_date: _dt.date | None = None   # 출원일 (조회하면 채워짐) — 존속기간 확인에 쓴다
+    status: str = ""                 # KIPRIS 등록상태 (등록·공개·소멸·거절·취하·포기·무효) — 조회했을 때만
 
     def number_text(self) -> str:
         if self.register_number:
@@ -191,6 +197,19 @@ class ContractInput:
                 why = f"늦어도 {exp.year}년 (출원 연도 {exp.year - years}년 + {years}년)"
             out.append(f"{no}: 실시기간이 {date_text(end)}까지인데 {kind} 존속기간은 {why}에 끝나요. 실시기간을 확인하세요.")
         return out
+
+    def status_notes(self) -> list[str]:
+        """조회한 등록상태가 소멸·거절·취하·포기·무효이면 알려 줄 글 (권리가 살아 있지 않을 수 있다)."""
+        out = []
+        for p in self.patents:
+            if (p.status or "").strip() in DEAD_STATUS:
+                out.append(f"{p.application_number or p.register_number}: KIPRIS 등록상태가 '{p.status.strip()}'이에요 — "
+                           f"{DEAD_STATUS[p.status.strip()]} 계약할 수 있는 특허인지 확인하세요.")
+        return out
+
+    def check_notes(self) -> list[str]:
+        """만들기 전에 확인할 점 — 권리 상태와 존속기간."""
+        return self.status_notes() + self.term_notes()
 
     def problems(self) -> list[str]:
         """채우기 전에 사람이 고쳐야 할 입력."""
