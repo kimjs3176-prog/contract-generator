@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QChe
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import ContractInput, PatentRow, Product, fill_contract, parse_percent, to_number, won
+from .contract import ContractInput, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
 from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -27,7 +27,7 @@ from .verify import verify
 PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가(원)", "점유율%", "기본율%", "국가지분%", "예정 실시료"]
 PRODUCT_TIPS = ["실시제품명", "총판매예정수량", "수량 단위 (개·병·kg …)", "제품판매단가 (원/단위)", "점유율 (%)", "기본율 (%)",
                 "국가지분율 (%)", "예정 실시료 = 수량 × 단가 × 점유율 × 기본율 × 국가지분율 (자동 계산)"]
-PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭", "권리자"]
+PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭", "권리자", "출원일"]
 TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
 
 
@@ -249,7 +249,14 @@ class ContractDialog(QDialog):
         trow.addWidget(self.version_label, 0, Qt.AlignBottom)
         trow.addStretch(1)
         htxt.addLayout(trow)
-        htxt.addWidget(label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub"))
+        self.head_sub = label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub")
+        htxt.addWidget(self.head_sub)
+        # 실시기간이 곧 끝나는 계약 알림 (계약 대장에서) — 있을 때만 안내 글 자리에 보인다 (세로 공간을 더 쓰지 않게)
+        self.expiry_banner = label("", "sub")
+        self.expiry_banner.setStyleSheet("background: #FFF4E5; color: #A85100; border-radius: 8px; padding: 1px 8px;")
+        self.expiry_banner.linkActivated.connect(lambda _: self._open_ledger(only_expiring=True))
+        self.expiry_banner.hide()
+        htxt.addWidget(self.expiry_banner, 0, Qt.AlignLeft)
         head.addLayout(htxt, 1)
         keys = QPushButton("인증키 설정…")
         keys.setToolTip("KIPRIS Plus·공공데이터포털 인증키 확인·바꾸기")
@@ -257,6 +264,14 @@ class ContractDialog(QDialog):
         self.update_btn = QPushButton("업데이트 확인")
         self.update_btn.setToolTip("새 버전이 있는지 확인하고, 있으면 프로그램 안에서 바로 설치해요")
         self.update_btn.clicked.connect(lambda: self._check_update(quiet=False))
+        self.ledger_btn = QPushButton("계약 대장…")
+        self.ledger_btn.setToolTip("만든 계약 목록 — 실시기간이 곧 끝나는 계약을 보고, 엑셀로 내보내요")
+        self.ledger_btn.clicked.connect(lambda: self._open_ledger())
+        laws_btn = QPushButton("법령 바로가기…")
+        laws_btn.setToolTip("특허법·국가공무원 직무발명 규정 등 관련 법령의 현행 본문을 국가법령정보센터에서 열어요")
+        laws_btn.clicked.connect(self._open_laws)
+        head.addWidget(self.ledger_btn, 0, Qt.AlignTop)
+        head.addWidget(laws_btn, 0, Qt.AlignTop)
         head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
         self._new_release = None
@@ -318,6 +333,9 @@ class ContractDialog(QDialog):
         single_lay.setSpacing(8)
         self.tabs.addTab(single, "한 건 만들기")
         self.tabs.addTab(self._build_batch(), "엑셀로 여러 건 만들기")
+        from .extras_gui import PatentSearchTab
+        self.search_tab = PatentSearchTab(self)
+        self.tabs.addTab(self.search_tab, "특허 검색")
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.NoFrame)
@@ -415,11 +433,16 @@ class ContractDialog(QDialog):
         self.pat_reset.clicked.connect(self._reset_patents)
         prow.addWidget(self.pat_reset)
         l2.addLayout(prow)
-        self.patents = self._table(PATENT_COLS, [140, 110, 280])
+        self.patents = self._table(PATENT_COLS, [140, 110, 260, 150])
+        ph = self.patents.horizontalHeader()             # 권리자 칸이 남는 폭을 받고, 출원일은 글 폭만큼
+        ph.setSectionResizeMode(3, QHeaderView.Stretch)
+        ph.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.patents.horizontalHeaderItem(4).setToolTip("출원일 (조회하면 채워져요, 예: 2020-09-24). 실시기간이 특허 존속기간"
+                                                         "(출원일 + 20년)을 넘는지 확인하는 데 써요. 비워 두면 출원번호의 연도로 봐요.")
         self.patents.horizontalHeaderItem(3).setToolTip("특허권자·출원인 (조회하면 채워져요). 서식 자동 선택에 써요 — "
                                                          "예) 대한민국(농림축산검역본부장) → 검역본부 서식")
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
-        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", ""])))
+        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", "", ""])))
         self.pat_status = label("", "faint", wrap=True)
         l2.addWidget(self.pat_status)
         left.addWidget(c2, 1)
@@ -500,15 +523,55 @@ class ContractDialog(QDialog):
         btns.addWidget(self.reset_all_btn)
         self.pdf = self._pdf_box(cfg)
         btns.addWidget(self.pdf)
+        self.preview_btn = QPushButton("미리보기")
+        self.preview_btn.setToolTip("만들기 전에 계약서에 들어갈 값과 확인할 점(못 채우는 자리·존속기간 등)을 한 화면으로 봐요")
+        self.preview_btn.clicked.connect(self._preview)
+        btns.addWidget(self.preview_btn)
         make = QPushButton("이 계약서 만들기")
         make.setObjectName("primary")
-        make.clicked.connect(self._make)
+        make.clicked.connect(lambda: self._make())
         btns.addWidget(make)
         self.make_btn = make
         single_lay.addWidget(bar)
         self._refresh_templates()
         self._apply_key_state()
         self._recalc()
+        self._refresh_expiry()
+
+    # ---------------------------------------------------------------- 계약 대장·법령
+    def _refresh_expiry(self):
+        """실시기간이 곧 끝나는 계약이 있으면 위쪽에 알림 줄을 보인다."""
+        from . import ledger
+        months = int(self.lib.config().get("ledger_months", 3) or 3)
+        soon = ledger.expiring(ledger.load(self.lib), months)
+        self.head_sub.setVisible(not soon)
+        if not soon:
+            self.expiry_banner.hide()
+            return
+        first = soon[0]
+        from .extras_gui import _iso_text
+        more = f" 외 {len(soon) - 1}건" if len(soon) > 1 else ""
+        self.expiry_banner.setText(
+            f"실시기간이 {months}개월 안에 끝나는 계약이 {len(soon)}건 있어요 — {first.get('company', '')} "
+            f"({_iso_text(first.get('end', ''))}까지){more} · <a href='ledger'>계약 대장에서 보기</a>")
+        self.expiry_banner.show()
+
+    def _open_ledger(self, only_expiring: bool = False):
+        from .extras_gui import LedgerDialog
+        LedgerDialog(self.lib, self, only_expiring=only_expiring).exec()
+        self._refresh_expiry()
+
+    def _open_laws(self):
+        from .extras_gui import LawsDialog
+        LawsDialog(self).exec()
+
+    def _record_contract(self, data, file: str, template: str, key: str = ""):
+        """만든 계약을 계약 대장에 적는다 (못 적어도 계약서 만들기는 그대로)."""
+        from . import ledger
+        try:
+            ledger.add(self.lib, data, file, template, key)
+        except OSError:
+            pass
 
     def _pdf_box(self, cfg) -> QCheckBox:
         """'PDF로도 저장' — 이 PC의 한글로 만든다. 한글이 없으면 꺼 둔다."""
@@ -607,6 +670,8 @@ class ContractDialog(QDialog):
                                      else "인증키가 없어 엑셀에 적은 값만 써요. 빈 칸은 '확인할 점'으로 알려 드려요.")
         if hasattr(self, "batch_table"):
             self._show_batch()
+        if hasattr(self, "search_tab"):
+            self.search_tab.apply_key_state()
 
     # ---------------------------------------------------------------- 업데이트
     def _check_update(self, quiet: bool):
@@ -1007,6 +1072,8 @@ class ContractDialog(QDialog):
         self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.batch_table.setWordWrap(False)              # 긴 글은 … 로 줄이고 툴팁에 전체
+        self.batch_table.setToolTip("줄을 두 번 누르면 그 계약을 '한 건 만들기'로 불러와 고쳐서 만들 수 있어요")
+        self.batch_table.doubleClicked.connect(lambda ix: self._batch_to_single(ix.row()))
         bh = self.batch_table.horizontalHeader()
         for i in (0, 1, 4, 5, 6):
             bh.setSectionResizeMode(i, QHeaderView.ResizeToContents)
@@ -1117,6 +1184,7 @@ class ContractDialog(QDialog):
         if not it.output:
             notes += [p for p in it.data.problems() if p not in notes and
                       ("출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked())]
+            notes += [n for n in it.data.term_notes() if n not in notes]
         return notes
 
     def _show_batch(self):
@@ -1235,6 +1303,11 @@ class ContractDialog(QDialog):
         def done(report):
             self._batch_ran = True
             self._fill_partner_completer()
+            for it in items:                             # 만든 계약은 계약 대장에
+                if it.ok:
+                    self._record_contract(it.data, str(Path(out) / it.output.split(", ")[0]),
+                                          it.used_template or it.template or default, it.key)
+            self._refresh_expiry()
             finish_ui()
             self.batch_open.show()
             self._show_batch()
@@ -1324,7 +1397,9 @@ class ContractDialog(QDialog):
         return out
 
     def _input(self) -> ContractInput:
-        pats = [PatentRow(*(self._cell(self.patents, r, c) for c in range(4)))
+        from .xlsx import date_value
+        pats = [PatentRow(*(self._cell(self.patents, r, c) for c in range(4)),
+                          application_date=date_value(self._cell(self.patents, r, 4)))
                 for r in range(self.patents.rowCount()) if any(self._cell(self.patents, r, c) for c in range(3))]
         d = self.start.date()
         cd = self.cdate.date()
@@ -1357,7 +1432,12 @@ class ContractDialog(QDialog):
             self.total.setText(f"총예정실시료: {won(data.total_royalty)}" if data.total_royalty else
                                "총예정실시료: 제품의 수량·단가·점유율을 넣으면 계산돼요")
         if data.end:
-            self.period.setText(f"→ {data.end.year}. {data.end.month}. {data.end.day}.까지")
+            text = f"→ {data.end.year}. {data.end.month}. {data.end.day}.까지"
+            over = data.term_notes()
+            if over:                                   # 실시기간이 특허 존속기간을 넘는다
+                text += "  <span style='color:#A85100'>⚠ 특허 존속기간을 넘어요</span>"
+            self.period.setText(text)
+            self.period.setToolTip("\n".join(over))
 
     # ---------------------------------------------------------------- 조회
     def _run(self, fn, done, btn, on_fail=None):
@@ -1688,6 +1768,74 @@ class ContractDialog(QDialog):
             QMessageBox.warning(self, "진위확인을 하지 못했어요", msg)
         self._run(lambda: validate_business(*args), done, self.verify_btn, fail)
 
+    @staticmethod
+    def _patent_cells(p) -> list[str]:
+        """조회한 특허(lookup.Patent) → 계약 특허 표 한 줄."""
+        d = getattr(p, "application_date", None)
+        return [p.application_number, p.register_number, p.title, ", ".join(p.applicants), d.isoformat() if d else ""]
+
+    def add_patents(self, items) -> tuple[int, int]:
+        """특허 검색에서 고른 특허를 계약 특허 표에 넣는다 → (넣은 수, 이미 있어 건너뛴 수)."""
+        from .lookup import digits
+        added = skipped = 0
+        for p in items:
+            have = self._patent_numbers()
+            if digits(p.application_number) in have or (p.register_number and digits(p.register_number) in have):
+                skipped += 1
+                continue
+            for r in range(self.patents.rowCount() - 1, -1, -1):       # 빈 줄은 치운다
+                if not any(self._cell(self.patents, r, c) for c in range(5)):
+                    self.patents.removeRow(r)
+            self._add_row(self.patents, self._patent_cells(p))
+            added += 1
+        return added, skipped
+
+    def _batch_to_single(self, row: int) -> bool:
+        """엑셀 일괄 목록의 한 계약을 '한 건 만들기'에 불러온다 (고쳐서 만들 수 있게)."""
+        if not 0 <= row < len(self.batch_items) or self.batch_timer.isActive():
+            return False
+        it = self.batch_items[row]
+        d = it.data
+        cur = self._input()
+        if (cur.company or cur.bizno or cur.patents or any(p.name for p in cur.products)) and QMessageBox.question(
+                self, "한 건 만들기로 불러오기", f"'한 건 만들기'에 입력한 내용을 지우고 계약 {it.key} ({d.company or '상호 없음'})을 불러올까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return False
+        self._reset_all(ask=False)
+        self.bizno.setText(format_bizno(d.bizno))
+        self.company.setText(d.company)
+        self.ceo.setText(d.ceo)
+        self.address.setText(d.address)
+        self.start_date.setText(it.start_date or "")
+        if d.ceo_title:
+            self.ceo_title.setCurrentText(d.ceo_title)
+        self._filled_ceo, self._filled_company = d.ceo, d.company
+        for p in d.patents:
+            self._add_row(self.patents, [p.application_number, p.register_number, p.title, p.holder,
+                                         p.application_date.isoformat() if p.application_date else ""])
+        if d.products:
+            self.products.setRowCount(0)
+            for p in d.products:
+                self._add_row(self.products, [p.name, f"{p.quantity:,}" if p.quantity else "", p.unit,
+                                              f"{p.price:,}" if p.price else "", f"{p.share:g}" if p.share else "",
+                                              f"{p.base_rate:g}" if p.base_rate else "",
+                                              f"{p.gov_share:g}" if p.gov_share else "", ""])
+        if d.start:
+            self.start.setDate(QDate(d.start.year, d.start.month, d.start.day))
+        self.years.setValue(max(1, min(20, d.years)))
+        if d.contract_date:
+            self.use_date.setChecked(True)
+            self.cdate.setDate(QDate(d.contract_date.year, d.contract_date.month, d.contract_date.day))
+        self.special.setPlainText(d.special or "")
+        if it.template:                                # 엑셀에 적은 서식이 있으면 그 서식으로
+            for r in range(self.tpl_list.rowCount()):
+                cell = self.tpl_list.item(r, 0)
+                if cell is not None and cell.text() == it.template:
+                    self.tpl_list.selectRow(r)
+        self._recalc()
+        self.tabs.setCurrentIndex(0)
+        return True
+
     def _patent_numbers(self) -> set[str]:
         """표에 이미 있는 출원·등록번호 (숫자만) — 같은 특허를 두 번 넣지 않게."""
         from .lookup import digits
@@ -1740,7 +1888,7 @@ class ContractDialog(QDialog):
                     failed.append(no)
                     notes.append(f"{no}: {err}")
                     continue
-                self._add_row(self.patents, [p.application_number, p.register_number, p.title, ", ".join(p.applicants)])
+                self._add_row(self.patents, self._patent_cells(p))
                 note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
                 if p.status and p.status not in ("등록",):
                     note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
@@ -1757,11 +1905,39 @@ class ContractDialog(QDialog):
         self._run(work, done, self.pat_btn, fail)
 
     # ---------------------------------------------------------------- 만들기
-    def _make(self):
+    def _preview(self):
+        """만들기 전 미리보기: 들어갈 값 + 확인할 점 (입력 빠진 곳·존속기간·서식에서 못 채우는 자리)."""
+        from .extras_gui import PreviewDialog
+        data = self._input()
+        sel = self._selected_template()
+        tpl = sel["path"] if sel else ""
+        notes = data.problems() + data.term_notes()
+        can = not data.problems()
+        if not tpl or not Path(tpl).exists():
+            notes.append("서식을 고르지 않았어요 — 위 서식 목록에서 서식을 누르세요.")
+            can = False
+        else:
+            try:
+                out, missing = fill_contract(tpl, data, unify=self.unify.isChecked())
+                notes += [f"서식에서 찾지 못해 채우지 못하는 자리: {m}" for m in missing]
+                notes += [f"한글에서 열 때 문제가 될 수 있는 점: {v}" for v in verify(out)[:5]]
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"서식을 읽지 못했어요: {e}")
+                can = False
+        dlg = PreviewDialog(summary_text(data, sel["name"] if sel else ""), notes, self, can_make=can)
+        if dlg.exec() == QDialog.Accepted:
+            self._make(confirmed=True)
+
+    def _make(self, confirmed: bool = False):
         data = self._input()
         problems = data.problems()
         if problems:
             QMessageBox.warning(self, "입력을 확인해 주세요", "\n".join(problems))
+            return
+        over = data.term_notes()
+        if over and not confirmed and QMessageBox.question(
+                self, "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         sel = self._selected_template()
         tpl = sel["path"] if sel else ""
@@ -1784,11 +1960,15 @@ class ContractDialog(QDialog):
             return
         self.lib.set_config(save_dir=str(Path(path).parent))
         self._remember_partner(data)                  # 다음에 같은 사업자번호면 자동으로 채운다
+        self._record_contract(data, path, sel["name"] if sel else "")
+        self._refresh_expiry()
         msg = f"{Path(path).name} 로 저장했어요."
         if missing:
             msg += "\n\n양식에서 찾지 못해 채우지 못한 자리:\n· " + "\n· ".join(missing)
         if problems:
             msg += "\n\n한글에서 열 때 문제가 될 수 있는 점:\n· " + "\n· ".join(problems[:5])
+        if over:
+            msg += "\n\n실시기간 확인:\n· " + "\n· ".join(over)
         msg += "\n\n특허번호·발명의 명칭·사업자 정보와 실시료 계산을 한 번 더 확인하세요."
         if not self.pdf.isChecked():
             QMessageBox.information(self, "계약서를 만들었어요", msg)

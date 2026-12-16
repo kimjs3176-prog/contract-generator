@@ -111,17 +111,37 @@ class Product:
         return int((v / 1_000_000).to_integral_value(ROUND_FLOOR))
 
 
+def add_years(d: _dt.date, years: int) -> _dt.date:
+    try:
+        return d.replace(year=d.year + years)
+    except ValueError:                                      # 2. 29.
+        return d.replace(year=d.year + years, day=28)
+
+
 @dataclass
 class PatentRow:
     application_number: str = ""     # 10-2020-0123456
     register_number: str = ""        # 10-2345678 (등록 전이면 빈칸)
     title: str = ""
     holder: str = ""                 # 권리자·출원인 (예: 대한민국(농림축산검역본부장)) — 서식 자동 선택에 쓴다
+    application_date: _dt.date | None = None   # 출원일 (조회하면 채워짐) — 존속기간 확인에 쓴다
 
     def number_text(self) -> str:
         if self.register_number:
             return f"특허등록 제{self.register_number}호(제{self.application_number}호)"
         return f"특허출원 제{self.application_number}호"
+
+    def expiry(self) -> tuple[_dt.date | None, bool]:
+        """(존속기간 만료 예정일, 출원일로 정확히 셌는지). 특허는 출원일 후 20년(특허법 제88조), 실용신안은 10년
+        (실용신안법 제22조)이 되는 날까지. 출원일을 모르면 출원번호의 연도로 가장 늦은 날(그해 12. 31. 출원)을 잡는다.
+        존속기간 연장·소멸은 알 수 없으니 '확인할 점'으로만 쓴다."""
+        d = re.sub(r"\D", "", self.application_number or "")
+        years = 10 if d[:2] == "20" else 20
+        if self.application_date:
+            return add_years(self.application_date, years), True
+        if len(d) == 13 and 1947 <= int(d[2:6]) <= 2200:
+            return _dt.date(int(d[2:6]) + years, 12, 31), False
+        return None, False
 
 
 @dataclass
@@ -151,6 +171,26 @@ class ContractInput:
     @property
     def total_royalty(self) -> int:
         return sum(p.royalty for p in self.products)
+
+    def term_notes(self) -> list[str]:
+        """실시기간이 특허 존속기간을 넘으면 알려 줄 글 (계약서는 만들 수 있다 — 확인할 점)."""
+        out = []
+        end = self.end
+        if end is None:
+            return out
+        for p in self.patents:
+            exp, exact = p.expiry()
+            if exp is None or end <= exp:
+                continue
+            no = p.application_number or p.register_number
+            kind = "실용신안권" if re.sub(r"\D", "", p.application_number or "")[:2] == "20" else "특허권"
+            years = 10 if kind == "실용신안권" else 20
+            if exact:
+                why = f"{date_text(exp)} (출원일 {date_text(p.application_date)} + {years}년)"
+            else:
+                why = f"늦어도 {exp.year}년 (출원 연도 {exp.year - years}년 + {years}년)"
+            out.append(f"{no}: 실시기간이 {date_text(end)}까지인데 {kind} 존속기간은 {why}에 끝나요. 실시기간을 확인하세요.")
+        return out
 
     def problems(self) -> list[str]:
         """채우기 전에 사람이 고쳐야 할 입력."""
@@ -586,3 +626,27 @@ def template_report(template, data: ContractInput) -> tuple[str, list[str]]:
     pkg = HwpxPackage.open(template)
     mode = "자리표시" if any(fields_in(parse_xml(pkg.files[sp])) for sp in pkg.section_paths()) else "문구"
     return mode, fill_contract(template, data, unify=False)[1]
+
+
+def summary_text(data: ContractInput, template_name: str = "") -> str:
+    """만들기 전에 보여 줄 '계약서에 들어갈 값' (사람이 읽는 글)."""
+    lines = []
+    if template_name:
+        lines += [f"[서식] {template_name}", ""]
+    lines += ["[실시권자]", f"  상호: {data.company}", f"  대표자: {data.ceo_title} {data.ceo}".rstrip(),
+              f"  사업자등록번호: {data.bizno}", f"  주소: {data.address}", "", f"[계약 특허] {len(data.patents)}건"]
+    for p in data.patents:
+        exp, exact = p.expiry()
+        tail = f"  (존속기간 만료 예정 {date_text(exp)})" if exp and exact else ""
+        lines += [f"  {p.number_text()}", f"    {p.title}{tail}"]
+    lines += ["", "[실시기간]"]
+    if data.start and data.end:
+        lines.append(f"  {date_text(data.start)} ~ {date_text(data.end)} ({data.years}년간)")
+    lines += ["", f"[실시료] 총예정실시료 {won(data.total_royalty)}"]
+    for i, p in enumerate(data.products, 1):
+        lines.append(f"  〈제품 {i}〉 {p.name}: {p.quantity:,}{p.unit} × {p.price:,}원 × 점유율 {pct(p.share)} × "
+                     f"기본율 {pct(p.base_rate)} × 국가지분율 {pct(p.gov_share)} = {p.royalty:,}원")
+    lines += ["", "[계약일] " + (f"{data.contract_date.year}년 {data.contract_date.month}월 {data.contract_date.day}일"
+                                if data.contract_date else "넣지 않음 (서식의 빈칸 그대로)"),
+              "[특약사항] " + (data.special.strip() or "없음 (서식 그대로)")]
+    return "\n".join(lines)
