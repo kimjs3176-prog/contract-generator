@@ -9,14 +9,14 @@ import datetime as _dt
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import ContractInput, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
+from .contract import DEAD_STATUS, ContractInput, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
 from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -566,6 +566,9 @@ class ContractDialog(QDialog):
         self._refresh_expiry()
         if dlg.picked:
             self.load_from_ledger(*dlg.picked)
+        elif dlg.batch_path:                           # 갱신용 엑셀을 만들었다 → 엑셀 일괄 탭에서 바로 읽는다
+            self.tabs.setCurrentIndex(1)
+            self._load_xlsx(dlg.batch_path)
 
     def load_from_ledger(self, rec: dict, renew: bool = False) -> bool:
         """대장의 계약을 '한 건 만들기'에 불러온다. renew 면 실시 시작일을 그 계약이 끝난 다음 날로."""
@@ -1209,7 +1212,7 @@ class ContractDialog(QDialog):
         if not it.output:
             notes += [p for p in it.data.problems() if p not in notes and
                       ("출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked())]
-            notes += [n for n in it.data.term_notes() if n not in notes]
+            notes += [n for n in it.data.check_notes() if n not in notes]
         return notes
 
     def _show_batch(self):
@@ -1409,6 +1412,30 @@ class ContractDialog(QDialog):
         it = table.item(r, c)
         return it.text().strip() if it else ""
 
+    def _mark_patent(self, r: int, status: str) -> None:
+        """조회한 등록상태를 특허 줄에 붙여 둔다 (번호를 고치면 버린다). 살아 있지 않은 권리는 눈에 띄게."""
+        from .lookup import digits
+        it = self.patents.item(r, 0)
+        if it is None or not status:
+            return
+        it.setData(Qt.UserRole, (digits(self._cell(self.patents, r, 0)), digits(self._cell(self.patents, r, 1)), status))
+        dead = status in DEAD_STATUS
+        for c in range(3):
+            cell = self.patents.item(r, c)
+            if cell is not None:
+                cell.setToolTip(f"KIPRIS 등록상태: {status}" + (f" — {DEAD_STATUS[status]}" if dead else ""))
+                if dead:
+                    cell.setForeground(QBrush(QColor("#C92A2A")))
+
+    def _patent_status(self, r: int) -> str:
+        from .lookup import digits
+        it = self.patents.item(r, 0)
+        mark = it.data(Qt.UserRole) if it is not None else None
+        if not mark or len(mark) != 3:
+            return ""
+        return mark[2] if (mark[0], mark[1]) == (digits(self._cell(self.patents, r, 0)),
+                                                 digits(self._cell(self.patents, r, 1))) else ""
+
     # ---------------------------------------------------------------- 값
     def _products(self) -> list[Product]:
         out = []
@@ -1424,7 +1451,7 @@ class ContractDialog(QDialog):
     def _input(self) -> ContractInput:
         from .xlsx import date_value
         pats = [PatentRow(*(self._cell(self.patents, r, c) for c in range(4)),
-                          application_date=date_value(self._cell(self.patents, r, 4)))
+                          application_date=date_value(self._cell(self.patents, r, 4)), status=self._patent_status(r))
                 for r in range(self.patents.rowCount()) if any(self._cell(self.patents, r, c) for c in range(3))]
         d = self.start.date()
         cd = self.cdate.date()
@@ -1812,6 +1839,7 @@ class ContractDialog(QDialog):
                 if not any(self._cell(self.patents, r, c) for c in range(5)):
                     self.patents.removeRow(r)
             self._add_row(self.patents, self._patent_cells(p))
+            self._mark_patent(self.patents.rowCount() - 1, p.status)
             added += 1
         return added, skipped
 
@@ -1843,6 +1871,7 @@ class ContractDialog(QDialog):
         for p in d.patents:
             self._add_row(self.patents, [p.application_number, p.register_number, p.title, p.holder,
                                          p.application_date.isoformat() if p.application_date else ""])
+            self._mark_patent(self.patents.rowCount() - 1, p.status)
         if d.products:
             self.products.setRowCount(0)
             for p in d.products:
@@ -1919,8 +1948,11 @@ class ContractDialog(QDialog):
                     notes.append(f"{no}: {err}")
                     continue
                 self._add_row(self.patents, self._patent_cells(p))
+                self._mark_patent(self.patents.rowCount() - 1, p.status)
                 note = f"{p.title} — 등록상태: {p.status or '알 수 없음'}"
-                if p.status and p.status not in ("등록",):
+                if p.status in DEAD_STATUS:
+                    note += f" ⚠ {DEAD_STATUS[p.status]} 계약할 수 있는 특허인지 확인하세요"
+                elif p.status and p.status not in ("등록",):
                     note += " (등록 특허가 아니면 '특허출원'으로 적혀요. 계약 가능한지 확인하세요)"
                 notes.append(note)
             if dup_note:
@@ -1941,7 +1973,7 @@ class ContractDialog(QDialog):
         data = self._input()
         sel = self._selected_template()
         tpl = sel["path"] if sel else ""
-        notes = data.problems() + data.term_notes()
+        notes = data.problems() + data.check_notes()
         can = not data.problems()
         if not tpl or not Path(tpl).exists():
             notes.append("서식을 고르지 않았어요 — 위 서식 목록에서 서식을 누르세요.")
@@ -1964,9 +1996,9 @@ class ContractDialog(QDialog):
         if problems:
             QMessageBox.warning(self, "입력을 확인해 주세요", "\n".join(problems))
             return
-        over = data.term_notes()
+        over = data.check_notes()
         if over and not confirmed and QMessageBox.question(
-                self, "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
+                self, "특허를 확인해 주세요" if data.status_notes() else "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         sel = self._selected_template()

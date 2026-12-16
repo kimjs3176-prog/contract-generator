@@ -52,7 +52,8 @@ def _dump(data) -> dict:
             "address": data.address, "start": iso(data.start), "years": data.years,
             "contract_date": iso(data.contract_date), "special": data.special,
             "patents": [{"application_number": p.application_number, "register_number": p.register_number,
-                         "title": p.title, "holder": p.holder, "application_date": iso(p.application_date)}
+                         "title": p.title, "holder": p.holder, "application_date": iso(p.application_date),
+                         "status": p.status}
                         for p in data.patents],
             "products": [{"name": p.name, "quantity": p.quantity, "unit": p.unit, "price": p.price, "share": p.share,
                           "base_rate": p.base_rate, "gov_share": p.gov_share} for p in data.products]}
@@ -88,7 +89,8 @@ def to_input(rec: dict):
             return default
     pats = [PatentRow(application_number=str(p.get("application_number") or ""),
                       register_number=str(p.get("register_number") or ""), title=str(p.get("title") or ""),
-                      holder=str(p.get("holder") or ""), application_date=_day(p.get("application_date")))
+                      holder=str(p.get("holder") or ""), application_date=_day(p.get("application_date")),
+                      status=str(p.get("status") or ""))
             for p in src.get("patents") or [] if isinstance(p, dict)]
     prods = [Product(name=str(p.get("name") or ""), quantity=num(p.get("quantity"), int, 0), unit=str(p.get("unit") or "개"),
                      price=num(p.get("price"), int, 0), share=num(p.get("share"), float, 0.0),
@@ -109,6 +111,56 @@ def renewal(rec: dict):
         data.start = end + _dt.timedelta(days=1)
     data.contract_date = None
     return data
+
+
+def renewal_entries(records: list[dict]) -> list[tuple[str, str, object]]:
+    """갱신할 계약들 → 엑셀 일괄 양식에 적을 (계약번호, 서식, 입력). 계약번호가 없거나 겹치면 '갱신-n'."""
+    out, used = [], set()
+    for n, rec in enumerate(records, start=1):
+        key = str(rec.get("key") or "").strip()
+        if not key or key in used:
+            key = f"갱신-{n}"
+        used.add(key)
+        data = renewal(rec)
+        for p in data.patents:
+            p.status = ""                              # 상태는 다시 조회해야 한다
+        out.append((key, rec.get("template") or "", data))
+    return out
+
+
+def backup_bytes(lib) -> bytes:
+    import json
+    return json.dumps({"app": "contract-generator", "kind": "ledger", "records": load(lib)},
+                      ensure_ascii=False, indent=1).encode("utf-8")
+
+
+def restore(lib, data: bytes) -> tuple[int, int]:
+    """백업 파일의 계약을 이 PC 대장에 합친다 → (더한 수, 이미 있어 건너뛴 수). 대장 백업이 아니면 ValueError."""
+    import json
+    try:
+        doc = json.loads(data.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as e:
+        raise ValueError("계약 대장 백업 파일이 아니에요.") from e
+    recs = doc.get("records") if isinstance(doc, dict) else doc
+    if not isinstance(recs, list) or (isinstance(doc, dict) and doc.get("kind") not in (None, "ledger")):
+        raise ValueError("계약 대장 백업 파일이 아니에요.")
+    mine = load(lib)
+    ids = {r.get("id") for r in mine}
+    added = skipped = 0
+    for r in recs:
+        if not isinstance(r, dict) or not (r.get("company") or r.get("bizno")) or not isinstance(r.get("patents", []), list):
+            continue
+        if r.get("id") in ids or any(_same(m, r) for m in mine):
+            skipped += 1
+            continue
+        if not r.get("id"):
+            r = {**r, "id": uuid.uuid4().hex[:10]}
+        mine.append(r)
+        ids.add(r["id"])
+        added += 1
+    if added:
+        write_json(_path(lib), mine)
+    return added, skipped
 
 
 def has_input(rec: dict) -> bool:

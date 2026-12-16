@@ -8,11 +8,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+                               QHBoxLayout, QHeaderView, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import laws, ledger
-from .contract import PatentRow, date_text
+from .contract import DEAD_STATUS, PatentRow, date_text
 from .keystore import get_secret
 from .ui import GREEN, WARN, Worker, label
 from .xlsx import write_xlsx
@@ -92,11 +92,14 @@ class LedgerDialog(QDialog):
         lay.addWidget(self.summary)
         row = QHBoxLayout()
         self.picked = None                              # (기록, 갱신인지) — 닫힌 뒤 '한 건 만들기'에 불러온다
+        self.batch_path = ""                            # 갱신용 엑셀을 만들었으면 그 파일 — 닫힌 뒤 엑셀 일괄 탭에서 읽는다
         for text, fn, tip in (
                 ("파일 열기", self._open, "만들어 둔 계약서 파일을 열어요 (줄을 두 번 눌러도 돼요)"),
                 ("불러오기", lambda: self._pick(False), "이 계약의 내용을 '한 건 만들기'에 그대로 불러와요 — 고쳐서 다시 만들 때"),
                 ("갱신 계약 만들기", lambda: self._pick(True),
                  "같은 내용에 실시 시작일만 이 계약이 끝난 다음 날로 바꿔 '한 건 만들기'에 불러와요"),
+                ("갱신용 엑셀…", self._renew_xlsx,
+                 "고른 계약(고르지 않으면 곧 끝나는 계약 모두)을 갱신 내용으로 엑셀 일괄 양식에 적어, [엑셀로 여러 건 만들기]에서 바로 읽어요"),
                 ("선택한 줄 지우기", self._remove, "")):
             b = QPushButton(text)
             b.setToolTip(tip)
@@ -105,6 +108,13 @@ class LedgerDialog(QDialog):
         row.addStretch(1)
         exp = QPushButton("엑셀로 내보내기…")
         exp.clicked.connect(self._export)
+        more = QPushButton("백업·가져오기")
+        more.setToolTip("대장은 이 PC에만 있어요 — 파일로 백업해 두거나, 다른 PC의 백업을 가져와 합쳐요")
+        menu = QMenu(more)
+        menu.addAction("대장 백업 파일 만들기…", self._backup)
+        menu.addAction("백업 파일에서 가져오기…", self._restore)
+        more.setMenu(menu)
+        row.addWidget(more)
         close = QPushButton("닫기")
         close.clicked.connect(self.accept)
         row.addWidget(exp)
@@ -180,6 +190,47 @@ class LedgerDialog(QDialog):
         self.picked = (sel[0], renew)
         self.accept()
 
+    def _renew_xlsx(self):
+        """갱신할 계약을 엑셀 일괄 양식으로 — 실시 시작일은 앞 계약이 끝난 다음 날."""
+        from .contract_batch import contracts_xlsx
+        records = ledger.load(self.lib)
+        sel = self._selected() or ledger.expiring(records, self.months.value())
+        if not sel:
+            QMessageBox.information(self, "갱신용 엑셀", "곧 끝나는 계약이 없어요. 갱신할 계약을 목록에서 고른 뒤 다시 누르세요.")
+            return
+        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"갱신계약_{_dt.date.today():%Y%m%d}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(self, f"갱신용 엑셀 저장 ({len(sel)}건)", str(base), "엑셀 (*.xlsx)")
+        if not path or not _save_bytes(self, path, contracts_xlsx(ledger.renewal_entries(sel))):
+            return
+        old = sum(1 for r in sel if not ledger.has_input(r))
+        QMessageBox.information(
+            self, "갱신용 엑셀", f"{len(sel)}건을 갱신 내용으로 적었어요 — 실시 시작일은 앞 계약이 끝난 다음 날이에요.\n"
+            "[엑셀로 여러 건 만들기]에 바로 불러올게요. 수량·단가·기간을 고치려면 그 엑셀을 고쳐 다시 읽으세요."
+            + (f"\n\n예전 버전에서 적힌 {old}건은 주소·제품 내용이 대장에 없어 빈칸이에요 — 엑셀에서 채워 주세요." if old else ""))
+        self.batch_path = path
+        self.accept()
+
+    def _backup(self):
+        if not ledger.load(self.lib):
+            QMessageBox.information(self, "계약 대장", "백업할 계약이 없어요.")
+            return
+        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"계약대장_백업_{_dt.date.today():%Y%m%d}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "대장 백업 파일 저장", str(base), "대장 백업 (*.json)")
+        if path and _save_bytes(self, path, ledger.backup_bytes(self.lib)):
+            self.summary.setText(f"백업했어요: {path} — 다른 PC에서는 [백업·가져오기 → 백업 파일에서 가져오기]로 합쳐요.")
+
+    def _restore(self):
+        path, _ = QFileDialog.getOpenFileName(self, "대장 백업 파일 고르기", str(Path.home()), "대장 백업 (*.json)")
+        if not path:
+            return
+        try:
+            added, skipped = ledger.restore(self.lib, Path(path).read_bytes())
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "가져오지 못했어요", str(e))
+            return
+        self.refresh()
+        self.summary.setText(f"{added}건을 가져왔어요." + (f" 이미 있는 {skipped}건은 건너뛰었어요." if skipped else ""))
+
     def _remove(self):
         sel = self._selected()
         if not sel or QMessageBox.question(
@@ -202,6 +253,56 @@ class LedgerDialog(QDialog):
                           {"계약 대장": [12, 10, 24, 15, 10, 28, 40, 12, 12, 10, 16, 28, 50]})
         if _save_bytes(self, path, data):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+
+# ---------------------------------------------------------------- 특허 상세
+def patent_detail_text(p) -> str:
+    """특허 한 건(lookup.Patent)을 읽기 좋은 글로."""
+    exp, exact = PatentRow(p.application_number, application_date=p.application_date).expiry()
+    status = p.status or "알 수 없음"
+    if p.status in DEAD_STATUS:
+        status += f" — {DEAD_STATUS[p.status]}"
+    lines = [("발명의 명칭", p.title or "-"), ("출원번호", p.application_number or "-"),
+             ("등록번호", p.register_number or "(등록 전)"), ("등록상태", status),
+             ("출원인·권리자", ", ".join(p.applicants) or "-"),
+             ("출원일", date_text(p.application_date) if p.application_date else "-"),
+             ("등록일", date_text(p.register_date) if getattr(p, "register_date", None) else "-"),
+             ("존속기간 만료 예정", (date_text(exp) if exact else f"늦어도 {exp.year}년") + " (연장·소멸은 반영하지 않은 계산)"
+              if exp else "-")]
+    text = "\n".join(f"{k}: {v}" for k, v in lines)
+    return text + "\n\n[요약]\n" + (p.abstract or "요약이 없어요 (번호로 조회한 특허는 요약을 받아오지 않아요).")
+
+
+class PatentDetailDialog(QDialog):
+    """검색한 특허 한 건을 한 화면으로 — 복사하거나 계약서에 넣는다."""
+
+    def __init__(self, patent, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("특허 상세")
+        self.resize(640, 520)
+        self.add = False
+        lay = QVBoxLayout(self)
+        lay.addWidget(label(patent.title or patent.application_number, "h2", wrap=True))
+        self.text = QPlainTextEdit(patent_detail_text(patent))
+        self.text.setReadOnly(True)
+        lay.addWidget(self.text, 1)
+        row = QHBoxLayout()
+        copy = QPushButton("복사")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
+        row.addWidget(copy)
+        row.addStretch(1)
+        add = QPushButton("계약서에 넣기")
+        add.setObjectName("primary")
+        add.clicked.connect(self._add)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.reject)
+        row.addWidget(add)
+        row.addWidget(close)
+        lay.addLayout(row)
+
+    def _add(self):
+        self.add = True
+        self.accept()
 
 
 # ---------------------------------------------------------------- 미리보기
@@ -359,6 +460,8 @@ class PatentSearchTab(QWidget):
             h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         h.setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.setColumnWidth(4, 200)
+        self.table.doubleClicked.connect(lambda ix: self._detail(ix.row()))
+        self.table.setToolTip("줄을 두 번 누르면 요약·출원인·날짜를 한 화면으로 봐요")
         self.empty = label("", "faint", wrap=True)
         self.empty.setAlignment(Qt.AlignCenter)
         cl.addWidget(self.empty, 1)
@@ -526,6 +629,15 @@ class PatentSearchTab(QWidget):
             "번호는 여러 건을 한꺼번에 넣을 수 있고, 찾은 특허는 고른 뒤 계약서에 바로 넣을 수 있어요." if self._key() else
             "KIPRIS Plus 인증키가 있어야 검색할 수 있어요. 위의 [인증키 설정…]에서 키를 넣으세요.")
         self.add_btn.setEnabled(has)
+
+    def _detail(self, row: int):
+        if not 0 <= row < len(self.results):
+            return
+        dlg = PatentDetailDialog(self.results[row], self)
+        dlg.exec()
+        if dlg.add:
+            self.table.selectRow(row)
+            self._add_to_contract()
 
     # -- 결과 쓰기
     def _picked(self):
