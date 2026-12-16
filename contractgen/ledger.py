@@ -1,16 +1,18 @@
-"""계약 대장 — 만든 계약서를 이 PC(contracts.json)에 적어 두고, 실시기간이 끝나 가는 계약을 알려 준다.
+"""만든 계약 목록 — 만든 계약서를 이 PC(contracts.json)에 적어 두고, 다시 불러와 고쳐 만들 수 있게 한다.
 
-기록 하나: 만든 날·계약번호·실시권자(상호·사업자등록번호·대표자)·특허·실시기간·총예정실시료·서식·파일.
+기록 하나: 만든 날·계약번호·실시권자(상호·사업자등록번호·대표자)·특허·실시기간·총예정실시료·서식·파일·입력 전체.
 같은 실시권자·같은 특허·같은 실시기간으로 다시 만들면 앞 기록을 바꿔 적는다 (고쳐서 다시 만든 것).
+오래 쌓아 두는 자료가 아니라 최근 작업을 다시 찾는 용도 — 가장 최근 KEEP 건만 남긴다.
 """
 from __future__ import annotations
 
 import datetime as _dt
-import re
 import uuid
 from pathlib import Path
 
 from .store import read_json, write_json
+
+KEEP = 300                                  # 이보다 많아지면 오래된 것부터 버린다
 
 HEAD = ["만든 날", "계약번호", "상호", "사업자등록번호", "대표자", "특허", "발명의 명칭", "실시 시작일", "실시 종료일",
         "실시기간(년)", "총예정실시료(원)", "서식", "파일"]
@@ -42,7 +44,7 @@ def add(lib, data, file: str = "", template: str = "", key: str = "", today: _dt
            "input": _dump(data)}                      # 입력 전체 — 대장에서 불러오거나 갱신 계약을 만들 때 쓴다
     records = [r for r in load(lib) if not _same(r, rec)]
     records.append(rec)
-    write_json(_path(lib), records)
+    write_json(_path(lib), records[-KEEP:])
     return rec
 
 
@@ -103,66 +105,6 @@ def to_input(rec: dict):
                          contract_date=_day(src.get("contract_date")), special=str(src.get("special") or ""))
 
 
-def renewal(rec: dict):
-    """갱신 계약의 입력 — 같은 내용에 실시 시작일만 앞 계약이 끝난 다음 날로 (계약일은 비운다)."""
-    data = to_input(rec)
-    end = end_date(rec) or data.end
-    if end is not None:
-        data.start = end + _dt.timedelta(days=1)
-    data.contract_date = None
-    return data
-
-
-def renewal_entries(records: list[dict]) -> list[tuple[str, str, object]]:
-    """갱신할 계약들 → 엑셀 일괄 양식에 적을 (계약번호, 서식, 입력). 계약번호가 없거나 겹치면 '갱신-n'."""
-    out, used = [], set()
-    for n, rec in enumerate(records, start=1):
-        key = str(rec.get("key") or "").strip()
-        if not key or key in used:
-            key = f"갱신-{n}"
-        used.add(key)
-        data = renewal(rec)
-        for p in data.patents:
-            p.status = ""                              # 상태는 다시 조회해야 한다
-        out.append((key, rec.get("template") or "", data))
-    return out
-
-
-def backup_bytes(lib) -> bytes:
-    import json
-    return json.dumps({"app": "contract-generator", "kind": "ledger", "records": load(lib)},
-                      ensure_ascii=False, indent=1).encode("utf-8")
-
-
-def restore(lib, data: bytes) -> tuple[int, int]:
-    """백업 파일의 계약을 이 PC 대장에 합친다 → (더한 수, 이미 있어 건너뛴 수). 대장 백업이 아니면 ValueError."""
-    import json
-    try:
-        doc = json.loads(data.decode("utf-8-sig"))
-    except (UnicodeDecodeError, ValueError) as e:
-        raise ValueError("계약 대장 백업 파일이 아니에요.") from e
-    recs = doc.get("records") if isinstance(doc, dict) else doc
-    if not isinstance(recs, list) or (isinstance(doc, dict) and doc.get("kind") not in (None, "ledger")):
-        raise ValueError("계약 대장 백업 파일이 아니에요.")
-    mine = load(lib)
-    ids = {r.get("id") for r in mine}
-    added = skipped = 0
-    for r in recs:
-        if not isinstance(r, dict) or not (r.get("company") or r.get("bizno")) or not isinstance(r.get("patents", []), list):
-            continue
-        if r.get("id") in ids or any(_same(m, r) for m in mine):
-            skipped += 1
-            continue
-        if not r.get("id"):
-            r = {**r, "id": uuid.uuid4().hex[:10]}
-        mine.append(r)
-        ids.add(r["id"])
-        added += 1
-    if added:
-        write_json(_path(lib), mine)
-    return added, skipped
-
-
 def has_input(rec: dict) -> bool:
     return isinstance(rec.get("input"), dict)
 
@@ -173,63 +115,6 @@ def remove(lib, ids) -> int:
     keep = [r for r in records if r.get("id") not in ids]
     write_json(_path(lib), keep)
     return len(records) - len(keep)
-
-
-def end_date(rec: dict) -> _dt.date | None:
-    try:
-        return _dt.date.fromisoformat(rec.get("end") or "")
-    except ValueError:
-        return None
-
-
-def _months_later(d: _dt.date, months: int) -> _dt.date:
-    y, m = divmod(d.month - 1 + months, 12)
-    y += d.year
-    for day in (d.day, 30, 29, 28):
-        try:
-            return _dt.date(y, m + 1, day)
-        except ValueError:
-            continue
-    return d
-
-
-def renewed(rec: dict, records: list[dict]) -> bool:
-    """같은 실시권자가 같은 특허로 더 늦게 끝나는 계약을 맺었으면 (갱신했으면) True."""
-    biz = re.sub(r"\D", "", rec.get("bizno") or "")
-    mine, end = set(rec.get("patents") or []), rec.get("end") or ""
-    for o in records:
-        if o is rec or (o.get("end") or "") <= end:
-            continue
-        if biz and re.sub(r"\D", "", o.get("bizno") or "") != biz:
-            continue
-        if not biz and o.get("company") != rec.get("company"):
-            continue
-        if mine & set(o.get("patents") or []):
-            return True
-    return False
-
-
-def expiring(records: list[dict], months: int = 3, today: _dt.date | None = None) -> list[dict]:
-    """오늘부터 months 개월 안에 실시기간이 끝나는 계약 (이미 끝났거나 갱신한 계약은 뺀다), 빨리 끝나는 순."""
-    today = today or _dt.date.today()
-    limit = _months_later(today, months)
-    out = [r for r in records if (e := end_date(r)) and today <= e <= limit and not renewed(r, records)]
-    return sorted(out, key=lambda r: r["end"])
-
-
-def state(rec: dict, records: list[dict], months: int = 3, today: _dt.date | None = None) -> str:
-    """'끝남' / '갱신함' / '곧 끝남 (D-n)' / '' (진행 중)."""
-    today = today or _dt.date.today()
-    e = end_date(rec)
-    if e is None:
-        return ""
-    if renewed(rec, records):
-        return "갱신함"
-    if e < today:
-        return "끝남"
-    if e <= _months_later(today, months):
-        return f"곧 끝남 (D-{(e - today).days})"
-    return ""
 
 
 def rows(records: list[dict]) -> list[list]:

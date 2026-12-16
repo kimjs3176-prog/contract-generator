@@ -251,12 +251,6 @@ class ContractDialog(QDialog):
         htxt.addLayout(trow)
         self.head_sub = label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub")
         htxt.addWidget(self.head_sub)
-        # 실시기간이 곧 끝나는 계약 알림 (계약 대장에서) — 있을 때만 안내 글 자리에 보인다 (세로 공간을 더 쓰지 않게)
-        self.expiry_banner = label("", "sub")
-        self.expiry_banner.setStyleSheet("background: #FFF4E5; color: #A85100; border-radius: 8px; padding: 1px 8px;")
-        self.expiry_banner.linkActivated.connect(lambda _: self._open_ledger(only_expiring=True))
-        self.expiry_banner.hide()
-        htxt.addWidget(self.expiry_banner, 0, Qt.AlignLeft)
         head.addLayout(htxt, 1)
         keys = QPushButton("인증키 설정…")
         keys.setToolTip("KIPRIS Plus·공공데이터포털 인증키 확인·바꾸기")
@@ -264,8 +258,8 @@ class ContractDialog(QDialog):
         self.update_btn = QPushButton("업데이트 확인")
         self.update_btn.setToolTip("새 버전이 있는지 확인하고, 있으면 프로그램 안에서 바로 설치해요")
         self.update_btn.clicked.connect(lambda: self._check_update(quiet=False))
-        self.ledger_btn = QPushButton("계약 대장…")
-        self.ledger_btn.setToolTip("만든 계약 목록 — 실시기간이 곧 끝나는 계약을 보고, 엑셀로 내보내요")
+        self.ledger_btn = QPushButton("만든 계약…")
+        self.ledger_btn.setToolTip("만든 계약 목록 — 파일을 열거나, 내용을 다시 불러와 고쳐 만들어요")
         self.ledger_btn.clicked.connect(lambda: self._open_ledger())
         laws_btn = QPushButton("법령 바로가기…")
         laws_btn.setToolTip("특허법·국가공무원 직무발명 규정 등 관련 법령의 현행 본문을 국가법령정보센터에서 열어요")
@@ -539,52 +533,25 @@ class ContractDialog(QDialog):
         self._refresh_templates()
         self._apply_key_state()
         self._recalc()
-        self._refresh_expiry()
 
-    # ---------------------------------------------------------------- 계약 대장·법령
-    def _refresh_expiry(self):
-        """실시기간이 곧 끝나는 계약이 있으면 위쪽에 알림 줄을 보인다."""
-        from . import ledger
-        months = int(self.lib.config().get("ledger_months", 3) or 3)
-        soon = ledger.expiring(ledger.load(self.lib), months)
-        self.head_sub.setVisible(not soon)
-        if not soon:
-            self.expiry_banner.hide()
-            return
-        first = soon[0]
-        from .extras_gui import _iso_text
-        more = f" 외 {len(soon) - 1}건" if len(soon) > 1 else ""
-        self.expiry_banner.setText(
-            f"실시기간이 {months}개월 안에 끝나는 계약이 {len(soon)}건 있어요 — {first.get('company', '')} "
-            f"({_iso_text(first.get('end', ''))}까지){more} · <a href='ledger'>계약 대장에서 보기</a>")
-        self.expiry_banner.show()
-
-    def _open_ledger(self, only_expiring: bool = False):
+    # ---------------------------------------------------------------- 만든 계약·법령
+    def _open_ledger(self):
         from .extras_gui import LedgerDialog
-        dlg = LedgerDialog(self.lib, self, only_expiring=only_expiring)
+        dlg = LedgerDialog(self.lib, self)
         dlg.exec()
-        self._refresh_expiry()
         if dlg.picked:
-            self.load_from_ledger(*dlg.picked)
-        elif dlg.batch_path:                           # 갱신용 엑셀을 만들었다 → 엑셀 일괄 탭에서 바로 읽는다
-            self.tabs.setCurrentIndex(1)
-            self._load_xlsx(dlg.batch_path)
+            self.load_from_ledger(dlg.picked)
 
-    def load_from_ledger(self, rec: dict, renew: bool = False) -> bool:
-        """대장의 계약을 '한 건 만들기'에 불러온다. renew 면 실시 시작일을 그 계약이 끝난 다음 날로."""
+    def load_from_ledger(self, rec: dict) -> bool:
+        """만든 계약 목록의 계약을 '한 건 만들기'에 불러온다."""
         from . import ledger
-        data = ledger.renewal(rec) if renew else ledger.to_input(rec)
-        what = "갱신 계약으로 불러오기" if renew else "대장에서 불러오기"
-        if not self._load_input(data, rec.get("template") or "", title=what,
+        data = ledger.to_input(rec)
+        if not self._load_input(data, rec.get("template") or "", title="만든 계약 불러오기",
                                 name=f"{data.company or '상호 없음'} 계약"):
             return False
-        notes = []
-        if renew and data.start:
-            notes.append(f"실시 시작일을 앞 계약이 끝난 다음 날({data.start:%Y. %m. %d.})로 맞췄어요. 실시기간·수량·단가를 확인하세요.")
         if not ledger.has_input(rec):
-            notes.append("예전 버전에서 적힌 계약이라 주소·제품 내용은 대장에 없어요 — 사업자등록번호 [조회]와 제품 표를 채워 주세요.")
-        if notes:
-            QMessageBox.information(self, what, "\n\n".join(notes))
+            QMessageBox.information(self, "만든 계약 불러오기", "예전 버전에서 적힌 계약이라 주소·제품 내용은 남아 있지 않아요 — "
+                                    "사업자등록번호 [조회]와 제품 표를 채워 주세요.")
         return True
 
     def _open_laws(self):
@@ -592,7 +559,7 @@ class ContractDialog(QDialog):
         LawsDialog(self).exec()
 
     def _record_contract(self, data, file: str, template: str, key: str = ""):
-        """만든 계약을 계약 대장에 적는다 (못 적어도 계약서 만들기는 그대로)."""
+        """만든 계약을 목록에 적는다 (못 적어도 계약서 만들기는 그대로)."""
         from . import ledger
         try:
             ledger.add(self.lib, data, file, template, key)
@@ -1331,11 +1298,10 @@ class ContractDialog(QDialog):
         def done(report):
             self._batch_ran = True
             self._fill_partner_completer()
-            for it in items:                             # 만든 계약은 계약 대장에
+            for it in items:                             # 만든 계약은 목록에
                 if it.ok:
                     self._record_contract(it.data, str(Path(out) / it.output.split(", ")[0]),
                                           it.used_template or it.template or default, it.key)
-            self._refresh_expiry()
             finish_ui()
             self.batch_open.show()
             self._show_batch()
@@ -2023,7 +1989,6 @@ class ContractDialog(QDialog):
         self.lib.set_config(save_dir=str(Path(path).parent))
         self._remember_partner(data)                  # 다음에 같은 사업자번호면 자동으로 채운다
         self._record_contract(data, path, sel["name"] if sel else "")
-        self._refresh_expiry()
         msg = f"{Path(path).name} 로 저장했어요."
         if missing:
             msg += "\n\n양식에서 찾지 못해 채우지 못한 자리:\n· " + "\n· ".join(missing)
