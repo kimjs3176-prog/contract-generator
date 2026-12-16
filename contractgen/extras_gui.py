@@ -1,4 +1,4 @@
-"""곁들이 화면 — 계약 대장, 만들기 전 미리보기, 특허 검색 탭, 법령 바로가기."""
+"""곁들이 화면 — 만든 계약 목록, 만들기 전 미리보기, 특허 검색 탭, 법령 바로가기."""
 from __future__ import annotations
 
 import datetime as _dt
@@ -7,8 +7,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
-                               QHBoxLayout, QHeaderView, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame,
+                               QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import laws, ledger
@@ -49,57 +49,39 @@ def _iso_text(iso: str) -> str:
         return iso or ""
 
 
-# ---------------------------------------------------------------- 계약 대장
+# ---------------------------------------------------------------- 만든 계약 목록
 class LedgerDialog(QDialog):
-    """만든 계약 목록 — 실시기간이 곧 끝나는 계약을 가려 보고, 엑셀로 내보낸다."""
-    COLS = ["상태", "만든 날", "계약번호", "상호", "특허", "실시기간", "총예정실시료", "파일"]
+    """만든 계약 목록 — 파일을 열거나, 내용을 '한 건 만들기'에 다시 불러온다."""
+    COLS = ["만든 날", "계약번호", "상호", "특허", "실시기간", "총예정실시료", "파일"]
 
-    def __init__(self, lib, parent=None, only_expiring: bool = False):
+    def __init__(self, lib, parent=None):
         super().__init__(parent)
         self.lib = lib
-        self.setWindowTitle("계약 대장")
-        self.resize(1040, 560)
+        self.setWindowTitle("만든 계약")
+        self.resize(980, 520)
         lay = QVBoxLayout(self)
-        top = QHBoxLayout()
         self.find = QLineEdit()
         self.find.setPlaceholderText("상호·사업자등록번호·특허번호·발명의 명칭으로 찾기")
         self.find.setClearButtonEnabled(True)
         self.find.textChanged.connect(lambda *_: self.refresh())
-        top.addWidget(self.find, 1)
-        self.only = QCheckBox("곧 끝나는 계약만")
-        self.only.setChecked(only_expiring)
-        self.only.toggled.connect(lambda *_: self.refresh())
-        top.addWidget(self.only)
-        self.months = QSpinBox()
-        self.months.setRange(1, 36)
-        self.months.setValue(int(lib.config().get("ledger_months", 3) or 3))
-        self.months.setSuffix("개월 안에 끝나면 알림")
-        self.months.setToolTip("실시기간이 이 기간 안에 끝나는 계약을 '곧 끝남'으로 표시하고, 프로그램을 켤 때 알려 줘요")
-        self.months.valueChanged.connect(self._months_changed)
-        top.addWidget(self.months)
-        lay.addLayout(top)
+        lay.addWidget(self.find)
         self.table = _ro_table(self.COLS)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         h = self.table.horizontalHeader()
-        for i in (0, 1, 2, 5, 6):
+        for i in (0, 1, 4, 5):
             h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
-        self.table.setColumnWidth(3, 180)
-        self.table.setColumnWidth(4, 260)
-        h.setSectionResizeMode(7, QHeaderView.Stretch)
+        self.table.setColumnWidth(2, 180)
+        self.table.setColumnWidth(3, 260)
+        h.setSectionResizeMode(6, QHeaderView.Stretch)
         self.table.doubleClicked.connect(lambda *_: self._open())
         lay.addWidget(self.table, 1)
         self.summary = label("", "faint", wrap=True)
         lay.addWidget(self.summary)
         row = QHBoxLayout()
-        self.picked = None                              # (기록, 갱신인지) — 닫힌 뒤 '한 건 만들기'에 불러온다
-        self.batch_path = ""                            # 갱신용 엑셀을 만들었으면 그 파일 — 닫힌 뒤 엑셀 일괄 탭에서 읽는다
+        self.picked = None                              # 고른 기록 — 닫힌 뒤 '한 건 만들기'에 불러온다
         for text, fn, tip in (
                 ("파일 열기", self._open, "만들어 둔 계약서 파일을 열어요 (줄을 두 번 눌러도 돼요)"),
-                ("불러오기", lambda: self._pick(False), "이 계약의 내용을 '한 건 만들기'에 그대로 불러와요 — 고쳐서 다시 만들 때"),
-                ("갱신 계약 만들기", lambda: self._pick(True),
-                 "같은 내용에 실시 시작일만 이 계약이 끝난 다음 날로 바꿔 '한 건 만들기'에 불러와요"),
-                ("갱신용 엑셀…", self._renew_xlsx,
-                 "고른 계약(고르지 않으면 곧 끝나는 계약 모두)을 갱신 내용으로 엑셀 일괄 양식에 적어, [엑셀로 여러 건 만들기]에서 바로 읽어요"),
+                ("불러오기", self._pick, "이 계약의 내용을 '한 건 만들기'에 그대로 불러와요 — 고쳐서 다시 만들 때"),
                 ("선택한 줄 지우기", self._remove, "")):
             b = QPushButton(text)
             b.setToolTip(tip)
@@ -108,13 +90,6 @@ class LedgerDialog(QDialog):
         row.addStretch(1)
         exp = QPushButton("엑셀로 내보내기…")
         exp.clicked.connect(self._export)
-        more = QPushButton("백업·가져오기")
-        more.setToolTip("대장은 이 PC에만 있어요 — 파일로 백업해 두거나, 다른 PC의 백업을 가져와 합쳐요")
-        menu = QMenu(more)
-        menu.addAction("대장 백업 파일 만들기…", self._backup)
-        menu.addAction("백업 파일에서 가져오기…", self._restore)
-        more.setMenu(menu)
-        row.addWidget(more)
         close = QPushButton("닫기")
         close.clicked.connect(self.accept)
         row.addWidget(exp)
@@ -123,19 +98,11 @@ class LedgerDialog(QDialog):
         self.shown: list[dict] = []
         self.refresh()
 
-    def _months_changed(self, v: int):
-        self.lib.set_config(ledger_months=v)
-        self.refresh()
-
     def refresh(self):
         records = ledger.load(self.lib)
-        months = self.months.value()
         word = self.find.text().strip().lower()
-        soon = {r["id"] for r in ledger.expiring(records, months)}
         self.shown = []
-        for r in sorted(records, key=lambda r: (r.get("end") or "9999", r.get("company") or "")):
-            if self.only.isChecked() and r.get("id") not in soon:
-                continue
+        for r in sorted(records, key=lambda r: (r.get("made") or "", r.get("company") or ""), reverse=True):   # 최근 것부터
             hay = " ".join([r.get("company", ""), r.get("bizno", ""), re.sub(r"\D", "", r.get("bizno", "")), r.get("key", "")]
                            + (r.get("patents") or []) + (r.get("registers") or []) + (r.get("titles") or [])).lower()
             if word and word not in hay:
@@ -144,30 +111,27 @@ class LedgerDialog(QDialog):
         t = self.table
         t.setRowCount(0)
         for r in self.shown:
-            st = ledger.state(r, records, months)
             n = len(r.get("patents") or [])
             pat = (r.get("patents") or [""])[0] + (f" 외 {n - 1}건" if n > 1 else "")
-            vals = [st or "진행 중", _iso_text(r.get("made", "")), r.get("key", ""), r.get("company", ""), pat,
+            vals = [_iso_text(r.get("made", "")), r.get("key", ""), r.get("company", ""), pat,
                     f"{_iso_text(r.get('start', ''))} ~ {_iso_text(r.get('end', ''))}",
                     f"{int(r.get('royalty') or 0):,}원", Path(r.get("file") or "").name]
             row = t.rowCount()
             t.insertRow(row)
             for c, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
-                if c == 0:
-                    cell.setForeground(QBrush(QColor(WARN if st.startswith("곧") else GREEN if not st else "#8B95A1")))
-                if c == 4:
+                if c == 3:
                     cell.setToolTip("\n".join(f"{a}  {b}" for a, b in zip(r.get("patents") or [], r.get("titles") or [])))
-                if c == 7:
-                    cell.setToolTip(r.get("file") or "")
                 if c == 6:
+                    cell.setToolTip(r.get("file") or "")
+                if c == 5:
                     cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 t.setItem(row, c, cell)
         self.summary.setText(
-            f"계약 {len(records)}건 · {months}개월 안에 끝나는 계약 {len(soon)}건"
+            f"최근 만든 계약 {len(records)}건"
             + (f" · 보이는 줄 {len(self.shown)}건" if len(self.shown) != len(records) else "")
-            + " — 계약서를 만들 때마다 자동으로 적혀요 (이 PC에만 남아요)." if records else
-            "아직 적힌 계약이 없어요. 계약서를 만들면 여기에 자동으로 적혀요.")
+            + f" — 계약서를 만들 때마다 자동으로 적혀요 (이 PC에만, 최근 {ledger.KEEP}건까지)." if records else
+            "아직 만든 계약이 없어요. 계약서를 만들면 여기에 자동으로 적혀요.")
 
     def _selected(self) -> list[dict]:
         return [self.shown[r] for r in sorted({i.row() for i in self.table.selectedIndexes()}) if r < len(self.shown)]
@@ -182,75 +146,34 @@ class LedgerDialog(QDialog):
         else:
             QMessageBox.information(self, "파일이 없어요", f"파일을 찾지 못했어요 (옮겼거나 지웠을 수 있어요).\n\n{f or '(파일 위치 기록 없음)'}")
 
-    def _pick(self, renew: bool):
+    def _pick(self):
         sel = self._selected()
         if not sel:
-            QMessageBox.information(self, "계약 대장", "먼저 목록에서 계약을 고르세요.")
+            QMessageBox.information(self, "만든 계약", "먼저 목록에서 계약을 고르세요.")
             return
-        self.picked = (sel[0], renew)
+        self.picked = sel[0]
         self.accept()
-
-    def _renew_xlsx(self):
-        """갱신할 계약을 엑셀 일괄 양식으로 — 실시 시작일은 앞 계약이 끝난 다음 날."""
-        from .contract_batch import contracts_xlsx
-        records = ledger.load(self.lib)
-        sel = self._selected() or ledger.expiring(records, self.months.value())
-        if not sel:
-            QMessageBox.information(self, "갱신용 엑셀", "곧 끝나는 계약이 없어요. 갱신할 계약을 목록에서 고른 뒤 다시 누르세요.")
-            return
-        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"갱신계약_{_dt.date.today():%Y%m%d}.xlsx"
-        path, _ = QFileDialog.getSaveFileName(self, f"갱신용 엑셀 저장 ({len(sel)}건)", str(base), "엑셀 (*.xlsx)")
-        if not path or not _save_bytes(self, path, contracts_xlsx(ledger.renewal_entries(sel))):
-            return
-        old = sum(1 for r in sel if not ledger.has_input(r))
-        QMessageBox.information(
-            self, "갱신용 엑셀", f"{len(sel)}건을 갱신 내용으로 적었어요 — 실시 시작일은 앞 계약이 끝난 다음 날이에요.\n"
-            "[엑셀로 여러 건 만들기]에 바로 불러올게요. 수량·단가·기간을 고치려면 그 엑셀을 고쳐 다시 읽으세요."
-            + (f"\n\n예전 버전에서 적힌 {old}건은 주소·제품 내용이 대장에 없어 빈칸이에요 — 엑셀에서 채워 주세요." if old else ""))
-        self.batch_path = path
-        self.accept()
-
-    def _backup(self):
-        if not ledger.load(self.lib):
-            QMessageBox.information(self, "계약 대장", "백업할 계약이 없어요.")
-            return
-        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"계약대장_백업_{_dt.date.today():%Y%m%d}.json"
-        path, _ = QFileDialog.getSaveFileName(self, "대장 백업 파일 저장", str(base), "대장 백업 (*.json)")
-        if path and _save_bytes(self, path, ledger.backup_bytes(self.lib)):
-            self.summary.setText(f"백업했어요: {path} — 다른 PC에서는 [백업·가져오기 → 백업 파일에서 가져오기]로 합쳐요.")
-
-    def _restore(self):
-        path, _ = QFileDialog.getOpenFileName(self, "대장 백업 파일 고르기", str(Path.home()), "대장 백업 (*.json)")
-        if not path:
-            return
-        try:
-            added, skipped = ledger.restore(self.lib, Path(path).read_bytes())
-        except (OSError, ValueError) as e:
-            QMessageBox.warning(self, "가져오지 못했어요", str(e))
-            return
-        self.refresh()
-        self.summary.setText(f"{added}건을 가져왔어요." + (f" 이미 있는 {skipped}건은 건너뛰었어요." if skipped else ""))
 
     def _remove(self):
         sel = self._selected()
         if not sel or QMessageBox.question(
-                self, "대장에서 지우기", f"고른 {len(sel)}건을 대장에서 지울까요?\n(만들어 저장한 계약서 파일은 그대로예요)",
+                self, "목록에서 지우기", f"고른 {len(sel)}건을 목록에서 지울까요?\n(만들어 저장한 계약서 파일은 그대로예요)",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         ledger.remove(self.lib, [r["id"] for r in sel])
         self.refresh()
 
     def _export(self):
-        records = self.shown if (self.only.isChecked() or self.find.text().strip()) else ledger.load(self.lib)
+        records = self.shown if self.find.text().strip() else ledger.load(self.lib)
         if not records:
-            QMessageBox.information(self, "계약 대장", "내보낼 계약이 없어요.")
+            QMessageBox.information(self, "만든 계약", "내보낼 계약이 없어요.")
             return
-        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"계약대장_{_dt.date.today():%Y%m%d}.xlsx"
-        path, _ = QFileDialog.getSaveFileName(self, "계약 대장 저장", str(base), "엑셀 (*.xlsx)")
+        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"만든계약_{_dt.date.today():%Y%m%d}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(self, "만든 계약 목록 저장", str(base), "엑셀 (*.xlsx)")
         if not path:
             return
-        data = write_xlsx({"계약 대장": ledger.rows(records)},
-                          {"계약 대장": [12, 10, 24, 15, 10, 28, 40, 12, 12, 10, 16, 28, 50]})
+        data = write_xlsx({"만든 계약": ledger.rows(records)},
+                          {"만든 계약": [12, 10, 24, 15, 10, 28, 40, 12, 12, 10, 16, 28, 50]})
         if _save_bytes(self, path, data):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 

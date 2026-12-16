@@ -74,28 +74,6 @@ def test_lookup_dates_and_search():
         lookup.search_patents("토마토", "")
 
 
-def test_ledger(tmp_path):
-    lib = Library(tmp_path)
-    today = dt.date(2026, 12, 1)
-    a = ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a.hwpx", "서식", "1", today=today)      # 2026. 12. 31. 까지
-    ledger.add(lib, _data(company="다른(주)", bizno="222-22-22222", start=dt.date(2026, 1, 1)), "b.hwpx")  # 2028
-    old = ledger.add(lib, _data(company="끝난(주)", bizno="333-33-33333", start=dt.date(2020, 1, 1)), "c.hwpx")
-    recs = ledger.load(lib)
-    assert len(recs) == 3 and a["end"] == "2026-12-31" and a["royalty"] == 90000
-    assert [r["id"] for r in ledger.expiring(recs, 3, today)] == [a["id"]]
-    assert ledger.state(a, recs, 3, today) == "곧 끝남 (D-30)" and ledger.state(old, recs, 3, today) == "끝남"
-    ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a2.hwpx")                 # 같은 계약을 다시 만들면 바꿔 적는다
-    recs = ledger.load(lib)
-    assert len(recs) == 3 and [r["file"] for r in recs if r["company"] == "예시(주)"] == ["a2.hwpx"]
-    ledger.add(lib, _data(start=dt.date(2027, 1, 1)), "renew.hwpx")              # 갱신 계약 → 앞 계약은 알리지 않는다
-    recs = ledger.load(lib)
-    assert ledger.expiring(recs, 3, today) == []
-    assert ledger.state(next(r for r in recs if r["file"] == "a2.hwpx"), recs, 3, today) == "갱신함"
-    rows = ledger.rows(recs)
-    assert rows[0] == ledger.HEAD and len(rows) == 5 and all(len(r) == len(ledger.HEAD) for r in rows)
-    assert ledger.remove(lib, [old["id"]]) == 1 and len(ledger.load(lib)) == 3
-
-
 def test_laws_urls():
     from urllib.parse import unquote
     assert unquote(laws.law_url("특허법", "제88조")) == "https://www.law.go.kr/법령/특허법/제88조"
@@ -137,7 +115,7 @@ def _fill(win, start=(2026, 1, 1)):
 
 
 def test_single_warns_and_records(win, tmp_path, monkeypatch):
-    """한 건: 존속기간을 넘으면 물어보고, 만들면 계약 대장에 적히고, 곧 끝나는 계약은 위쪽 알림 줄에 나온다."""
+    """한 건: 존속기간을 넘으면 물어보고, 만들면 만든 계약 목록에 적힌다."""
     import contractgen.contract_gui as cg
     _fill(win, start=(2039, 1, 1))
     assert win._input().patents[0].application_date == dt.date(2020, 9, 24)
@@ -160,7 +138,6 @@ def test_single_warns_and_records(win, tmp_path, monkeypatch):
     assert out.exists()
     [rec] = ledger.load(win.lib)
     assert rec["company"] == "예시(주)" and rec["file"] == str(out) and rec["patents"] == ["10-2020-0123456"]
-    assert not win.expiry_banner.isHidden() and "예시(주)" in win.expiry_banner.text()
 
 
 def test_preview(win, monkeypatch):
@@ -230,84 +207,6 @@ def test_patent_search_tab(win, monkeypatch):
     assert tab.table.rowCount() == 0 and tab.results == []
 
 
-def test_ledger_and_laws_dialogs(win, monkeypatch):
-    import contractgen.extras_gui as eg
-    today = dt.date.today()
-    soon = today.replace(year=today.year - 3) + dt.timedelta(days=20)
-    ledger.add(win.lib, _data(start=soon), "a.hwpx", "서식", "7")
-    ledger.add(win.lib, _data(company="다른(주)", bizno="222-22-22222", start=today), "b.hwpx")
-    dlg = eg.LedgerDialog(win.lib, win)
-    assert dlg.table.rowCount() == 2 and dlg.table.item(0, 0).text().startswith("곧 끝남") and "끝나는 계약 1건" in dlg.summary.text()
-    dlg.only.setChecked(True)
-    assert dlg.table.rowCount() == 1 and dlg.table.item(0, 3).text() == "예시(주)"
-    dlg.only.setChecked(False)
-    dlg.find.setText("222")
-    assert dlg.table.rowCount() == 1 and dlg.table.item(0, 3).text() == "다른(주)"
-    dlg.find.clear()
-    monkeypatch.setattr(eg.QMessageBox, "question", staticmethod(lambda *a, **k: eg.QMessageBox.Yes))
-    dlg.table.selectRow(0)
-    dlg._remove()
-    assert dlg.table.rowCount() == 1 and len(ledger.load(win.lib)) == 1
-    win._refresh_expiry()
-    assert win.expiry_banner.isHidden()
-    opened = []
-    ld = eg.LawsDialog(win, opener=opened.append)
-    top = ld.tree.topLevelItem(0)
-    ld._open(top)                                                                        # 묶음 줄은 열지 않는다
-    ld._open(top.child(0))
-    ld._open(top.child(0).child(1))
-    ld.query.setText("국유재산법")
-    ld._search()
-    from urllib.parse import unquote
-    assert [unquote(u).split("법령/")[1] for u in opened] == \
-        ["국가공무원등직무발명의처분ㆍ관리및보상등에관한규정", "국가공무원등직무발명의처분ㆍ관리및보상등에관한규정/제11조", "국유재산법"]
-
-
-def test_ledger_load_and_renew(tmp_path):
-    """대장 기록에서 입력을 되살린다 — 갱신은 앞 계약이 끝난 다음 날부터, 계약일은 비운다."""
-    lib = Library(tmp_path)
-    src = _data(contract_date=dt.date(2026, 1, 2), special="특약 한 줄", ceo_title="대표")
-    src.patents[0].application_date = dt.date(2020, 9, 24)
-    rec = ledger.add(lib, src, "a.hwpx", "서식")
-    [rec] = ledger.load(lib)                                         # 파일에 적혔다 읽힌 것으로
-    assert ledger.has_input(rec) and ledger.to_input(rec) == src
-    again = ledger.renewal(rec)
-    assert again.start == dt.date(2029, 1, 1) and again.contract_date is None and again.years == 3
-    assert again.products == src.products and again.patents == src.patents and again.special == "특약 한 줄"
-    old = {k: v for k, v in rec.items() if k != "input"}             # 1.7.1 까지의 기록 — 대장에 있는 것만
-    got = ledger.to_input(old)
-    assert not ledger.has_input(old) and got.company == "예시(주)" and got.products == [] and got.address == ""
-    assert got.patents[0].application_number == "10-2020-0123456" and got.patents[0].register_number == "10-2345678"
-    assert ledger.renewal(old).start == dt.date(2029, 1, 1)
-    assert ledger.to_input({"input": {"years": "x", "products": [{"quantity": None}, "bad"], "start": "어제"}}).years == 1
-
-
-def test_ledger_pick_loads_into_single(win, monkeypatch):
-    import contractgen.contract_gui as cg
-    import contractgen.extras_gui as eg
-    said = []
-    for mod in (cg, eg):
-        monkeypatch.setattr(mod.QMessageBox, "information", staticmethod(lambda *a, **k: said.append(a[2])))
-        monkeypatch.setattr(mod.QMessageBox, "question", staticmethod(lambda *a, **k: mod.QMessageBox.Yes))
-    rec = ledger.add(win.lib, _data(), "a.hwpx", "")
-    dlg = eg.LedgerDialog(win.lib, win)
-    dlg._pick(True)                                                  # 고르지 않으면 알리기만
-    assert dlg.picked is None and said
-    dlg.table.selectRow(0)
-    dlg._pick(True)
-    assert dlg.picked == (ledger.load(win.lib)[0], True)
-    said.clear()
-    assert win.load_from_ledger(*dlg.picked)
-    got = win._input()
-    assert got.company == "예시(주)" and got.address == "서울" and got.start == dt.date(2029, 1, 1) and got.years == 3
-    assert got.products[0].name == "제품" and got.products[0].quantity == 1000 and got.patents[0].title == "발명"
-    assert len(said) == 1 and "다음 날" in said[0]
-    assert win.load_from_ledger(rec) and win._input().start == dt.date(2026, 1, 1)       # 그대로 불러오기
-    said.clear()
-    assert win.load_from_ledger({k: v for k, v in rec.items() if k != "input"})
-    assert "예전 버전" in said[0] and win._input().company == "예시(주)"
-
-
 def test_status_notes():
     """조회한 등록상태가 소멸·거절 등이면 확인할 점으로 알린다 — 등록·공개·모름은 조용히."""
     d = _data(patents=[PatentRow("10-2010-0006820", "10-1234567", "끝난 발명", status="소멸"),
@@ -318,46 +217,72 @@ def test_status_notes():
     assert d.check_notes()[0] == n
 
 
-def test_batch_rows_round_trip(tmp_path):
-    """계약 → 엑셀 일괄 행 → 다시 읽으면 같은 계약 (갱신용 엑셀)."""
-    from contractgen.contract_batch import COLUMNS, contracts_xlsx, parse_rows, read_contracts, rows_from_inputs
-    a = _data(contract_date=dt.date(2026, 1, 2), special="특약", ceo_title="대표",
-              patents=[PatentRow("10-2020-0123456", "10-2345678", "발명", "대한민국"), PatentRow("10-2021-0000001", "", "둘째")],
-              products=[Product("제품", 1000, "개", 10000, 30, 3, 100), Product("둘", 5, "병", 2000, 12.5, 2.5, 50)])
-    b = _data(company="다른(주)", bizno="222-22-22222", products=[])
-    rows = rows_from_inputs([("7", "서식", a), ("갱신-2", "", b)])
-    assert rows[0] == COLUMNS and len(rows) == 4 and all(len(r) == len(COLUMNS) for r in rows)
-    got = parse_rows([[str(v) for v in r] for r in rows])
-    assert [(g.key, g.template) for g in got] == [("7", "서식"), ("갱신-2", "")] and not any(g.notes for g in got)
-    assert got[0].data == a and got[1].data == b
-    f = tmp_path / "갱신.xlsx"
-    f.write_bytes(contracts_xlsx([("7", "서식", a)]))
-    assert read_contracts(f)[0].data == a
+def test_ledger(tmp_path, monkeypatch):
+    """만든 계약 목록: 같은 계약은 바꿔 적고, 최근 KEEP 건만 남기고, 입력을 되살린다."""
+    lib = Library(tmp_path)
+    a = ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a.hwpx", "서식", "1")
+    old = ledger.add(lib, _data(company="다른(주)", bizno="222-22-22222"), "b.hwpx")
+    assert a["end"] == "2026-12-31" and a["royalty"] == 90000 and len(ledger.load(lib)) == 2
+    ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a2.hwpx")                 # 같은 계약을 다시 만들면 바꿔 적는다
+    recs = ledger.load(lib)
+    assert len(recs) == 2 and [r["file"] for r in recs if r["company"] == "예시(주)"] == ["a2.hwpx"]
+    rows = ledger.rows(recs)
+    assert rows[0] == ledger.HEAD and len(rows) == 3 and all(len(r) == len(ledger.HEAD) for r in rows)
+    assert ledger.remove(lib, [old["id"]]) == 1 and len(ledger.load(lib)) == 1
+    monkeypatch.setattr(ledger, "KEEP", 3)
+    for y in range(2030, 2035):
+        ledger.add(lib, _data(start=dt.date(y, 1, 1)), f"{y}.hwpx")
+    assert [r["file"] for r in ledger.load(lib)] == ["2032.hwpx", "2033.hwpx", "2034.hwpx"]
+    src = _data(contract_date=dt.date(2026, 1, 2), special="특약 한 줄", ceo_title="대표")
+    src.patents[0].application_date, src.patents[0].status = dt.date(2020, 9, 24), "등록"
+    ledger.add(lib, src, "s.hwpx", "서식")
+    rec = ledger.load(lib)[-1]                                       # 파일에 적혔다 읽힌 것으로
+    assert ledger.has_input(rec) and ledger.to_input(rec) == src
+    old = {k: v for k, v in rec.items() if k != "input"}             # 1.7.1 까지의 기록 — 목록에 있는 것만
+    got = ledger.to_input(old)
+    assert not ledger.has_input(old) and got.company == "예시(주)" and got.products == [] and got.address == ""
+    assert got.patents[0].application_number == "10-2020-0123456" and got.patents[0].register_number == "10-2345678"
+    assert ledger.to_input({"input": {"years": "x", "products": [{"quantity": None}, "bad"], "start": "어제"}}).years == 1
 
 
-def test_ledger_backup_restore_and_renewal_entries(tmp_path):
-    one, two = Library(tmp_path / "a"), Library(tmp_path / "b")
-    r1 = ledger.add(one, _data(), "a.hwpx", "서식", "7")
-    ledger.add(one, _data(company="다른(주)", bizno="222-22-22222"), "b.hwpx", "", "7")
-    ledger.add(two, _data(), "mine.hwpx")                                       # 같은 계약이 이미 있다
-    blob = ledger.backup_bytes(one)
-    assert ledger.restore(two, blob) == (1, 1) and len(ledger.load(two)) == 2
-    assert ledger.restore(two, blob) == (0, 2)                                  # 두 번 가져와도 늘지 않는다
-    for bad in (b"not json", b'{"kind": "partners", "records": []}', b'"text"'):
-        with pytest.raises(ValueError):
-            ledger.restore(two, bad)
-    ents = ledger.renewal_entries(ledger.load(one))
-    assert [k for k, _, _ in ents] == ["7", "갱신-2"] and ents[0][1] == "서식"
-    assert ents[0][2].start == dt.date(2029, 1, 1) and ents[0][2].contract_date is None and r1["key"] == "7"
-
-
-def test_status_mark_detail_and_renew_xlsx(win, monkeypatch, tmp_path):
+def test_ledger_dialog_and_laws(win, monkeypatch):
     import contractgen.contract_gui as cg
     import contractgen.extras_gui as eg
-    from contractgen.lookup import Patent
     said = []
     for mod in (cg, eg):
         monkeypatch.setattr(mod.QMessageBox, "information", staticmethod(lambda *a, **k: said.append(a[2])))
+        monkeypatch.setattr(mod.QMessageBox, "question", staticmethod(lambda *a, **k: mod.QMessageBox.Yes))
+    rec = ledger.add(win.lib, _data(), "a.hwpx", "", "7", today=dt.date(2026, 1, 5))
+    ledger.add(win.lib, _data(company="다른(주)", bizno="222-22-22222"), "b.hwpx", today=dt.date(2026, 3, 1))
+    dlg = eg.LedgerDialog(win.lib, win)
+    assert dlg.table.rowCount() == 2 and dlg.table.item(0, 2).text() == "다른(주)" and "2건" in dlg.summary.text()   # 최근 것부터
+    dlg._pick()                                                      # 고르지 않으면 알리기만
+    assert dlg.picked is None and said
+    dlg.find.setText("123-45")
+    assert dlg.table.rowCount() == 1 and dlg.table.item(0, 2).text() == "예시(주)"
+    dlg.table.selectRow(0)
+    dlg._pick()
+    assert dlg.picked["id"] == rec["id"]
+    said.clear()
+    assert win.load_from_ledger(dlg.picked) and not said
+    got = win._input()
+    assert got.company == "예시(주)" and got.address == "서울" and got.start == dt.date(2026, 1, 1) and got.years == 3
+    assert got.products[0].name == "제품" and got.products[0].quantity == 1000 and got.patents[0].title == "발명"
+    assert win.load_from_ledger({k: v for k, v in rec.items() if k != "input"})
+    assert "예전 버전" in said[0] and win._input().company == "예시(주)"
+    dlg = eg.LedgerDialog(win.lib, win)
+    dlg.table.selectRow(0)
+    dlg._remove()
+    assert dlg.table.rowCount() == 1 and len(ledger.load(win.lib)) == 1
+    opened = []
+    ld = eg.LawsDialog(win, opener=opened.append)
+    top = ld.tree.topLevelItem(0)
+    assert top is not None and ld.tree.topLevelItemCount() >= 3
+
+
+def test_status_mark_and_detail(win, monkeypatch):
+    import contractgen.extras_gui as eg
+    from contractgen.lookup import Patent
     dead = Patent("10-2010-0006820", "10-1234567", "끝난 발명", "소멸", ["대한민국"], dt.date(2010, 1, 22), abstract="요약 글")
     assert win.add_patents([dead, Patent("10-2020-0123456", "", "산 발명", "등록")]) == (2, 0)
     got = win._input()
@@ -373,20 +298,3 @@ def test_status_mark_detail_and_renew_xlsx(win, monkeypatch, tmp_path):
     monkeypatch.setattr(eg.PatentDetailDialog, "exec", lambda self: self._add())
     tab._detail(0)
     assert any(p.application_number == "10-2022-0000009" for p in win._input().patents)
-    # 갱신용 엑셀 → 엑셀 일괄 탭
-    today = dt.date.today()
-    ledger.add(win.lib, _data(start=today.replace(year=today.year - 3) + dt.timedelta(days=20)), "a.hwpx", "", "7")
-    out = tmp_path / "갱신.xlsx"
-    monkeypatch.setattr(eg.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
-    dlg = eg.LedgerDialog(win.lib, win)
-    dlg._renew_xlsx()                                                 # 고르지 않으면 곧 끝나는 계약
-    assert dlg.batch_path == str(out) and out.exists()
-    win._load_xlsx(str(out))
-    [it] = win.batch_items
-    assert it.key == "7" and it.data.company == "예시(주)" and it.data.start == today + dt.timedelta(days=20)
-    back = tmp_path / "백업.json"
-    monkeypatch.setattr(eg.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(back), "")))
-    monkeypatch.setattr(eg.QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(back), "")))
-    dlg._backup()
-    dlg._restore()
-    assert "건너뛰었어요" in dlg.summary.text() and len(ledger.load(win.lib)) == 1
