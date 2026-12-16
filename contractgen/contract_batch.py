@@ -207,6 +207,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 p.register_number = p.register_number or found.register_number
                 p.title = p.title or found.title
                 p.holder = p.holder or ", ".join(found.applicants)
+                p.application_date = p.application_date or getattr(found, "application_date", None)
                 if found.status and found.status != "등록" and p.register_number == "":
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
@@ -400,7 +401,7 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
                     src = out_dir / it.output
                     pdf_path = src.with_suffix(".pdf")
                     # 한글 변환기는 대상 파일을 먼저 지운다. 작업 폴더에서 변환한 뒤 새 파일로만 내보낸다.
-                    with TemporaryDirectory(prefix=".contract-pdf-", dir=out_dir) as tmp:
+                    with TemporaryDirectory(prefix=".contract-pdf-", dir=out_dir, ignore_cleanup_errors=True) as tmp:
                         p = maker.convert(src, Path(tmp) / pdf_path.name)
                         p = _write_unique(pdf_path, p.read_bytes())
                     it.output += f", {p.name}"
@@ -432,7 +433,7 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
     except Exception as e:  # noqa: BLE001
         it.notes.append(f"만들지 못했습니다: {e}")
         return
-    it.notes += missing + verify(data)
+    it.notes += missing + verify(data) + [n for n in it.data.term_notes() if n not in it.notes]
     f = out_dir / f"{_safe(it.key)}_{_safe(it.data.company)}_통상실시권_실시계약서.hwpx"
     try:
         f = _write_unique(f, data, paired_pdf=pdf)

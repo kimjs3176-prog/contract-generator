@@ -1,0 +1,263 @@
+"""1.7.0: 존속기간 확인, 계약 대장·만료 알림, 일괄 → 한 건 불러오기, 미리보기, 특허 검색, 법령 바로가기."""
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+
+from contractgen import laws, ledger
+from contractgen.contract import ContractInput, PatentRow, Product, summary_text
+from contractgen.store import Library
+
+
+def _data(**kw) -> ContractInput:
+    base = dict(company="예시(주)", ceo="홍길동", bizno="123-45-67890", address="서울",
+                patents=[PatentRow("10-2020-0123456", "10-2345678", "발명", "대한민국")],
+                start=dt.date(2026, 1, 1), years=3, products=[Product("제품", 1000, "개", 10000, 30, 3, 100)])
+    base.update(kw)
+    return ContractInput(**base)
+
+
+def test_term_notes():
+    """실시기간이 존속기간(출원일 + 20년, 실용신안 10년)을 넘으면 알린다. 출원일을 모르면 출원번호 연도로."""
+    assert _data().term_notes() == []                                           # 2028 < 2040
+    late = _data(start=dt.date(2039, 1, 1))                                     # 2041. 12. 31. 까지
+    [n] = late.term_notes()                                                     # 출원일 모름 → 늦어도 2040년
+    assert "10-2020-0123456" in n and "늦어도 2040년" in n
+    edge = _data(start=dt.date(2038, 1, 1))                                     # 2040. 12. 31. 까지 — 연도로는 넘지 않음
+    assert edge.term_notes() == []
+    edge.patents[0].application_date = dt.date(2020, 9, 24)                     # 출원일을 알면 2040. 9. 24.
+    [n] = edge.term_notes()
+    assert "2040. 9. 24." in n and "출원일 2020. 9. 24. + 20년" in n
+    util = _data(patents=[PatentRow("20-2020-0001234", "", "고안")], start=dt.date(2029, 1, 1))
+    [n] = util.term_notes()                                                     # 실용신안 10년 → 2030년
+    assert "실용신안권" in n and "2030" in n
+    assert PatentRow("", "10-2345678").expiry() == (None, False)                # 출원번호 없으면 판단하지 않음
+    assert PatentRow("10-2020-0123456", application_date=dt.date(2020, 2, 29)).expiry() == (dt.date(2040, 2, 29), True)
+
+
+BIB = ("<response><header><resultCode>00</resultCode></header><body><item><biblioSummaryInfoArray><biblioSummaryInfo>"
+       "<applicationNumber>1020200123456</applicationNumber><applicationDate>2020.09.24</applicationDate>"
+       "<originalApplicationDate>2018.03.02</originalApplicationDate><registerDate>2022.01.05</registerDate>"
+       "<inventionTitle>발명</inventionTitle><registerNumber>1023456780000</registerNumber>"
+       "<registerStatus>등록</registerStatus></biblioSummaryInfo></biblioSummaryInfoArray>"
+       "<applicantInfoArray><applicantInfo><name>대한민국(농촌진흥청장)</name></applicantInfo></applicantInfoArray>"
+       "</item></body></response>").encode()
+SEARCH = ("<response><header><resultCode>00</resultCode></header><body><items>"
+          "<item><applicationNumber>1020200123456</applicationNumber><applicationDate>20200924</applicationDate>"
+          "<inventionTitle>토마토 재배 방법</inventionTitle><registerNumber>1023456780000</registerNumber>"
+          "<registerStatus>등록</registerStatus><applicantName>대한민국(농촌진흥청장)</applicantName>"
+          "<astrtCont>요약</astrtCont></item>"
+          "<item><applicationNumber>1020230001111</applicationNumber><applicationDate>20230110</applicationDate>"
+          "<inventionTitle>토마토 수확 장치</inventionTitle><registerNumber></registerNumber>"
+          "<registerStatus>공개</registerStatus><applicantName>예시(주)</applicantName></item>"
+          "</items></body><count><totalCount>57</totalCount></count></response>").encode()
+
+
+def test_lookup_dates_and_search():
+    from contractgen import lookup
+    p = lookup.lookup_patent("10-2020-0123456", "k", opener=lambda url, params: BIB)
+    assert p.application_date == dt.date(2018, 3, 2) and p.register_date == dt.date(2022, 1, 5)   # 분할출원은 원출원일
+    seen = {}
+
+    def opener(url, params):
+        seen.update(params, url=url)
+        return SEARCH
+    found, total = lookup.search_patents("토마토", "k", "발명의 명칭", page=2, opener=opener)
+    assert total == 57 and [x.application_number for x in found] == ["10-2020-0123456", "10-2023-0001111"]
+    assert found[0].register_number == "10-2345678" and found[0].application_date == dt.date(2020, 9, 24)
+    assert found[1].register_number == "" and found[1].status == "공개" and found[0].applicants == ["대한민국(농촌진흥청장)"]
+    assert seen["inventionTitle"] == "토마토" and seen["pageNo"] == "2" and seen["url"].endswith("getAdvancedSearch")
+    with pytest.raises(lookup.LookupError):
+        lookup.search_patents("  ", "k")
+    with pytest.raises(lookup.LookupError):
+        lookup.search_patents("토마토", "")
+
+
+def test_ledger(tmp_path):
+    lib = Library(tmp_path)
+    today = dt.date(2026, 12, 1)
+    a = ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a.hwpx", "서식", "1", today=today)      # 2026. 12. 31. 까지
+    ledger.add(lib, _data(company="다른(주)", bizno="222-22-22222", start=dt.date(2026, 1, 1)), "b.hwpx")  # 2028
+    old = ledger.add(lib, _data(company="끝난(주)", bizno="333-33-33333", start=dt.date(2020, 1, 1)), "c.hwpx")
+    recs = ledger.load(lib)
+    assert len(recs) == 3 and a["end"] == "2026-12-31" and a["royalty"] == 90000
+    assert [r["id"] for r in ledger.expiring(recs, 3, today)] == [a["id"]]
+    assert ledger.state(a, recs, 3, today) == "곧 끝남 (D-30)" and ledger.state(old, recs, 3, today) == "끝남"
+    ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a2.hwpx")                 # 같은 계약을 다시 만들면 바꿔 적는다
+    recs = ledger.load(lib)
+    assert len(recs) == 3 and [r["file"] for r in recs if r["company"] == "예시(주)"] == ["a2.hwpx"]
+    ledger.add(lib, _data(start=dt.date(2027, 1, 1)), "renew.hwpx")              # 갱신 계약 → 앞 계약은 알리지 않는다
+    recs = ledger.load(lib)
+    assert ledger.expiring(recs, 3, today) == []
+    assert ledger.state(next(r for r in recs if r["file"] == "a2.hwpx"), recs, 3, today) == "갱신함"
+    rows = ledger.rows(recs)
+    assert rows[0] == ledger.HEAD and len(rows) == 5 and all(len(r) == len(ledger.HEAD) for r in rows)
+    assert ledger.remove(lib, [old["id"]]) == 1 and len(ledger.load(lib)) == 3
+
+
+def test_laws_urls():
+    from urllib.parse import unquote
+    assert unquote(laws.law_url("특허법", "제88조")) == "https://www.law.go.kr/법령/특허법/제88조"
+    u = unquote(laws.law_url("국가공무원 등 직무발명의 처분ㆍ관리 및 보상 등에 관한 규정"))
+    assert u == "https://www.law.go.kr/법령/국가공무원등직무발명의처분ㆍ관리및보상등에관한규정"
+    assert all(name and group for group, name, _d, _a in laws.LAWS)
+
+
+def test_summary_text():
+    t = summary_text(_data(contract_date=dt.date(2026, 1, 2), special="특약 1"), "서식 A")
+    for want in ("[서식] 서식 A", "예시(주)", "특허등록 제10-2345678호(제10-2020-0123456호)", "2026. 1. 1. ~ 2028. 12. 31. (3년간)",
+                 "금 90,000원", "1,000개 × 10,000원 × 점유율 30% × 기본율 3% × 국가지분율 100% = 90,000원",
+                 "2026년 1월 2일", "특약 1"):
+        assert want in t, want
+
+
+# ---------------------------------------------------------------- 화면
+@pytest.fixture
+def win(tmp_path, monkeypatch):
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(cg, "get_secret", lambda lib, name: "")
+    import contractgen.extras_gui as eg
+    monkeypatch.setattr(eg, "get_secret", lambda lib, name: "")
+    d = cg.ContractDialog(Library(tmp_path / "lib"))
+    yield d
+    d.close()
+
+
+def _fill(win, start=(2026, 1, 1)):
+    from PySide6.QtCore import QDate
+    win.bizno.setText("123-45-67890"); win.company.setText("예시(주)"); win.ceo.setText("홍길동"); win.address.setText("서울")
+    win._add_row(win.patents, ["10-2020-0123456", "10-2345678", "발명", "대한민국", "2020-09-24"])
+    win.products.setRowCount(0)
+    win._add_row(win.products, ["제품", "1,000", "개", "10,000", "30", "3", "100", ""])
+    win.start.setDate(QDate(*start))
+
+
+def test_single_warns_and_records(win, tmp_path, monkeypatch):
+    """한 건: 존속기간을 넘으면 물어보고, 만들면 계약 대장에 적히고, 곧 끝나는 계약은 위쪽 알림 줄에 나온다."""
+    import contractgen.contract_gui as cg
+    _fill(win, start=(2039, 1, 1))
+    assert win._input().patents[0].application_date == dt.date(2020, 9, 24)
+    assert "존속기간을 넘어요" in win.period.text() and "2040. 9. 24." in win.period.toolTip()
+    asked = []
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: asked.append(a[2]) or cg.QMessageBox.No))
+    monkeypatch.setattr(cg.QMessageBox, "information", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(cg.QDesktopServices, "openUrl", staticmethod(lambda *a: True))
+    out = tmp_path / "out.hwpx"
+    monkeypatch.setattr(cg.QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
+    win.pdf.setChecked(False)
+    win._make()
+    assert asked and "그래도 이대로 만들까요" in asked[0] and not out.exists()            # '아니요' → 만들지 않음
+    today = dt.date.today()
+    _fill_start = today.replace(year=today.year - 3) + dt.timedelta(days=30)             # 30일 뒤 끝나는 3년 계약
+    from PySide6.QtCore import QDate
+    win.start.setDate(QDate(_fill_start.year, _fill_start.month, _fill_start.day))
+    assert "존속기간" not in win.period.text()
+    win._make()
+    assert out.exists()
+    [rec] = ledger.load(win.lib)
+    assert rec["company"] == "예시(주)" and rec["file"] == str(out) and rec["patents"] == ["10-2020-0123456"]
+    assert not win.expiry_banner.isHidden() and "예시(주)" in win.expiry_banner.text()
+
+
+def test_preview(win, monkeypatch):
+    import contractgen.extras_gui as eg
+    _fill(win, start=(2039, 1, 1))
+    shown = {}
+
+    def fake_exec(self):
+        shown.update(text=self.box.toPlainText(), notes=self.notes_box.toPlainText(), can=self.make_btn.isEnabled())
+        return 0
+    monkeypatch.setattr(eg.PreviewDialog, "exec", fake_exec)
+    win._preview()
+    assert "예시(주)" in shown["text"] and "존속기간" in shown["notes"] and shown["can"]
+    win.company.clear()
+    win._preview()
+    assert "상호" in shown["notes"] and not shown["can"]
+
+
+def test_batch_row_to_single(win, monkeypatch):
+    import contractgen.contract_gui as cg
+    from contractgen.contract_batch import COLUMNS, EXAMPLE, parse_rows
+    win.batch_items = parse_rows([COLUMNS, [str(c) for c in EXAMPLE]])
+    it = win.batch_items[0]
+    win._show_batch()
+    win.tabs.setCurrentIndex(1)
+    win.company.setText("지울 값")
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.No))
+    assert win._batch_to_single(0) is False and win.company.text() == "지울 값"
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: cg.QMessageBox.Yes))
+    assert win._batch_to_single(0) is True and win.tabs.currentIndex() == 0
+    got = win._input()
+    assert (got.company, got.ceo, got.bizno, got.address) == (it.data.company, it.data.ceo, it.data.bizno, it.data.address)
+    assert [p.application_number for p in got.patents] == [p.application_number for p in it.data.patents]
+    assert [(p.name, p.quantity, p.price, p.share, p.gov_share) for p in got.products] == \
+        [(p.name, p.quantity, p.price, p.share, p.gov_share) for p in it.data.products]
+    assert got.start == it.data.start and got.years == it.data.years and got.total_royalty == it.data.total_royalty
+    assert win._batch_to_single(5) is False
+
+
+def test_patent_search_tab(win, monkeypatch):
+    import contractgen.extras_gui as eg
+    from contractgen import lookup
+    tab = win.search_tab
+    assert tab.number_tokens("10-2020-0123456, 10-2345678") == ["10-2020-0123456", "10-2345678"]
+    assert tab.number_tokens("토마토 재배") is None and tab.number_tokens("2020") is None
+    assert not tab.go.isEnabled() and "인증키" in tab.empty.text()                      # 키 없음
+    monkeypatch.setattr(eg, "get_secret", lambda lib, name: "k")
+    tab.apply_key_state()
+    assert tab.go.isEnabled()
+    found, total = lookup.search_patents("토마토", "k", opener=lambda u, p: SEARCH)
+    tab._done((found, total, [], ("토마토", "전체", 1)), replace=True)
+    assert tab.table.rowCount() == 2 and "57" in tab.status.text() and not tab.more.isHidden()
+    assert tab.table.item(0, 6).text() == "2040. 9. 24." and tab.table.item(0, 5).text() == "2020. 9. 24."
+    tab._done((found, total, [], ("토마토", "전체", 2)), replace=False)                  # 같은 결과는 다시 넣지 않는다
+    assert tab.table.rowCount() == 2
+    tab.table.selectRow(0)
+    tab._add_to_contract()
+    pats = win._input().patents
+    assert [(p.application_number, p.register_number, p.application_date) for p in pats] == \
+        [("10-2020-0123456", "10-2345678", dt.date(2020, 9, 24))] and win.tabs.currentIndex() == 0
+    tab._add_to_contract()                                                               # 두 번 넣지 않는다
+    assert len(win._input().patents) == 1 and "건너뛰었어요" in tab.status.text()
+    tab._copy()
+    from PySide6.QtWidgets import QApplication
+    assert "토마토 재배 방법" in QApplication.clipboard().text()
+    tab.reset()
+    assert tab.table.rowCount() == 0 and tab.results == []
+
+
+def test_ledger_and_laws_dialogs(win, monkeypatch):
+    import contractgen.extras_gui as eg
+    today = dt.date.today()
+    soon = today.replace(year=today.year - 3) + dt.timedelta(days=20)
+    ledger.add(win.lib, _data(start=soon), "a.hwpx", "서식", "7")
+    ledger.add(win.lib, _data(company="다른(주)", bizno="222-22-22222", start=today), "b.hwpx")
+    dlg = eg.LedgerDialog(win.lib, win)
+    assert dlg.table.rowCount() == 2 and dlg.table.item(0, 0).text().startswith("곧 끝남") and "끝나는 계약 1건" in dlg.summary.text()
+    dlg.only.setChecked(True)
+    assert dlg.table.rowCount() == 1 and dlg.table.item(0, 3).text() == "예시(주)"
+    dlg.only.setChecked(False)
+    dlg.find.setText("222")
+    assert dlg.table.rowCount() == 1 and dlg.table.item(0, 3).text() == "다른(주)"
+    dlg.find.clear()
+    monkeypatch.setattr(eg.QMessageBox, "question", staticmethod(lambda *a, **k: eg.QMessageBox.Yes))
+    dlg.table.selectRow(0)
+    dlg._remove()
+    assert dlg.table.rowCount() == 1 and len(ledger.load(win.lib)) == 1
+    win._refresh_expiry()
+    assert win.expiry_banner.isHidden()
+    opened = []
+    ld = eg.LawsDialog(win, opener=opened.append)
+    top = ld.tree.topLevelItem(0)
+    ld._open(top)                                                                        # 묶음 줄은 열지 않는다
+    ld._open(top.child(0))
+    ld._open(top.child(0).child(1))
+    ld.query.setText("국유재산법")
+    ld._search()
+    from urllib.parse import unquote
+    assert [unquote(u).split("법령/")[1] for u in opened] == \
+        ["국가공무원등직무발명의처분ㆍ관리및보상등에관한규정", "국가공무원등직무발명의처분ㆍ관리및보상등에관한규정/제11조", "국유재산법"]

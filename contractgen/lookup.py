@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import re
 import urllib.parse
@@ -95,6 +96,9 @@ class Patent:
     title: str = ""
     status: str = ""                 # 등록·공개·거절·소멸 …
     applicants: list[str] = field(default_factory=list)
+    application_date: _dt.date | None = None   # 출원일 (분할출원은 원출원일 — 존속기간을 세는 날)
+    register_date: _dt.date | None = None
+    abstract: str = ""               # 요약 (검색 결과에만)
 
     def number_text(self) -> str:
         """계약서 문구: 특허등록 제10-2345678호(제10-2020-0123456호) / 특허출원 제10-2020-0123456호"""
@@ -128,6 +132,46 @@ def number_kind(number: str) -> str:
     return "출원" if len(d) == 13 and not d.endswith("0000") else "등록"
 
 
+def _date(text) -> _dt.date | None:
+    """'2020.09.24'·'20200924'·'2020-09-24' → 날짜 (못 읽으면 None)."""
+    d = digits(text or "")
+    try:
+        return _dt.date(int(d[:4]), int(d[4:6]), int(d[6:8])) if len(d) == 8 else None
+    except ValueError:
+        return None
+
+
+SEARCH_FIELDS = {"전체": "word", "발명의 명칭": "inventionTitle", "출원인": "applicant"}
+
+
+def search_patents(query: str, key: str, field_name: str = "전체", page: int = 1, rows: int = 30,
+                   opener=None) -> tuple[list[Patent], int]:
+    """낱말로 특허·실용신안을 찾는다 → (결과, 전체 건수). field_name: '전체'(자유 검색)·'발명의 명칭'·'출원인'."""
+    if not key:
+        raise LookupError("KIPRIS Plus 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
+    query = (query or "").strip()
+    if not query:
+        raise LookupError("검색어를 넣으세요.")
+    root = _xml_items((opener or _get)(f"{KIPRIS}/getAdvancedSearch",
+                                       {SEARCH_FIELDS.get(field_name, "word"): query, "ServiceKey": key,
+                                        "patent": "true", "utility": "true", "numOfRows": str(rows), "pageNo": str(page)}))
+    out = []
+    for it in root.iter("item"):
+        app = digits(it.findtext("applicationNumber") or "")
+        if not app:
+            continue
+        reg = (it.findtext("registerNumber") or "").strip()
+        out.append(Patent(application_number=format_application(app), register_number=format_registration(reg) if reg else "",
+                          title=(it.findtext("inventionTitle") or "").strip(),
+                          status=(it.findtext("registerStatus") or "").strip(),
+                          applicants=[a.strip() for a in re.split(r"[|;]", it.findtext("applicantName") or "") if a.strip()],
+                          application_date=_date(it.findtext("applicationDate")),
+                          register_date=_date(it.findtext("registerDate")),
+                          abstract=(it.findtext("astrtCont") or "").strip()))
+    total = digits(root.findtext(".//totalCount") or "")
+    return out, int(total) if total else len(out)
+
+
 def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -> Patent:
     """출원번호(10-2020-0123456)나 등록번호(10-2345678)로 특허 정보를 찾는다. kind: '출원'/'등록' (없으면 번호 꼴로)."""
     if not key:
@@ -151,7 +195,9 @@ def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -
     if info is None:
         raise LookupError(f"출원번호 {format_application(app)} 의 서지 정보가 없습니다.")
     reg = (info.findtext("registerNumber") or "").strip()
-    return Patent(application_number=format_application(info.findtext("applicationNumber") or app),
+    filed = [x for x in (_date(info.findtext("applicationDate")), _date(info.findtext("originalApplicationDate"))) if x]
+    return Patent(application_date=min(filed) if filed else None, register_date=_date(info.findtext("registerDate")),
+                  application_number=format_application(info.findtext("applicationNumber") or app),
                   register_number=format_registration(reg) if reg else "",
                   title=(info.findtext("inventionTitle") or "").strip(),
                   status=(info.findtext("registerStatus") or "").strip(),
