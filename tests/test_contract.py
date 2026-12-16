@@ -1080,7 +1080,9 @@ def test_update_dialog_is_stable(tmp_path, monkeypatch):
             time.sleep(0.02)
         return tmp_path / "w", tmp_path / "w" / "new"
     monkeypatch.setattr(updater, "prepare", fake_prepare)
-    monkeypatch.setattr(updater, "launch", lambda *a, **k: launched.append(1))
+    monkeypatch.setattr(updater, "launch", lambda *a, **k: launched.append((1, k.get("marker"))))
+    forced = []
+    monkeypatch.setattr(updater, "exit_soon", lambda *a, **k: forced.append(1))   # 진짜로 켜면 시험 자체가 꺼진다
 
     class FakeApp:
         @staticmethod
@@ -1105,7 +1107,8 @@ def test_update_dialog_is_stable(tmp_path, monkeypatch):
     assert dlg.isVisible()
     gate["go"] = True
     pump(1.2)
-    assert launched == [1] and quits == [1] and dlg.title.text() == cg.UpdateDialog.TEXT["restart"]
+    assert [n for n, _ in launched] == [1] and launched[0][1].name == updater.MARKER and forced == [1]
+    assert quits == [1] and dlg.title.text() == cg.UpdateDialog.TEXT["restart"]
     dlg.show_stage({"stage": "download", "got": 1048576, "total": 2 * 1048576})
     assert dlg.bar.value() == 50 and dlg.detail.text() == "1.0 / 2.0 MB"
     dlg.finish()
