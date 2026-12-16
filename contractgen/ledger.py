@@ -38,11 +38,81 @@ def add(lib, data, file: str = "", template: str = "", key: str = "", today: _dt
            "registers": [p.register_number for p in data.patents],
            "titles": [p.title for p in data.patents],
            "start": data.start.isoformat() if data.start else "", "end": end.isoformat() if end else "",
-           "years": data.years, "royalty": data.total_royalty, "template": template, "file": file}
+           "years": data.years, "royalty": data.total_royalty, "template": template, "file": file,
+           "input": _dump(data)}                      # 입력 전체 — 대장에서 불러오거나 갱신 계약을 만들 때 쓴다
     records = [r for r in load(lib) if not _same(r, rec)]
     records.append(rec)
     write_json(_path(lib), records)
     return rec
+
+
+def _dump(data) -> dict:
+    iso = lambda d: d.isoformat() if d else ""       # noqa: E731
+    return {"company": data.company, "ceo": data.ceo, "ceo_title": data.ceo_title, "bizno": data.bizno,
+            "address": data.address, "start": iso(data.start), "years": data.years,
+            "contract_date": iso(data.contract_date), "special": data.special,
+            "patents": [{"application_number": p.application_number, "register_number": p.register_number,
+                         "title": p.title, "holder": p.holder, "application_date": iso(p.application_date)}
+                        for p in data.patents],
+            "products": [{"name": p.name, "quantity": p.quantity, "unit": p.unit, "price": p.price, "share": p.share,
+                          "base_rate": p.base_rate, "gov_share": p.gov_share} for p in data.products]}
+
+
+def _day(s) -> _dt.date | None:
+    try:
+        return _dt.date.fromisoformat(s or "")
+    except (TypeError, ValueError):
+        return None
+
+
+def to_input(rec: dict):
+    """대장 기록 → ContractInput. 입력 전체를 적기 전(1.7.1 까지)의 기록은 대장에 있는 것만 (제품·주소는 빈칸)."""
+    from .contract import ContractInput, PatentRow, Product
+    src = rec.get("input")
+    if not isinstance(src, dict):
+        nums, regs, titles = (rec.get(k) or [] for k in ("patents", "registers", "titles"))
+        pats = [PatentRow(application_number="" if (i < len(regs) and regs[i] == n) else n,
+                          register_number=regs[i] if i < len(regs) else "", title=titles[i] if i < len(titles) else "")
+                for i, n in enumerate(nums)]
+        try:
+            years = max(1, int(rec.get("years") or 1))
+        except (TypeError, ValueError):
+            years = 1
+        return ContractInput(company=rec.get("company") or "", ceo=rec.get("ceo") or "", bizno=rec.get("bizno") or "",
+                             patents=pats, start=_day(rec.get("start")), years=years)
+
+    def num(v, kind, default):
+        try:
+            return kind(v)
+        except (TypeError, ValueError):
+            return default
+    pats = [PatentRow(application_number=str(p.get("application_number") or ""),
+                      register_number=str(p.get("register_number") or ""), title=str(p.get("title") or ""),
+                      holder=str(p.get("holder") or ""), application_date=_day(p.get("application_date")))
+            for p in src.get("patents") or [] if isinstance(p, dict)]
+    prods = [Product(name=str(p.get("name") or ""), quantity=num(p.get("quantity"), int, 0), unit=str(p.get("unit") or "개"),
+                     price=num(p.get("price"), int, 0), share=num(p.get("share"), float, 0.0),
+                     base_rate=num(p.get("base_rate"), float, 3.0), gov_share=num(p.get("gov_share"), float, 100.0))
+             for p in src.get("products") or [] if isinstance(p, dict)]
+    return ContractInput(company=str(src.get("company") or ""), ceo=str(src.get("ceo") or ""),
+                         ceo_title=str(src.get("ceo_title") or "대표이사"), bizno=str(src.get("bizno") or ""),
+                         address=str(src.get("address") or ""), patents=pats, start=_day(src.get("start")),
+                         years=max(1, num(src.get("years"), int, 1)), products=prods,
+                         contract_date=_day(src.get("contract_date")), special=str(src.get("special") or ""))
+
+
+def renewal(rec: dict):
+    """갱신 계약의 입력 — 같은 내용에 실시 시작일만 앞 계약이 끝난 다음 날로 (계약일은 비운다)."""
+    data = to_input(rec)
+    end = end_date(rec) or data.end
+    if end is not None:
+        data.start = end + _dt.timedelta(days=1)
+    data.contract_date = None
+    return data
+
+
+def has_input(rec: dict) -> bool:
+    return isinstance(rec.get("input"), dict)
 
 
 def remove(lib, ids) -> int:

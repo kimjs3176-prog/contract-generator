@@ -561,8 +561,28 @@ class ContractDialog(QDialog):
 
     def _open_ledger(self, only_expiring: bool = False):
         from .extras_gui import LedgerDialog
-        LedgerDialog(self.lib, self, only_expiring=only_expiring).exec()
+        dlg = LedgerDialog(self.lib, self, only_expiring=only_expiring)
+        dlg.exec()
         self._refresh_expiry()
+        if dlg.picked:
+            self.load_from_ledger(*dlg.picked)
+
+    def load_from_ledger(self, rec: dict, renew: bool = False) -> bool:
+        """대장의 계약을 '한 건 만들기'에 불러온다. renew 면 실시 시작일을 그 계약이 끝난 다음 날로."""
+        from . import ledger
+        data = ledger.renewal(rec) if renew else ledger.to_input(rec)
+        what = "갱신 계약으로 불러오기" if renew else "대장에서 불러오기"
+        if not self._load_input(data, rec.get("template") or "", title=what,
+                                name=f"{data.company or '상호 없음'} 계약"):
+            return False
+        notes = []
+        if renew and data.start:
+            notes.append(f"실시 시작일을 앞 계약이 끝난 다음 날({data.start:%Y. %m. %d.})로 맞췄어요. 실시기간·수량·단가를 확인하세요.")
+        if not ledger.has_input(rec):
+            notes.append("예전 버전에서 적힌 계약이라 주소·제품 내용은 대장에 없어요 — 사업자등록번호 [조회]와 제품 표를 채워 주세요.")
+        if notes:
+            QMessageBox.information(self, what, "\n\n".join(notes))
+        return True
 
     def _open_laws(self):
         from .extras_gui import LawsDialog
@@ -1800,10 +1820,15 @@ class ContractDialog(QDialog):
         if not 0 <= row < len(self.batch_items) or self.batch_timer.isActive():
             return False
         it = self.batch_items[row]
-        d = it.data
+        return self._load_input(it.data, it.template, start_date_text=it.start_date or "", title="한 건 만들기로 불러오기",
+                                name=f"계약 {it.key} ({it.data.company or '상호 없음'})")
+
+    def _load_input(self, d, template: str = "", start_date_text: str = "", title: str = "불러오기",
+                    name: str = "") -> bool:
+        """계약 입력(ContractInput)을 '한 건 만들기'에 채운다 — 입력하던 내용이 있으면 먼저 물어본다."""
         cur = self._input()
         if (cur.company or cur.bizno or cur.patents or any(p.name for p in cur.products)) and QMessageBox.question(
-                self, "한 건 만들기로 불러오기", f"'한 건 만들기'에 입력한 내용을 지우고 계약 {it.key} ({d.company or '상호 없음'})을 불러올까요?",
+                self, title, f"'한 건 만들기'에 입력한 내용을 지우고 {name or '이 계약'}을 불러올까요?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
             return False
         self._reset_all(ask=False)
@@ -1811,7 +1836,7 @@ class ContractDialog(QDialog):
         self.company.setText(d.company)
         self.ceo.setText(d.ceo)
         self.address.setText(d.address)
-        self.start_date.setText(it.start_date or "")
+        self.start_date.setText(start_date_text)
         if d.ceo_title:
             self.ceo_title.setCurrentText(d.ceo_title)
         self._filled_ceo, self._filled_company = d.ceo, d.company
@@ -1832,10 +1857,10 @@ class ContractDialog(QDialog):
             self.use_date.setChecked(True)
             self.cdate.setDate(QDate(d.contract_date.year, d.contract_date.month, d.contract_date.day))
         self.special.setPlainText(d.special or "")
-        if it.template:                                # 엑셀에 적은 서식이 있으면 그 서식으로
+        if template:                                   # 적어 둔 서식이 있으면 그 서식으로
             for r in range(self.tpl_list.rowCount()):
                 cell = self.tpl_list.item(r, 0)
-                if cell is not None and cell.text() == it.template:
+                if cell is not None and cell.text() == template:
                     self.tpl_list.selectRow(r)
         self._recalc()
         self.tabs.setCurrentIndex(0)
