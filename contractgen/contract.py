@@ -476,6 +476,63 @@ def unify_style(files: dict, root) -> None:
             mg.set(k, str(round(mm * 283.465)))
 
 
+SIGN_LINE = 250            # 마지막 쪽 서명란 줄 간격(%) — 인장을 찍을 자리가 넉넉하게 (양식은 160~170%)
+SIGN_GAP = 1400            # 서명 구역(농진원·실시권자) 위 여백 (HWPUNIT, 약 5mm)
+
+
+def signature_paras(root) -> list:
+    """마지막 쪽 서명란 문단들: 끝의 '(인)' 줄부터 거슬러 올라가 첫 '농 진 원 :' / '실시권자 :' 줄까지."""
+    paras = [p for p in root if local(p) == "p"]
+    end = next((k for k in range(len(paras) - 1, -1, -1) if re.search(r"\(\s*인\s*\)\s*$", para_text(paras[k]))), None)
+    if end is None:
+        return []
+    start = None
+    for k in range(end, max(-1, end - 10), -1):
+        if re.match(r"\s*(농\s*진\s*원|실시권자|실\s*시\s*권\s*자)\s*[:：]", para_text(paras[k])):
+            start = k
+    return paras[start:end + 1] if start is not None else []
+
+
+def widen_signature(files: dict, root) -> int:
+    """서명란 줄 간격을 넓혀 인장 찍을 자리를 만든다. 서명란 문단의 문단 모양만 복제해 바꾸므로 본문은 그대로.
+    → 바꾼 문단 수."""
+    from .hwpxio import HH
+    paras = signature_paras(root)
+    if not paras or "Contents/header.xml" not in files:
+        return 0
+    hdr = parse_xml(files["Contents/header.xml"])
+    props = {pp.get("id"): pp for pp in hdr.iter(f"{{{HH}}}paraPr")}
+    if not props:
+        return 0
+    parent = next(iter(props.values())).getparent()
+    next_id = max(int(i) for i in props if str(i).isdigit()) + 1
+    made: dict[tuple[str, bool], str] = {}
+    heads = {id(p) for p in paras if re.match(r"\s*(농\s*진\s*원|실시권자|실\s*시\s*권\s*자)\s*[:：]", para_text(p))}
+    for p in paras:
+        old = p.get("paraPrIDRef")
+        if old not in props:
+            continue
+        key = (old, id(p) in heads)
+        if key not in made:
+            pp = copy.deepcopy(props[old])
+            pp.set("id", str(next_id))
+            for ls in pp.iter(f"{{{HH}}}lineSpacing"):
+                if ls.get("type", "PERCENT") == "PERCENT" and int(ls.get("value", "0") or 0) < SIGN_LINE:
+                    ls.set("value", str(SIGN_LINE))
+            if key[1]:                              # 농진원·실시권자 첫 줄 위는 조금 더 띄운다
+                for e in pp.iter():
+                    if local(e) == "prev" and int(e.get("value", "0") or 0) < SIGN_GAP:
+                        e.set("value", str(SIGN_GAP))
+            parent.append(pp)
+            made[key] = str(next_id)
+            next_id += 1
+        p.set("paraPrIDRef", made[key])
+    if made:
+        parent.set("itemCnt", str(len([x for x in parent if local(x) == "paraPr"])))
+        files["Contents/header.xml"] = to_bytes(hdr)
+    return len(paras)
+
+
 _NONE = r"(?:[(（]\s*)?없\s*음(?:\s*[)）])?\.?"           # '없음' / '(없음)' — 앞 빈칸은 남긴다
 
 
@@ -624,6 +681,7 @@ def _finish(pkg, roots: dict, unify: bool) -> bytes:
     first = roots[pkg.section_paths()[0]]
     if unify:
         unify_style(files, first)
+    widen_signature(files, roots[pkg.section_paths()[-1]])
     for sp, root in roots.items():
         files[sp] = to_bytes(root)
     text = "\r\n".join(para_text(p).strip() for p in first.iter(f"{{{HP}}}p") if para_text(p).strip())
