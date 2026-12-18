@@ -298,3 +298,55 @@ def test_status_mark_and_detail(win, monkeypatch):
     monkeypatch.setattr(eg.PatentDetailDialog, "exec", lambda self: self._add())
     tab._detail(0)
     assert any(p.application_number == "10-2022-0000009" for p in win._input().patents)
+
+
+def test_template_card_collapses_and_hides_on_search(win):
+    """서식 목록은 접어 두면 고른 서식 이름만 보이고, 특허 검색 탭에서는 카드를 숨긴다. 펼침 상태는 기억한다."""
+    win.resize(1366, 728)
+    win.show()
+    assert not win.tpl_body.isVisible() and win.tpl_current.isVisible() and "고른 서식" in win.tpl_current.text()
+    assert "목록 펼치기" in win.tpl_toggle.text() and "목록 펼치기" in win.tpl_using.text()
+    win.tpl_toggle.click()
+    assert win.tpl_body.isVisible() and not win.tpl_current.isVisible() and win.lib.config()["tpl_open"] is True
+    win.tpl_toggle.click()
+    win.tabs.setCurrentWidget(win.search_tab)
+    assert not win.tpl_card.isVisible()
+    win.tabs.setCurrentIndex(0)
+    assert win.tpl_card.isVisible()
+    from PySide6.QtWidgets import QApplication
+    QApplication.processEvents()
+    assert win.patents.viewport().height() >= 2 * win.patents.verticalHeader().defaultSectionSize()   # 특허 두 줄은 보인다
+    assert win.special.visibleRegion().boundingRect().height() > 20                                     # 특약사항 칸도
+
+
+def test_dead_patent_mark_clears_when_number_changes(win):
+    from contractgen.lookup import Patent
+    win.add_patents([Patent("10-2010-0006820", "10-1234567", "끝난 발명", "소멸")])
+    cell = win.patents.item(0, 2)
+    assert cell.background().color().name() == "#fff0f0" and not win.patents.item(0, 0).icon().isNull()
+    win.patents.item(0, 0).setText("10-2010-0006821")
+    assert win.patents.item(0, 2).toolTip() == "" and win.patents.item(0, 0).icon().isNull()
+    assert win._input().patents[0].status == ""
+
+
+def test_signature_lines_widened():
+    """마지막 쪽 서명란은 줄 간격을 넓혀 인장 찍을 자리를 만든다 — 본문 문단 모양은 그대로."""
+    import glob, io, zipfile
+    from lxml import etree
+    from contractgen.contract import SIGN_GAP, SIGN_LINE, fill_contract
+    for f in sorted(glob.glob("assets/contract_templates/*.hwpx")):
+        out, _ = fill_contract(f, _data())
+        z = zipfile.ZipFile(io.BytesIO(out))
+        hdr, sec = etree.fromstring(z.read("Contents/header.xml")), etree.fromstring(z.read("Contents/section0.xml"))
+        props = {x.get("id"): x for x in hdr.iter("{*}paraPr")}
+        assert next(hdr.iter("{*}paraProperties")).get("itemCnt") == str(len(props))
+        paras = [p for p in sec if etree.QName(p).localname == "p"]
+        text = lambda p: "".join(p.itertext())                                       # noqa: E731
+        head = next(k for k, p in enumerate(paras) if text(p).lstrip().startswith("농 진 원"))
+        last = max(k for k, p in enumerate(paras) if text(p).rstrip().endswith("(인)"))
+        for p in paras[head:last + 1]:
+            assert {int(e.get("value")) for e in props[p.get("paraPrIDRef")].iter("{*}lineSpacing")} == {SIGN_LINE}, f
+        for p in (paras[head], next(p for p in paras[head:] if text(p).lstrip().startswith("실시권자"))):
+            assert {int(e.get("value")) for e in props[p.get("paraPrIDRef")].iter() if etree.QName(e).localname == "prev"} == {SIGN_GAP}
+        body = next(p for p in paras if "제1조" in text(p))
+        assert all(int(e.get("value")) < SIGN_LINE for e in props[body.get("paraPrIDRef")].iter("{*}lineSpacing"))

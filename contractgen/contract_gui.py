@@ -9,9 +9,9 @@ import datetime as _dt
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QDesktopServices
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon
 from PySide6.QtCore import QUrl
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
@@ -290,8 +290,20 @@ class ContractDialog(QDialog):
         self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
         self.unify.setChecked(cfg.get("contract_unify", True))
         self.unify.toggled.connect(lambda v: self.lib.set_config(contract_unify=v))
-        tl.itemAt(0).layout().addWidget(self.unify)
-        trow = QHBoxLayout()
+        thead = tl.itemAt(0).layout()
+        self.tpl_hint = thead.itemAt(thead.count() - 2).widget()    # 펼쳤을 때만 보이는 안내 글
+        # 접었을 때: 고른 서식 이름 한 줄 + [목록 펼치기] — 작은 화면에서 아래 입력칸이 가려지지 않게
+        self.tpl_current = self._label("", "faint")
+        thead.insertWidget(thead.count() - 1, self.tpl_current)
+        self.tpl_toggle = QPushButton()
+        self.tpl_toggle.setObjectName("small")
+        self.tpl_toggle.setToolTip("서식 목록을 펼치거나 접어요 (서식 고르기·추가·이름 바꾸기는 펼쳐서)")
+        self.tpl_toggle.clicked.connect(lambda: self._set_tpl_open(not self.tpl_body.isVisible()))
+        thead.addWidget(self.unify)
+        thead.addWidget(self.tpl_toggle)
+        self.tpl_body = QWidget()
+        trow = QHBoxLayout(self.tpl_body)
+        trow.setContentsMargins(0, 0, 0, 0)
         # 서식 목록: 칸을 두 번 누르거나 F2 로 이름·파일 이름을 그 자리에서 고친다
         self.tpl_list = QTableWidget(0, 2)
         self.tpl_list.setObjectName("tplList")
@@ -318,8 +330,9 @@ class ContractDialog(QDialog):
             tbtn.addWidget(b_)
         tbtn.addStretch(1)
         trow.addLayout(tbtn)
-        tl.addLayout(trow)
+        tl.addWidget(self.tpl_body)
         outer.addWidget(tcard)
+        self.tpl_card = tcard
 
         self.tabs = QTabWidget()
         self.tabs.setObjectName("contractTabs")
@@ -333,6 +346,9 @@ class ContractDialog(QDialog):
         from .extras_gui import PatentSearchTab
         self.search_tab = PatentSearchTab(self)
         self.tabs.addTab(self.search_tab, "특허 검색")
+        # 특허 검색은 서식과 상관없다 — 서식 카드를 숨겨 결과를 더 보여 준다
+        self.tabs.currentChanged.connect(lambda i: self.tpl_card.setVisible(self.tabs.widget(i) is not self.search_tab))
+        self._set_tpl_open(bool(cfg.get("tpl_open", False)), save=False)
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QFrame.NoFrame)
@@ -431,9 +447,12 @@ class ContractDialog(QDialog):
         prow.addWidget(self.pat_reset)
         l2.addLayout(prow)
         self.patents = self._table(PATENT_COLS, [140, 110, 260, 150])
-        ph = self.patents.horizontalHeader()             # 권리자 칸이 남는 폭을 받고, 출원일은 글 폭만큼
-        ph.setSectionResizeMode(3, QHeaderView.Stretch)
-        ph.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        ph = self.patents.horizontalHeader()             # 발명의 명칭이 남는 폭을 받고, 번호·권리자·출원일은 글 폭만큼
+        ph.setMinimumSectionSize(60)
+        for c in (0, 1, 3, 4):
+            ph.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        ph.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.patents.itemChanged.connect(lambda it: self._unmark_patent(it.row()))
         self.patents.horizontalHeaderItem(4).setToolTip("출원일 (조회하면 채워져요, 예: 2020-09-24). 실시기간이 특허 존속기간"
                                                          "(출원일 + 20년)을 넘는지 확인하는 데 써요. 비워 두면 출원번호의 연도로 봐요.")
         self.patents.horizontalHeaderItem(3).setToolTip("특허권자·출원인 (조회하면 채워져요). 서식 자동 선택에 써요 — "
@@ -873,14 +892,28 @@ class ContractDialog(QDialog):
         if hasattr(self, "batch_auto"):                # 엑셀 목록의 '서식' 미리보기도 새 기본 서식으로
             self._show_batch()
 
+    def _set_tpl_open(self, open_: bool, save: bool = True):
+        """서식 목록 펼치기·접기 (마지막 상태를 기억한다)."""
+        self.tpl_body.setVisible(open_)
+        self.tpl_hint.setVisible(open_)
+        self.tpl_current.setVisible(not open_)
+        self.tpl_toggle.setText("목록 접기 ▴" if open_ else "목록 펼치기 ▾")
+        if save:
+            self.lib.set_config(tpl_open=open_)
+        self._update_using()
+
     def _update_using(self):
         """아래 줄에 지금 고른 서식을 보여 준다 (자동으로 골랐으면 그 까닭도)."""
         sel = self._selected_template()
         name = sel["name"] if sel else "(서식 없음)"
         why = getattr(self, "_auto_why", "")
+        if hasattr(self, "tpl_current"):
+            self.tpl_current.setText(f"고른 서식: <b style='color:#191F28'>{name}</b>")
         for lab, head in ((getattr(self, "tpl_using", None), "서식"), (getattr(self, "batch_using", None), "기본 서식")):
             if lab is not None:
-                tail = (f"자동 · {why}" if why and head == "서식" else "위 서식 목록에서 눌러 바꿔요")
+                opened = self.tpl_body.isVisible() if hasattr(self, "tpl_body") else True
+                tail = (f"자동 · {why}" if why and head == "서식" else
+                        "위 서식 목록에서 눌러 바꿔요" if opened else "위 [목록 펼치기]를 눌러 바꿔요")
                 lab.setText(f"{head}: <b>{name}</b> <span style='color:#8B95A1'>— {tail}</span>")
                 lab.setToolTip(sel["path"] if sel else "")
 
@@ -1386,12 +1419,31 @@ class ContractDialog(QDialog):
             return
         it.setData(Qt.UserRole, (digits(self._cell(self.patents, r, 0)), digits(self._cell(self.patents, r, 1)), status))
         dead = status in DEAD_STATUS
-        for c in range(3):
+        for c in range(self.patents.columnCount()):
             cell = self.patents.item(r, c)
             if cell is not None:
                 cell.setToolTip(f"KIPRIS 등록상태: {status}" + (f" — {DEAD_STATUS[status]}" if dead else ""))
                 if dead:
                     cell.setForeground(QBrush(QColor("#C92A2A")))
+                    cell.setBackground(QBrush(QColor("#FFF0F0")))
+        if dead:                                        # 번호 앞에 경고 표시 (글자는 그대로 — 계약서에 들어가는 값)
+            it.setIcon(self.style().standardIcon(QStyle.SP_MessageBoxWarning))
+
+    def _unmark_patent(self, r: int) -> None:
+        """번호를 고쳐 조회한 상태가 더는 맞지 않으면 빨간 표시를 지운다."""
+        it = self.patents.item(r, 0)
+        if it is None or not it.data(Qt.UserRole) or self._patent_status(r):
+            return
+        self.patents.blockSignals(True)
+        it.setData(Qt.UserRole, None)
+        it.setIcon(QIcon())
+        for c in range(self.patents.columnCount()):
+            cell = self.patents.item(r, c)
+            if cell is not None:
+                cell.setToolTip("")
+                cell.setData(Qt.ForegroundRole, None)
+                cell.setData(Qt.BackgroundRole, None)
+        self.patents.blockSignals(False)
 
     def _patent_status(self, r: int) -> str:
         from .lookup import digits
