@@ -33,6 +33,9 @@ TIMEOUT = 15
 
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
+    "1.9.0": ["자동 업데이트: 켤 때 새 버전이 있으면 뒤에서 알아서 받아 두고, 다음에 프로그램을 켤 때 저절로 설치해요. "
+              "버튼이 [새 버전 x 준비됨]으로 바뀌면 눌러서 바로 다시 시작해 설치할 수도 있어요.",
+              "자동 업데이트는 업데이트 안내 창 아래 칸에서 끄고 켤 수 있어요 (끄면 예전처럼 버튼을 눌러 설치)."],
     "1.8.2": ["계약서 마지막 쪽 서명란(농진원·실시권자)의 줄 간격을 넓혀 인장을 찍기 편해졌어요.",
               "서식 목록을 접어 둘 수 있어요 — 평소에는 고른 서식 이름만 보이고 [목록 펼치기]로 바꿔요. "
               "노트북 화면에서도 계약 특허 표와 특약사항 칸이 가려지지 않아요.",
@@ -610,6 +613,74 @@ def check_pending(lib, current: str = __version__) -> str:
             + (f"설치 기록:\n{tail}\n\n" if tail else "설치 스크립트가 실행되지 않았어요 (보안 프로그램이 막았을 수 있어요).\n\n")
             + "예전 버전은 그대로라 계속 쓸 수 있어요. 프로그램 창을 모두 닫고 다시 업데이트하거나, "
               "프로그램 폴더를 바탕화면·문서 폴더처럼 쓸 수 있는 곳에 두고 다시 시도하세요. 릴리스 페이지에서 직접 받을 수도 있어요.")
+
+
+STAGE_DIR = "update-ready"          # 미리 받아 둔 새 버전을 두는 곳 (설정 폴더 안 — 임시 폴더 정리에 지워지지 않게)
+
+
+def auto_enabled(lib) -> bool:
+    """자동 업데이트(새 버전을 알아서 받아 두고 다음에 켤 때 설치)를 켰는지. 처음에는 켜져 있다."""
+    return bool(lib.config().get("auto_update", True))
+
+
+def stage_work(lib) -> Path:
+    """미리 받기용 작업 폴더 — 지난번에 받다 만 것은 지우고 새로 만든다."""
+    work = Path(lib.home) / STAGE_DIR
+    cleanup(work)
+    work.mkdir(parents=True, exist_ok=True)
+    return work
+
+
+def save_staged(lib, version: str, work: Path, new_dir: Path) -> None:
+    lib.set_config(staged_update={"version": version, "work": str(work), "new_dir": str(new_dir)})
+
+
+def drop_staged(lib) -> None:
+    st = lib.config().get("staged_update") or {}
+    lib.set_config(staged_update={})
+    if st.get("work"):
+        cleanup(Path(st["work"]))
+
+
+def staged(lib, current: str = __version__, exe_name: str | None = None) -> tuple[str, Path, Path] | None:
+    """미리 받아 둔 새 버전 (버전, 작업 폴더, 새 프로그램 폴더). 쓸 수 없으면(이미 그 버전이거나, 파일이 없어졌으면)
+    치우고 None."""
+    st = lib.config().get("staged_update") or {}
+    if not st.get("version"):
+        return None
+    work, new_dir = Path(st.get("work", "")), Path(st.get("new_dir", ""))
+    exe_name = exe_name or Path(sys.executable).name
+    if not is_newer(st["version"], current) or not (new_dir / exe_name).is_file() \
+            or not (new_dir / "_internal").is_dir():
+        drop_staged(lib)
+        return None
+    return st["version"], work, new_dir
+
+
+def apply_staged(lib, current: str = __version__, popen=None, target: Path | None = None,
+                 exe_name: str | None = None) -> str:
+    """켤 때: 미리 받아 둔 새 버전이 있으면 교체 스크립트를 띄우고 그 버전을 돌려준다 (부른 쪽은 바로 끝내야 한다).
+    없거나, 자동 업데이트를 껐거나, 설치할 수 없으면 빈 글 — 그냥 켜면 된다.
+    한 번만 시도한다: 스크립트가 실패해도 다음에 켤 때 다시 붙잡지 않고(check_pending 이 까닭을 알려 준다) 그대로 켜진다."""
+    st = staged(lib, current, exe_name)
+    if st is None:
+        return ""
+    version, work, new_dir = st
+    if not auto_enabled(lib) or (target is None and not can_self_update()):
+        drop_staged(lib)
+        return ""
+    lib.set_config(staged_update={})                     # 한 번만 — 실패해도 되풀이하지 않게
+    log = Path(lib.home) / "update.log"
+    try:
+        log.unlink(missing_ok=True)
+        lib.set_config(pending_update=version)
+        launch(work, new_dir, log=log, version=version, popen=popen, target=target, exe_name=exe_name,
+               marker=Path(lib.home) / MARKER)
+    except OSError:
+        lib.set_config(pending_update="")
+        cleanup(work)
+        return ""
+    return version
 
 
 def cleanup(work: Path) -> None:

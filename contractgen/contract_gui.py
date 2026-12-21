@@ -269,6 +269,7 @@ class ContractDialog(QDialog):
         head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
         self._new_release = None
+        self._auto_state = None                        # 자동 업데이트: None / 'downloading' / 'ready'
         from .updater import after_update_message, check_pending
         failed = check_pending(lib)                    # 지난번 업데이트가 실제로 깔렸는지 (안 됐으면 까닭)
         msg = after_update_message(lib)                # 업데이트하고 처음 켰으면 바뀐 점을 한 번 알려 준다
@@ -689,8 +690,10 @@ class ContractDialog(QDialog):
     def _check_update(self, quiet: bool):
         """새 버전 확인. quiet: 켤 때 자동 확인 — 새 버전이 없거나 실패하면 아무것도 띄우지 않는다."""
         from . import __version__, updater
-        if getattr(self, "_installing", False):          # 설치 중에는 다시 확인·설치하지 않는다
+        if getattr(self, "_installing", False) or self._auto_state == "downloading":   # 설치·미리 받기 중에는 다시 않는다
             return
+        if self._auto_state == "ready" and not quiet:
+            return self._offer_restart()
         if self._new_release is not None and not quiet:
             return self._offer_update(self._new_release)
         self.update_btn.setEnabled(False)
@@ -701,14 +704,16 @@ class ContractDialog(QDialog):
             self.update_btn.setEnabled(True)
             if rel is None:
                 if not quiet:
-                    QMessageBox.information(self, "최신 버전이에요", f"지금 쓰는 {__version__} 이(가) 최신 버전이에요.")
+                    box = QMessageBox(QMessageBox.Information, "최신 버전이에요",
+                                      f"지금 쓰는 {__version__} 이(가) 최신 버전이에요.", QMessageBox.Ok, self)
+                    self._auto_checkbox(box)
+                    box.exec()
                 return
             self._new_release = rel
-            self.update_btn.setText(f"새 버전 {rel.version} 설치")
-            self.update_btn.setObjectName("primary")
-            self.update_btn.style().unpolish(self.update_btn)
-            self.update_btn.style().polish(self.update_btn)
-            if not quiet:
+            self._set_update_btn(f"새 버전 {rel.version} 설치")
+            if quiet and updater.auto_enabled(self.lib) and updater.can_self_update():
+                self._auto_download(rel)          # 자동 업데이트: 알아서 받아 두고 다음에 켤 때 설치
+            elif not quiet:
                 self._offer_update(rel)
 
         def fail(msg):
@@ -718,6 +723,110 @@ class ContractDialog(QDialog):
         w.done.connect(done)
         w.failed.connect(fail)
         w.start()
+
+    def _set_update_btn(self, text: str, primary: bool = True, enabled: bool = True, tip: str = ""):
+        self.update_btn.setText(text)
+        self.update_btn.setEnabled(enabled)
+        self.update_btn.setToolTip(tip or "새 버전이 있는지 확인하고, 있으면 프로그램 안에서 바로 설치해요")
+        self.update_btn.setObjectName("primary" if primary else "")
+        self.update_btn.style().unpolish(self.update_btn)
+        self.update_btn.style().polish(self.update_btn)
+
+    def _auto_checkbox(self, box: QMessageBox) -> QCheckBox:
+        """업데이트 안내 창 아래에 '자동 업데이트' 켜기·끄기 칸을 붙인다 (바로 저장)."""
+        from . import updater
+        cb = QCheckBox("자동 업데이트 — 새 버전을 알아서 받아 두고, 다음에 켤 때 설치")
+        cb.setChecked(updater.auto_enabled(self.lib))
+        cb.toggled.connect(self._set_auto_update)
+        box.setCheckBox(cb)
+        return cb
+
+    def _set_auto_update(self, on: bool):
+        from . import updater
+        self.lib.set_config(auto_update=bool(on))
+        if not on and self._auto_state == "ready":     # 끄면 받아 둔 것은 버리고 직접 설치로
+            updater.drop_staged(self.lib)
+            self._auto_state = None
+            if self._new_release is not None:
+                self._set_update_btn(f"새 버전 {self._new_release.version} 설치")
+
+    def _auto_download(self, rel):
+        """자동 업데이트: 새 버전을 조용히 받아 풀어 둔다. 다 되면 다음에 켤 때 저절로 설치되고,
+        버튼으로 바로 다시 시작해 설치할 수도 있다. 실패하면 조용히 [새 버전 설치] 버튼으로 돌아간다."""
+        from . import updater
+        self._auto_state = "downloading"
+        self._set_update_btn(f"새 버전 {rel.version} 받는 중…", enabled=False,
+                             tip="자동 업데이트 — 새 버전을 뒤에서 받고 있어요. 계속 쓰셔도 돼요.")
+        lib = self.lib
+        w = self._Worker(lambda: updater.prepare(rel, work=updater.stage_work(lib)))
+        self.workers.append(w)
+
+        def done(res):
+            work, new_dir = res
+            updater.save_staged(self.lib, rel.version, work, new_dir)
+            self._auto_state = "ready"
+            self._set_update_btn(f"새 버전 {rel.version} 준비됨",
+                                 tip="새 버전을 받아 두었어요. 다음에 프로그램을 켤 때 저절로 설치돼요. 눌러서 지금 설치할 수도 있어요.")
+
+        def fail(_msg):
+            self._auto_state = None
+            self._set_update_btn(f"새 버전 {rel.version} 설치")
+        w.done.connect(done)
+        w.failed.connect(fail)
+        w.start()
+
+    def _offer_restart(self):
+        """미리 받아 둔 새 버전 — 지금 다시 시작해 설치할지, 다음에 켤 때 설치할지."""
+        from . import __version__, updater
+        st = updater.staged(self.lib)
+        if st is None:                                  # 받아 둔 파일이 없어졌으면 처음부터
+            self._auto_state = None
+            self._new_release = None
+            self._set_update_btn("업데이트 확인", primary=False)
+            return self._check_update(quiet=False)
+        version, work, new_dir = st
+        box = QMessageBox(self)
+        box.setWindowTitle(f"새 버전 {version}")
+        box.setText(f"새 버전 {version} 을(를) 받아 두었어요 (지금 {__version__}).\n\n"
+                    "[지금 다시 시작]을 누르면 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 사라지니 먼저 계약서를 만들어 두세요.\n"
+                    "[다음에 켤 때]를 누르면 지금은 그대로 쓰고, 다음에 프로그램을 켤 때 저절로 설치돼요.")
+        if self._new_release is not None and self._new_release.notes:
+            n = self._new_release.notes
+            box.setDetailedText(n[:1200] + ("…" if len(n) > 1200 else ""))
+        now = box.addButton("지금 다시 시작", QMessageBox.AcceptRole)
+        box.addButton("다음에 켤 때", QMessageBox.RejectRole)
+        self._auto_checkbox(box)
+        box.exec()
+        if box.clickedButton() is not now or self._auto_state != "ready":   # 창에서 자동 업데이트를 껐으면 그대로
+            return
+        self.lib.set_config(staged_update={})          # 지금 설치하니 다음에 켤 때 다시 하지 않게
+        self._installing = True
+        self.update_btn.setEnabled(False)
+        dlg = UpdateDialog(version, 0, self)
+        dlg.show()
+        self._launch_update(version, work, new_dir, dlg, {"stage": "restart", "got": 0, "total": 0},
+                            lambda text: (dlg.finish(), setattr(self, "_installing", False),
+                                          self.update_btn.setEnabled(True),
+                                          QMessageBox.warning(self, "업데이트하지 못했어요", text)))
+
+    def _launch_update(self, version: str, work, new_dir, dlg, state: dict, failed) -> None:
+        """받아 둔 새 버전으로 교체 스크립트를 띄우고 프로그램을 끝낸다. 띄우지 못하면 failed(안내 글)."""
+        from . import updater
+        log = Path(self.lib.home) / "update.log"
+        try:
+            log.unlink(missing_ok=True)                # 이번 설치 기록만 남게
+            self.lib.set_config(pending_update=version)   # 다음에 켰을 때 실제로 깔렸는지 확인
+            # 새 버전이 켜지면 남기는 표식 — 스크립트가 기다렸다가, 안 생기면 예전 버전으로 되돌린다
+            updater.launch(work, new_dir, log=log, version=version, marker=Path(self.lib.home) / updater.MARKER)
+        except OSError as e:
+            self.lib.set_config(pending_update="")
+            updater.cleanup(work)
+            return failed(f"설치를 시작하지 못했어요: {e}")
+        state["stage"] = "restart"
+        dlg.show_stage(state)
+        # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
+        QTimer.singleShot(700, QApplication.instance().quit)
+        updater.exit_soon(6)                     # 조회 중인 작업 등으로 안 끝나면 강제로 — 끝나야 파일을 바꾼다
 
     def _show_changes(self):
         from . import __version__
@@ -764,6 +873,7 @@ class ContractDialog(QDialog):
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.button(QMessageBox.Yes).setText("지금 설치")
         box.button(QMessageBox.No).setText("나중에")
+        self._auto_checkbox(box)
         if box.exec() != QMessageBox.Yes:
             return
         self._install_update(rel)
@@ -797,21 +907,7 @@ class ContractDialog(QDialog):
 
         def done(res):
             work, new_dir = res
-            log = Path(self.lib.home) / "update.log"
-            try:
-                log.unlink(missing_ok=True)            # 이번 설치 기록만 남게
-                self.lib.set_config(pending_update=rel.version)   # 다음에 켰을 때 실제로 깔렸는지 확인
-                # 새 버전이 켜지면 남기는 표식 — 스크립트가 기다렸다가, 안 생기면 예전 버전으로 되돌린다
-                updater.launch(work, new_dir, log=log, version=rel.version, marker=Path(self.lib.home) / updater.MARKER)
-            except OSError as e:
-                self.lib.set_config(pending_update="")
-                updater.cleanup(work)
-                return finish_failed(f"설치를 시작하지 못했어요: {e}")
-            state["stage"] = "restart"
-            dlg.show_stage(state)
-            # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
-            QTimer.singleShot(700, QApplication.instance().quit)
-            updater.exit_soon(6)                     # 조회 중인 작업 등으로 안 끝나면 강제로 — 끝나야 파일을 바꾼다
+            self._launch_update(rel.version, work, new_dir, dlg, state, finish_failed)
 
         def fail(msg):
             finish_failed(msg + f"\n\n릴리스 페이지에서 직접 받을 수도 있어요: {rel.page}")
