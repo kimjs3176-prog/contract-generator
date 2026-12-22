@@ -12,7 +12,7 @@ from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
+                               QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QMenu,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -286,7 +286,7 @@ class ContractDialog(QDialog):
 
         # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
         tcard, tl = self._card("서식", "계약서 서식 (HWPX)",
-                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 누르면 서식 파일 열기 · F2 로 이름 고치기")
+                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 누르면 서식 파일 열기 · 오른쪽 클릭하면 이름 바꾸기·복사 등")
         self.unify = QCheckBox("글꼴·크기·여백 하나로 맞추기")
         self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
         self.unify.setChecked(cfg.get("contract_unify", True))
@@ -315,6 +315,8 @@ class ContractDialog(QDialog):
         self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
         self.tpl_list.setEditTriggers(QAbstractItemView.EditKeyPressed)
         self.tpl_list.cellDoubleClicked.connect(lambda r, _c: self._open_template_file(r))
+        self.tpl_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tpl_list.customContextMenuRequested.connect(self._template_menu_at)
         self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setFixedHeight(26)
@@ -1201,6 +1203,76 @@ class ContractDialog(QDialog):
                 return ""
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         return str(path)
+
+    def _template_menu_at(self, pos):
+        r = self.tpl_list.rowAt(pos.y())
+        if r >= 0:
+            self.tpl_list.setCurrentCell(r, 0)
+        self._template_menu(r).exec(self.tpl_list.viewport().mapToGlobal(pos))
+
+    def _template_menu(self, row: int) -> QMenu:
+        """서식 목록 오른쪽 클릭 메뉴. 빈 곳(row < 0)이면 [서식 추가…]만."""
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        rows = getattr(self, "_tpl_rows", [])
+        if 0 <= row < len(rows):
+            mine, exists = not rows[row].get("builtin"), Path(rows[row]["path"]).exists()
+
+            def add(text, fn, on=True):
+                menu.addAction(text, fn).setEnabled(on)
+            add("열기", lambda: self._open_template_file(row), exists)
+            add("이름 바꾸기", self._rename_template)
+            if mine:                                   # 기본 서식은 프로그램 안 파일이라 파일 쪽 기능은 없다
+                add("파일 이름 바꾸기", lambda: self.tpl_list.editItem(self.tpl_list.item(row, 1)), exists)
+            add("서식 목록에 복사", lambda: self._duplicate_template(row), exists)
+            add("다른 이름으로 저장…", lambda: self._export_template(row), exists)
+            if mine:
+                add("파일이 있는 폴더 열기", lambda: QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(str(Path(rows[row]["path"]).parent))), Path(rows[row]["path"]).parent.exists())
+                menu.addSeparator()
+                add("목록에서 빼기", self._remove_template)
+            menu.addSeparator()
+        menu.addAction("서식 추가…", self._add_template)
+        return menu
+
+    def _duplicate_template(self, row: int) -> str:
+        """서식 파일을 복사해 새 서식으로 목록에 넣고 이름을 바로 고치게 연다 → 새 파일 경로 (못 하면 빈 글).
+        등록한 서식은 같은 폴더에, 기본 서식은 설정 폴더의 '서식' 폴더에 (업데이트해도 남게) 복사한다."""
+        t = self._tpl_rows[row]
+        src = Path(t["path"])
+        folder = Path(self.lib.home) / "서식" if t.get("builtin") else src.parent
+        taken = {x["name"] for x in self._templates()}
+        n = 1
+        while True:                                    # 이름도 파일도 겹치지 않게
+            tail = " 복사본" if n == 1 else f" 복사본 ({n})"
+            name, dst = t["name"] + tail, folder / f"{src.stem}{tail}.hwpx"
+            if name not in taken and not dst.exists():
+                break
+            n += 1
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        except OSError as e:
+            QMessageBox.warning(self, "복사하지 못했어요", f"{dst} 에 복사하지 못했어요.\n\n({e.strerror or e})")
+            return ""
+        self._save_templates(self._user_templates() + [{"name": name, "path": str(dst)}])
+        r = next((i for i, x in enumerate(self._tpl_rows) if x["path"] == str(dst)), None)
+        if r is not None:
+            self.tpl_list.setCurrentCell(r, 0)
+            self.tpl_list.editItem(self.tpl_list.item(r, 0))
+        return str(dst)
+
+    def _export_template(self, row: int):
+        t = self._tpl_rows[row]
+        path, _ = QFileDialog.getSaveFileName(self, "서식 저장", str(Path.home() / Path(t["path"]).name), "한글 문서 (*.hwpx)")
+        if not path or Path(path) == Path(t["path"]):
+            return
+        try:
+            data = Path(t["path"]).read_bytes()
+        except OSError as e:
+            QMessageBox.warning(self, "서식을 읽지 못했어요", str(e.strerror or e))
+            return
+        _write_file(self, path, data, "한글")
 
     def _template_path(self, name: str) -> str:
         return template_aliases(self.lib).get(name, "")

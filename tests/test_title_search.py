@@ -80,3 +80,20 @@ def test_template_double_click_opens_file(win, monkeypatch, tmp_path):
     d._tpl_rows = [{"name": "내 서식", "path": str(mine)}]
     assert Path(d._open_template_file(0)) == mine and opened[-1] == mine
     assert not d.tpl_list.editTriggers() & cg.QAbstractItemView.DoubleClicked
+
+
+def test_template_context_menu_and_duplicate(win):
+    _, _, d = win
+    names = lambda r: [a.text() for a in d._template_menu(r).actions() if a.text()]
+    assert names(-1) == ["서식 추가…"]
+    assert names(0) == ["열기", "이름 바꾸기", "서식 목록에 복사", "다른 이름으로 저장…", "서식 추가…"]
+    n, src = len(d._tpl_rows), Path(d._tpl_rows[0]["path"])
+    base = d._tpl_rows[0]["name"]
+    a, b = Path(d._duplicate_template(0)), Path(d._duplicate_template(0))
+    assert a != b and a.read_bytes() == b.read_bytes() == src.read_bytes()
+    assert a.parent == Path(d.lib.home) / "서식"
+    assert [t["name"] for t in d._tpl_rows[n:]] == [f"{base} 복사본", f"{base} 복사본 (2)"]
+    assert d.tpl_list.currentRow() == n + 1                          # 새 서식이 골라져 이름을 고치는 상태
+    assert {"파일 이름 바꾸기", "파일이 있는 폴더 열기", "목록에서 빼기"} <= set(names(n))
+    c = Path(d._duplicate_template(n))                               # 등록한 서식은 같은 폴더에
+    assert c.parent == a.parent and c.exists()
