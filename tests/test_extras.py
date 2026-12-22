@@ -11,7 +11,7 @@ from contractgen.store import Library
 
 
 def _data(**kw) -> ContractInput:
-    base = dict(company="예시(주)", ceo="홍길동", bizno="123-45-67890", address="서울",
+    base = dict(company="예시(주)", ceo="홍길동", bizno="123-45-67891", address="서울",
                 patents=[PatentRow("10-2020-0123456", "10-2345678", "발명", "대한민국")],
                 start=dt.date(2026, 1, 1), years=3, products=[Product("제품", 1000, "개", 10000, 30, 3, 100)])
     base.update(kw)
@@ -107,7 +107,7 @@ def win(tmp_path, monkeypatch):
 
 def _fill(win, start=(2026, 1, 1)):
     from PySide6.QtCore import QDate
-    win.bizno.setText("123-45-67890"); win.company.setText("예시(주)"); win.ceo.setText("홍길동"); win.address.setText("서울")
+    win.bizno.setText("123-45-67891"); win.company.setText("예시(주)"); win.ceo.setText("홍길동"); win.address.setText("서울")
     win._add_row(win.patents, ["10-2020-0123456", "10-2345678", "발명", "대한민국", "2020-09-24"])
     win.products.setRowCount(0)
     win._add_row(win.products, ["제품", "1,000", "개", "10,000", "30", "3", "100", ""])
@@ -221,7 +221,7 @@ def test_ledger(tmp_path, monkeypatch):
     """만든 계약 목록: 같은 계약은 바꿔 적고, 최근 KEEP 건만 남기고, 입력을 되살린다."""
     lib = Library(tmp_path)
     a = ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a.hwpx", "서식", "1")
-    old = ledger.add(lib, _data(company="다른(주)", bizno="222-22-22222"), "b.hwpx")
+    old = ledger.add(lib, _data(company="다른(주)", bizno="222-22-22227"), "b.hwpx")
     assert a["end"] == "2026-12-31" and a["royalty"] == 90000 and len(ledger.load(lib)) == 2
     ledger.add(lib, _data(start=dt.date(2024, 1, 1)), "a2.hwpx")                 # 같은 계약을 다시 만들면 바꿔 적는다
     recs = ledger.load(lib)
@@ -253,7 +253,7 @@ def test_ledger_dialog_and_laws(win, monkeypatch):
         monkeypatch.setattr(mod.QMessageBox, "information", staticmethod(lambda *a, **k: said.append(a[2])))
         monkeypatch.setattr(mod.QMessageBox, "question", staticmethod(lambda *a, **k: mod.QMessageBox.Yes))
     rec = ledger.add(win.lib, _data(), "a.hwpx", "", "7", today=dt.date(2026, 1, 5))
-    ledger.add(win.lib, _data(company="다른(주)", bizno="222-22-22222"), "b.hwpx", today=dt.date(2026, 3, 1))
+    ledger.add(win.lib, _data(company="다른(주)", bizno="222-22-22227"), "b.hwpx", today=dt.date(2026, 3, 1))
     dlg = eg.LedgerDialog(win.lib, win)
     assert dlg.table.rowCount() == 2 and dlg.table.item(0, 2).text() == "다른(주)" and "2건" in dlg.summary.text()   # 최근 것부터
     dlg._pick()                                                      # 고르지 않으면 알리기만

@@ -34,6 +34,7 @@ def run(argv=None) -> int:
     dlg.setWindowTitle(f"{APP_NAME} {__version__}")
     dlg.showMaximized()                     # 처음부터 크게 — 입력칸을 한 화면에서
     dlg.bizno.setFocus()                    # 켜자마자 사업자등록번호부터 칠 수 있게
+    dlg.start_draft()                       # 입력하던 내용 임시 저장·이어서 하기
     from .updater import mark_started
     mark_started(lib)                       # 업데이트 직후라면 교체 스크립트가 이 표식을 보고 '잘 켜졌다'고 판단한다
     code = app.exec()

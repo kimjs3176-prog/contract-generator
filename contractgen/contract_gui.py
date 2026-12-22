@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayo
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import DEAD_STATUS, ContractInput, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
+from .contract import DEAD_STATUS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
 from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -74,7 +74,7 @@ def check_key(name: str, key: str, opener=None, post=None, get=None) -> str:
     from .lookup import business_statuses
     if name == "datagokr":
         from .lookup import CEO_KEYS, pension_fields
-        business_statuses(["1234567890"], key, post=post)          # 아무 번호나 — 키가 틀리면 401/403
+        business_statuses(["1234567891"], key, post=post)          # 아무 번호나 — 키가 틀리면 401/403
         try:                                                        # 국민연금 사업장은 선택 (개인사업자 보완)
             fields = pension_fields(key, get=get)
             has_ceo = any(f in CEO_KEYS or any(t in f.lower() for t in ("rprs", "repr", "ceo")) for f in fields)
@@ -426,6 +426,11 @@ class ContractDialog(QDialog):
         grid.addWidget(self.address, 3, 1)
         grid.setColumnStretch(1, 1)
         l1.addLayout(grid)
+        self.biz_bad = label("⚠ 사업자등록번호의 검증번호가 맞지 않아요 — 잘못 친 숫자가 있는지 확인하세요.", "faint", wrap=True)
+        self.biz_bad.setStyleSheet("color:#D22030")
+        self.biz_bad.hide()
+        self.bizno.textChanged.connect(self._check_bizno)
+        l1.addWidget(self.biz_bad)
         l1.addWidget(self.biz_status)
         left.addWidget(c1)
 
@@ -806,7 +811,7 @@ class ContractDialog(QDialog):
         box = QMessageBox(self)
         box.setWindowTitle(f"새 버전 {version}")
         box.setText(f"새 버전 {version} 을(를) 받아 두었어요 (지금 {__version__}).\n\n"
-                    "[지금 다시 시작]을 누르면 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 사라지니 먼저 계약서를 만들어 두세요.\n"
+                    "[지금 다시 시작]을 누르면 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 저장해 두니 다시 열린 뒤 이어서 할 수 있어요.\n"
                     "[다음에 켤 때]를 누르면 지금은 그대로 쓰고, 다음에 프로그램을 켤 때 저절로 설치돼요.")
         if self._new_release is not None and self._new_release.notes:
             n = self._new_release.notes
@@ -839,6 +844,7 @@ class ContractDialog(QDialog):
             self.lib.set_config(pending_update="")
             updater.cleanup(work)
             return failed(f"설치를 시작하지 못했어요: {e}")
+        self.save_draft()                          # 다시 열린 뒤 이어서 할 수 있게
         state["stage"] = "restart"
         dlg.show_stage(state)
         # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
@@ -883,7 +889,7 @@ class ContractDialog(QDialog):
         box = QMessageBox(self)
         box.setWindowTitle(f"새 버전 {rel.version}")
         box.setText(f"지금 {__version__} → 새 버전 {rel.version} 을(를) 설치할까요?\n\n"
-                    "내려받은 뒤 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 사라지니 먼저 계약서를 만들어 두세요. "
+                    "내려받은 뒤 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 저장해 두니 다시 열린 뒤 이어서 할 수 있어요. "
                     "등록한 서식·설정·거래처 기록은 그대로예요.")
         if notes:
             box.setDetailedText(notes)
@@ -1105,7 +1111,7 @@ class ContractDialog(QDialog):
     def _check_template(self, path: str, name: str):
         """새 서식을 예시 값으로 채워 보고, 어떤 방식으로 채워지는지·못 채우는 자리를 알려 준다."""
         from .contract import PatentRow, template_report
-        sample = ContractInput(company="예시", ceo="예시", bizno="123-45-67890", address="예시",
+        sample = ContractInput(company="예시", ceo="예시", bizno="123-45-67891", address="예시",
                                patents=[PatentRow("10-2020-0123456", "", "예시")], start=_dt.date.today(), years=1,
                                products=[Product("예시", 1, "개", 1, 1, 3, 100)])
         try:
@@ -1958,6 +1964,70 @@ class ContractDialog(QDialog):
         self._apply_key_state()
         self.pat_no.setFocus()
 
+    def _check_bizno(self, text: str):
+        """10자리를 다 치면 바로 검증번호를 확인한다 (인증키·인터넷 없이)."""
+        self.biz_bad.setVisible(len(digits_of(text)) == 10 and not bizno_ok(text))
+
+    # -- 입력하던 내용 임시 저장 (draft.py)
+    def _draft_state(self) -> dict:
+        from .ledger import _dump
+        sel = self._selected_template()
+        return {"input": _dump(self._input()), "start_date": self.start_date.text().strip(),
+                "template": sel["name"] if sel else ""}
+
+    def start_draft(self):
+        """임시 저장을 시작하고, 꺼진 창이 남긴 입력이 있으면 이어서 할지 묻는다. 프로그램으로 켰을 때만 부른다."""
+        from . import draft
+        self._draft_clean = self._draft_last = None
+        left = draft.leftover(self.lib)
+        self._draft_timer = QTimer(self)
+        self._draft_timer.timeout.connect(self.save_draft)
+        self._draft_timer.start(3000)
+        QApplication.instance().aboutToQuit.connect(self.save_draft)
+        if left:
+            self._offer_draft_later(800, *left)
+
+    def _offer_draft_later(self, ms: int, file: Path, state: dict):
+        # 그 사이에 창을 닫았으면 묻지 않는다 (다음에 켤 때 다시 묻는다)
+        QTimer.singleShot(ms, self, lambda: self._offer_draft(file, state) if self.isVisible() else None)
+
+    def save_draft(self):
+        """바뀌었으면 적는다. 비었거나, 이미 만들었거나, 불러온 그대로면 지운다."""
+        from . import draft
+        if not hasattr(self, "_draft_clean"):
+            return
+        state = self._draft_state()
+        if state["input"] == self._draft_clean or not draft.has_content(self._input()):
+            state = None
+        if state != self._draft_last or (state and not draft.path(self.lib).exists()):
+            draft.save(self.lib, state)
+            self._draft_last = state
+
+    def _draft_settled(self):
+        """지금 입력은 잃어도 되는 상태(만들었음·목록이나 엑셀에서 불러온 그대로)."""
+        if hasattr(self, "_draft_clean"):
+            self._draft_clean = self._draft_state()["input"]
+            self.save_draft()
+
+    def _offer_draft(self, file: Path, state: dict):
+        from . import draft, ledger
+        if QApplication.activeModalWidget() is not None:       # 업데이트 안내 등이 떠 있으면 닫힌 뒤에
+            self._offer_draft_later(500, file, state)
+            return
+        data = ledger.to_input(state)
+        what = data.company or (data.patents[0].title if data.patents else "") or "상호 없음"
+        again = QMessageBox.question(
+            self, "이어서 할까요?", f"지난번에 입력하다 만 내용이 있어요 ({what}).\n불러와서 이어서 할까요?\n\n"
+            "[아니요]를 누르면 그 내용은 지워요.", QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes
+        if again:
+            if not self._load_input(data, state.get("template") or "", start_date_text=state.get("start_date") or "",
+                                    title="이어서 하기", name="지난번 입력"):
+                return                                        # 지금 입력을 지키기로 함 — 다음에 켤 때 다시 묻는다
+            self._draft_clean = None                          # 아직 만들지 않은 내용이니 계속 저장한다
+            self.save_draft()
+        if file != draft.path(self.lib):                      # 내 파일은 save_draft 가 맡는다
+            file.unlink(missing_ok=True)
+
     def _bizno_done(self):
         """사업자번호 칸을 벗어날 때: 꼴 맞추고, 거래처 기록이 있으면 채운다."""
         self.bizno.setText(format_bizno(self.bizno.text()))
@@ -2124,6 +2194,7 @@ class ContractDialog(QDialog):
                     self.tpl_list.selectRow(r)
         self._recalc()
         self.tabs.setCurrentIndex(0)
+        self._draft_settled()
         return True
 
     def _patent_numbers(self) -> set[str]:
@@ -2275,7 +2346,7 @@ class ContractDialog(QDialog):
             return
         over = data.check_notes()
         if over and not confirmed and QMessageBox.question(
-                self, "특허를 확인해 주세요" if data.status_notes() else "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
+                self, "사업자등록번호를 확인해 주세요" if data.bizno_notes() else "특허를 확인해 주세요" if data.status_notes() else "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         sel = self._selected_template()
@@ -2300,13 +2371,14 @@ class ContractDialog(QDialog):
         self.lib.set_config(save_dir=str(Path(path).parent))
         self._remember_partner(data)                  # 다음에 같은 사업자번호면 자동으로 채운다
         self._record_contract(data, path, sel["name"] if sel else "")
+        self._draft_settled()
         msg = f"{Path(path).name} 로 저장했어요."
         if missing:
             msg += "\n\n양식에서 찾지 못해 채우지 못한 자리:\n· " + "\n· ".join(missing)
         if problems:
             msg += "\n\n한글에서 열 때 문제가 될 수 있는 점:\n· " + "\n· ".join(problems[:5])
         if over:
-            msg += "\n\n실시기간 확인:\n· " + "\n· ".join(over)
+            msg += "\n\n확인할 점:\n· " + "\n· ".join(over)
         msg += "\n\n특허번호·발명의 명칭·사업자 정보와 실시료 계산을 한 번 더 확인하세요."
         if not self.pdf.isChecked():
             QMessageBox.information(self, "계약서를 만들었어요", msg)

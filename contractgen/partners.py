@@ -1,7 +1,7 @@
 """거래처 기록: 한 번 넣은 사업자 정보(상호·대표자·직함·주소·개업일자)를 이 PC에 남겨 다음에 자동으로 채운다.
 
 개인사업자는 공공 API 로 상호·대표자·주소를 찾을 수 없으므로, 직접 입력하거나 조회한 값을 사업자등록번호별로 기억한다.
-파일: <설정 폴더>/partners.json  { "1234567890": {"bizno", "company", "ceo", "ceo_title", "address", "start_date", "updated"} }
+파일: <설정 폴더>/partners.json  { "1234567891": {"bizno", "company", "ceo", "ceo_title", "address", "start_date", "updated"} }
 """
 from __future__ import annotations
 
