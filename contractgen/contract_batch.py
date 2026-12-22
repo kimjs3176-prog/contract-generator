@@ -479,13 +479,18 @@ def _write_unique(path: Path, data: bytes, *, paired_pdf: bool = False, retry_lo
         return target
 
 
+STOPPED = "중지해서 만들지 않았어요."
+
+
 def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, out_dir: str | Path,
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
               patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
-              auto_kind: bool = False, partners_lib=None, validate=None, status_post=None) -> Path:
+              auto_kind: bool = False, partners_lib=None, validate=None, status_post=None,
+              stop=None) -> Path:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
     pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
     auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
+    stop() 이 참이 되면 만들던 계약까지만 끝내고 나머지는 만들지 않는다 (결과 엑셀에는 모두 적는다).
     partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
     from tempfile import TemporaryDirectory
@@ -502,6 +507,10 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     maker = None
     with stack:
         for k, it in enumerate(items):
+            if stop is not None and stop():
+                it.output, it.ok = "", False
+                it.notes.append(STOPPED)
+                continue
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
                  patent_lookup, business_lookup, verify, auto_kind, validate, pdf=pdf)
             if it.ok and partners_lib is not None:

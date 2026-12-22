@@ -116,6 +116,9 @@ DEAD_STATUS = {"소멸": "권리가 이미 끝났어요(존속기간 만료·등
                "취하": "취하된 출원이에요.", "포기": "포기된 출원·권리예요.", "무효": "무효가 된 권리예요."}
 
 
+MAX_YEARS = 50                       # 특허 존속기간(20년)보다 넉넉히 — 이보다 길면 연도 등을 잘못 적은 것
+
+
 def add_years(d: _dt.date, years: int) -> _dt.date:
     try:
         return d.replace(year=d.year + years)
@@ -175,7 +178,7 @@ class ContractInput:
 
     @property
     def end(self) -> _dt.date | None:
-        if self.start is None:
+        if self.start is None or self.start.year + self.years > 9999:
             return None
         try:
             nxt = self.start.replace(year=self.start.year + self.years)
@@ -218,7 +221,7 @@ class ContractInput:
 
     def check_notes(self) -> list[str]:
         """만들기 전에 확인할 점 — 사업자등록번호·특허번호 오타, 권리 상태, 날짜, 존속기간, 겹친 제품."""
-        return (self.bizno_notes() + self.number_notes() + self.status_notes() + self.date_notes() + self.term_notes()
+        return (self.bizno_notes() + self.number_notes() + self.twice_notes() + self.status_notes() + self.date_notes() + self.term_notes()
                 + self.product_notes())
 
     def number_notes(self) -> list[str]:
@@ -230,6 +233,17 @@ class ContractInput:
                 d = re.sub(r"[^0-9]", "", text or "")
                 if (text or "").strip() and (len(d) not in sizes or d[:2] not in ("10", "20")):
                     out.append(f"{name} '{text}': 번호 꼴이 맞지 않아요 — 빠지거나 잘못 친 숫자가 있는지 확인하세요 (예: {eg}).")
+        return out
+
+    def twice_notes(self) -> list[str]:
+        """같은 특허를 두 줄에 적었으면 알려 줄 글 (제1조에 두 번 들어간다)."""
+        out, seen = [], set()
+        for p in self.patents:
+            keys = {k for k in (("a", re.sub(r"[^0-9]", "", p.application_number or "")),
+                                ("r", re.sub(r"[^0-9]", "", p.register_number or "")[:9])) if k[1]}
+            if keys & seen:
+                out.append(f"{p.application_number or p.register_number}: 같은 특허가 두 번 들어 있어요. 한 줄을 지우세요.")
+            seen |= keys
         return out
 
     def date_notes(self) -> list[str]:
@@ -265,6 +279,8 @@ class ContractInput:
             out.append("특허마다 출원번호와 발명의 명칭이 필요합니다.")
         if self.start is None or self.years < 1:
             out.append("실시 시작일과 기간(1년 이상)을 입력하세요.")
+        elif self.years > MAX_YEARS:
+            out.append(f"실시기간이 {self.years:,}년이에요 — 잘못 적었는지 확인하세요 ({MAX_YEARS}년까지).")
         if not self.products:
             out.append("제품을 하나 이상 입력하세요.")
         for i, p in enumerate(self.products, 1):

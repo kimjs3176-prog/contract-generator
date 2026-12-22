@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import copy
 import datetime as _dt
+import re
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer
@@ -16,8 +18,8 @@ from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayo
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import DEAD_STATUS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
-from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
+from .contract import DEAD_STATUS, MAX_YEARS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
+from .contract_batch import STOPPED, pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
 from .lookup import digits as digits_of
@@ -485,7 +487,7 @@ class ContractDialog(QDialog):
         self.start.setCalendarPopup(True)
         self.start.setDisplayFormat("yyyy. M. d.")
         self.years = QSpinBox()
-        self.years.setRange(1, 20)
+        self.years.setRange(1, MAX_YEARS)
         self.years.setValue(3)
         self.years.setSuffix("년간")
         self.period = label("", "sub")
@@ -1326,7 +1328,9 @@ class ContractDialog(QDialog):
         self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.batch_table.setWordWrap(False)              # 긴 글은 … 로 줄이고 툴팁에 전체
-        self.batch_table.setToolTip("줄을 두 번 누르면 그 계약을 '한 건 만들기'로 불러와 고쳐서 만들 수 있어요")
+        self.batch_table.setToolTip("줄을 두 번 누르면 그 계약을 '한 건 만들기'로 불러와 고쳐서 만들 수 있어요. 오른쪽 클릭하면 메뉴가 나와요")
+        self.batch_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.batch_table.customContextMenuRequested.connect(self._batch_menu_at)
         self.batch_table.doubleClicked.connect(lambda ix: self._batch_to_single(ix.row()))
         bh = self.batch_table.horizontalHeader()
         for i in (0, 1, 4, 5, 6):
@@ -1383,6 +1387,12 @@ class ContractDialog(QDialog):
         self.batch_now = self._label("", "faint")
         prog.addWidget(self.batch_bar, 1)
         prog.addWidget(self.batch_now)
+        self.batch_stop = QPushButton("중지")
+        self.batch_stop.setObjectName("small")
+        self.batch_stop.setToolTip("만들던 계약까지만 끝내고 멈춰요. 이미 만든 계약서는 그대로 있어요")
+        self.batch_stop.clicked.connect(self._stop_batch)
+        self.batch_stop.hide()
+        prog.addWidget(self.batch_stop)
         b.addLayout(prog)
         self.batch_bar.hide()
         self.batch_now.hide()
@@ -1393,6 +1403,7 @@ class ContractDialog(QDialog):
         self._batch_ran = False
         self._batch_out = ""
         self._batch_progress = None
+        self._batch_stop = False
         self.batch_timer = QTimer(self)
         self.batch_timer.setInterval(150)
         self.batch_timer.timeout.connect(self._batch_tick)
@@ -1421,7 +1432,7 @@ class ContractDialog(QDialog):
         self._batch_path = path
         from .contract_batch import fill_from_partners
         fill_from_partners(self.batch_items, self.lib)   # 개인사업자 등 빈 상호·대표자·주소를 거래처 기록으로 (미리보기에도)
-        self._batch_base = [list(it.notes) for it in self.batch_items]
+        self._batch_base = [(list(it.notes), copy.deepcopy(it.data), it.start_date) for it in self.batch_items]
         self._batch_ran = False
         self.batch_reload.setEnabled(True)
         self.batch_file.setText(f"{Path(path).name} — 계약 {len(self.batch_items)}건")
@@ -1512,7 +1523,31 @@ class ContractDialog(QDialog):
             k, n, key = p
             self.batch_bar.setRange(0, n)
             self.batch_bar.setValue(k)
-            self.batch_now.setText(f"{k + 1}/{n} · {key} 만드는 중…")
+            self.batch_now.setText(f"{k + 1}/{n} · {key} " + ("까지만 만들고 멈춰요…" if self._batch_stop else "만드는 중…"))
+
+    def _stop_batch(self):
+        self._batch_stop = True
+        self.batch_stop.setEnabled(False)
+
+    def _batch_menu_at(self, pos):
+        r = self.batch_table.rowAt(pos.y())
+        if r >= 0:
+            self.batch_table.selectRow(r)
+            self._batch_menu(r).exec(self.batch_table.viewport().mapToGlobal(pos))
+
+    def _batch_menu(self, row: int) -> QMenu:
+        """엑셀 계약 목록 오른쪽 클릭 메뉴."""
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        it, idle = self.batch_items[row], not self.batch_timer.isActive()
+        file = Path(self._batch_out) / it.output.split(", ")[0] if it.ok and it.output and self._batch_out else None
+        notes = self._batch_notes(it)
+        menu.addAction("만든 계약서 열기", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(file)))
+                       ).setEnabled(bool(idle and file and file.exists()))
+        menu.addAction("한 건 만들기로 불러오기", lambda: self._batch_to_single(row)).setEnabled(idle)
+        menu.addAction("확인할 점 복사", lambda: QApplication.clipboard().setText(
+            "\n".join([f"{it.key} {it.data.company}".strip(), *(f"· {n}" for n in notes)]))).setEnabled(bool(notes))
+        return menu
 
     def _run_batch(self):
         out = QFileDialog.getExistingDirectory(self, "계약서를 저장할 폴더", self.lib.config().get("save_dir") or str(Path.home()))
@@ -1525,11 +1560,15 @@ class ContractDialog(QDialog):
         datak = get_secret(self.lib, "datagokr") if self.batch_lookup.isChecked() else ""
         items, unify = self.batch_items, self.unify.isChecked()
         for it, base in zip(items, self._batch_base):   # 다시 만들 때 앞 결과는 지우고 엑셀을 읽었을 때로
-            it.output, it.ok, it.notes = "", False, list(base)
+            it.output, it.ok = "", False                # (조회로 채운 값도 되돌려 다시 조회하고, 알림도 다시 나오게)
+            it.notes, it.data, it.start_date = list(base[0]), copy.deepcopy(base[1]), base[2]
         self.batch_bar.setRange(0, 0)              # 진행 중 표시 (작업은 뒤에서)
         self.batch_bar.show()
         self.batch_now.setText("준비 중…")
         self.batch_now.show()
+        self._batch_stop = False
+        self.batch_stop.setEnabled(True)
+        self.batch_stop.show()
         self.batch_go.setEnabled(False)
         self.batch_reload.setEnabled(False)
         self.batch_reset.setEnabled(False)               # 만드는 중에는 비우지 않게
@@ -1543,7 +1582,8 @@ class ContractDialog(QDialog):
             self._batch_progress = (k, n, key)
         auto = self.batch_auto.isChecked()
         w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify,
-                                           progress=progress, pdf=pdf, auto_kind=auto, partners_lib=self.lib))
+                                           progress=progress, pdf=pdf, auto_kind=auto, partners_lib=self.lib,
+                                           stop=lambda: self._batch_stop))
         self.workers.append(w)
 
         def finish_ui():
@@ -1551,6 +1591,7 @@ class ContractDialog(QDialog):
             self.batch_reset.setEnabled(True)
             self.batch_bar.hide()
             self.batch_now.hide()
+            self.batch_stop.hide()
             self.batch_go.setEnabled(True)
             self.batch_reload.setEnabled(bool(self._batch_path))
 
@@ -1566,7 +1607,8 @@ class ContractDialog(QDialog):
             self._show_batch()
             made = sum(1 for i in items if i.ok)
             extra = f" (PDF {sum(1 for i in items if '.pdf' in i.output)}건)" if pdf else ""
-            QMessageBox.information(self, "다 만들었어요",
+            left = sum(1 for i in items if STOPPED in i.notes)
+            QMessageBox.information(self, f"중지했어요 — {left}건 남음" if left else "다 만들었어요",
                                     f"{len(items)}건 중 {made}건을 만들었어요{extra}.\n결과와 확인할 점은 '{report.name}'에 적어 뒀어요.")
             QDesktopServices.openUrl(QUrl.fromLocalFile(out))
 
@@ -2189,7 +2231,7 @@ class ContractDialog(QDialog):
                                               f"{p.gov_share:g}" if p.gov_share else "", ""])
         if d.start:
             self.start.setDate(QDate(d.start.year, d.start.month, d.start.day))
-        self.years.setValue(max(1, min(20, d.years)))
+        self.years.setValue(max(1, min(MAX_YEARS, d.years)))
         if d.contract_date:
             self.use_date.setChecked(True)
             self.cdate.setDate(QDate(d.contract_date.year, d.contract_date.month, d.contract_date.day))
@@ -2427,8 +2469,9 @@ class ContractDialog(QDialog):
             QMessageBox.warning(self, "만들지 못했어요", f"양식을 읽지 못했어요: {e}")
             return
         problems = verify(out)
+        who = re.sub(r'[\\/:*?"<>|\s]+', " ", data.company).strip(" .")      # 파일 이름에 못 쓰는 글자는 빈칸으로
         default = Path(self.lib.config().get("save_dir") or Path.home()) / \
-            f"통상실시권_실시계약서_{data.company or '실시권자'}.hwpx"
+            f"통상실시권_실시계약서_{who or '실시권자'}.hwpx"
         path, _ = QFileDialog.getSaveFileName(self, "계약서 저장", str(default), "한글 문서 (*.hwpx)")
         if not path:
             return
