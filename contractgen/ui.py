@@ -132,6 +132,42 @@ def label(text: str = "", name: str = "", wrap: bool = False) -> QLabel:
     return lb
 
 
+class StatusLabel(QLabel):
+    """조회 결과 글. 길면 앞의 몇 줄만 보이고 전체는 툴팁으로 — 위의 표를 밀어내거나 겹치지 않게 제 높이를 지킨다."""
+    LINES = 4
+
+    def __init__(self):
+        super().__init__("")
+        self.setObjectName("faint")
+        self.setWordWrap(True)
+        self._full = ""
+        policy = self.sizePolicy()
+        policy.setHeightForWidth(False)
+        self.setSizePolicy(policy)
+
+    def setText(self, text: str) -> None:
+        self._full = text or ""
+        lines = self._full.split("\n")
+        shown = lines if len(lines) <= self.LINES else lines[:self.LINES - 1] + [
+            f"… 외 {len(lines) - self.LINES + 1}가지 — 마우스를 올리면 모두 보여요"]
+        super().setText("\n".join(shown))
+        self.setToolTip(self._full if len(lines) > self.LINES else "")
+        self._fit()
+
+    def text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._fit()
+
+    def hasHeightForWidth(self) -> bool:
+        return False                    # 제 높이는 _fit 이 정한다 — 폭에 따른 높이로 두면 배치가 표의 최소 높이를 빼먹어 겹친다
+
+    def _fit(self) -> None:
+        self.setMinimumHeight(self.heightForWidth(self.width()) if self._full else 0)
+
+
 def hline() -> QFrame:
     ln = QFrame()
     ln.setObjectName("line")

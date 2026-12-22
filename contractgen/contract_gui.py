@@ -224,7 +224,7 @@ def contract_qss() -> str:
 class ContractDialog(QDialog):
     def __init__(self, lib, parent=None):
         super().__init__(parent)
-        from .ui import CARD, Worker, hline, label
+        from .ui import CARD, StatusLabel, Worker, hline, label
         self._Worker, self._label = Worker, label
         self.lib = lib
         self.workers = []
@@ -481,7 +481,7 @@ class ContractDialog(QDialog):
         self.pat_check.clicked.connect(self._recheck_patents)
         prow2.insertWidget(0, self.pat_check)
         self._head_buttons(l2, prow2)
-        self.pat_status = label("", "faint", wrap=True)
+        self.pat_status = StatusLabel()
         l2.addWidget(self.pat_status)
         left.addWidget(c2, 1)
 

@@ -132,3 +132,18 @@ def test_live_only_keeps_result_of_long_title(monkeypatch):
     assert lookup.search_title(hit.title, "K", live=True) == ([hit], 1)
     hit.status = "소멸"
     assert lookup.search_title(hit.title, "K", live=True) == ([], 0) and lookup.search_title(hit.title, "K")[1] == 1
+
+
+def test_long_status_never_covers_the_table(win):
+    app, cg, d = win
+    d.show()
+    text = "\n".join(f"10-2020-000000{i}: 확인할 점" for i in range(9))
+    d.pat_status.setText(text)
+    for w, h in ((1024, 640), (1366, 728)):
+        d.resize(w, h)
+        for _ in range(10):
+            app.processEvents()
+        assert d.pat_status.geometry().top() >= d.patents.geometry().bottom()
+    assert d.pat_status.text() == text == d.pat_status.toolTip()
+    d.pat_status.setText("")
+    assert d.pat_status.minimumHeight() == 0 and not d.pat_status.toolTip()
