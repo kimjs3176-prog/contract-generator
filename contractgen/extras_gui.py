@@ -336,6 +336,99 @@ class LawsDialog(QDialog):
 
 
 # ---------------------------------------------------------------- 특허 검색
+class PatentPickDialog(QDialog):
+    """발명의 명칭으로 찾은 특허 가운데 계약서에 넣을 것을 고른다 → picked (lookup.Patent 목록)."""
+    COLS = ["출원번호", "등록번호", "발명의 명칭", "상태", "출원인·권리자", "출원일"]
+
+    def __init__(self, text: str, found: list, total: int, key: str, parent=None):
+        super().__init__(parent)
+        self.text, self.key, self.total = text, key, total
+        self.results, self.picked, self.page, self.workers = [], [], 1, []
+        self.setWindowTitle("발명의 명칭으로 찾기")
+        self.resize(980, 480)
+        lay = QVBoxLayout(self)
+        self.info = label("", "sub", wrap=True)
+        lay.addWidget(self.info)
+        self.table = _ro_table(self.COLS)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        h = self.table.horizontalHeader()
+        for i in (0, 1, 3, 5):
+            h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        h.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.setColumnWidth(4, 200)
+        self.table.itemSelectionChanged.connect(lambda: self.ok.setEnabled(bool(self._rows())))
+        self.table.doubleClicked.connect(lambda _ix: self._take())
+        lay.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        self.more = QPushButton("더 보기")
+        self.more.clicked.connect(self._more)
+        row.addWidget(self.more)
+        row.addStretch(1)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.reject)
+        row.addWidget(close)
+        self.ok = QPushButton("고른 특허 넣기")
+        self.ok.setObjectName("primary")
+        self.ok.setEnabled(False)
+        self.ok.clicked.connect(self._take)
+        row.addWidget(self.ok)
+        lay.addLayout(row)
+        for b in (self.more, close, self.ok):
+            b.setAutoDefault(False)
+        self._append(found)
+
+    def _append(self, found: list):
+        have = {p.application_number for p in self.results}
+        for p in found:
+            if p.application_number in have:
+                continue
+            self.results.append(p)
+            r = self.table.rowCount()
+            self.table.insertRow(r)
+            for c, v in enumerate([p.application_number, p.register_number, p.title, p.status, ", ".join(p.applicants),
+                                   date_text(p.application_date) if p.application_date else ""]):
+                cell = QTableWidgetItem(v)
+                cell.setToolTip(v)
+                if c == 3 and v:
+                    cell.setForeground(QBrush(QColor(GREEN if v == "등록" else WARN)))
+                self.table.setItem(r, c, cell)
+        self.more.setVisible(bool(found) and len(self.results) < self.total)
+        self.info.setText(f"'{self.text}' — 모두 {self.total:,}건 가운데 {len(self.results):,}건. 넣을 줄을 두 번 누르거나, "
+                          "Ctrl·Shift 로 여러 줄을 골라 [고른 특허 넣기]를 누르세요.")
+
+    def _more(self):
+        from .lookup import search_patents
+        page = self.page + 1
+        self.more.setEnabled(False)
+        w = Worker(lambda: search_patents(self.text, self.key, "발명의 명칭", page))
+        self.workers.append(w)
+
+        def done(res):
+            self.page = page
+            self.more.setEnabled(True)
+            self._append(res[0])
+
+        def fail(msg):
+            self.more.setEnabled(True)
+            QMessageBox.warning(self, "더 찾지 못했어요", msg)
+        w.done.connect(done)
+        w.failed.connect(fail)
+        w.start()
+
+    def done(self, code):                       # 더 찾는 중에 닫아도 스레드가 끝난 뒤 사라지게
+        for w in self.workers:
+            w.wait()
+        super().done(code)
+
+    def _rows(self) -> list[int]:
+        return sorted({i.row() for i in self.table.selectedIndexes()})
+
+    def _take(self):
+        self.picked = [self.results[r] for r in self._rows()]
+        if self.picked:
+            self.accept()
+
+
 class PatentSearchTab(QWidget):
     """계약서와 상관없이 특허만 찾아본다 — 번호(여러 건)나 낱말(발명의 명칭·출원인)로."""
     COLS = ["출원번호", "등록번호", "발명의 명칭", "상태", "출원인·권리자", "출원일", "존속기간 만료 예정"]

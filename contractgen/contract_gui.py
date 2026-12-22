@@ -286,7 +286,7 @@ class ContractDialog(QDialog):
 
         # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
         tcard, tl = self._card("서식", "계약서 서식 (HWPX)",
-                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 눌러 이름·파일 이름 고치기")
+                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 누르면 서식 파일 열기 · F2 로 이름 고치기")
         self.unify = QCheckBox("글꼴·크기·여백 하나로 맞추기")
         self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
         self.unify.setChecked(cfg.get("contract_unify", True))
@@ -305,7 +305,7 @@ class ContractDialog(QDialog):
         self.tpl_body = QWidget()
         trow = QHBoxLayout(self.tpl_body)
         trow.setContentsMargins(0, 0, 0, 0)
-        # 서식 목록: 칸을 두 번 누르거나 F2 로 이름·파일 이름을 그 자리에서 고친다
+        # 서식 목록: 두 번 누르면 서식 파일을 연다 (한글). 이름·파일 이름은 F2 나 [이름 바꾸기]로 그 자리에서 고친다
         self.tpl_list = QTableWidget(0, 2)
         self.tpl_list.setObjectName("tplList")
         self.tpl_list.setHorizontalHeaderLabels(["서식 이름", "파일 이름"])
@@ -313,7 +313,8 @@ class ContractDialog(QDialog):
         self.tpl_list.verticalHeader().setDefaultSectionSize(24)
         self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.tpl_list.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.tpl_list.setEditTriggers(QAbstractItemView.EditKeyPressed)
+        self.tpl_list.cellDoubleClicked.connect(lambda r, _c: self._open_template_file(r))
         self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setFixedHeight(26)
@@ -430,9 +431,9 @@ class ContractDialog(QDialog):
         c2, l2 = self._card("2", "계약 특허", "제1조 — 특허가 여럿이면 줄을 더하세요")
         prow = QHBoxLayout()
         self.pat_no = QLineEdit()
-        self.pat_no.setPlaceholderText("출원번호 또는 등록번호")
+        self.pat_no.setPlaceholderText("출원번호·등록번호")
         self.pat_kind = QComboBox()
-        self.pat_kind.addItems(["번호 꼴로 판단", "출원번호", "등록번호"])
+        self.pat_kind.addItems(["자동 판단", "출원번호", "등록번호", "발명의 명칭"])
         self.pat_btn = QPushButton("조회해서 추가")
         self.pat_btn.setObjectName("soft")
         self.pat_btn.clicked.connect(self._lookup_patent)
@@ -670,9 +671,9 @@ class ContractDialog(QDialog):
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
                                 "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
         self.pat_btn.setText("조회해서 추가" if has_pat else "추가")
-        self.pat_no.setPlaceholderText("출원번호 또는 등록번호")
+        self.pat_no.setPlaceholderText("출원번호·등록번호 또는 발명의 명칭" if has_pat else "출원번호 또는 등록번호")
         self.pat_no.setToolTip("예) 출원번호 10-2020-0123456, 등록번호 10-2345678. 여러 건은 쉼표·띄어쓰기로 나눠 한꺼번에 넣고 "
-                               "Enter 를 누르세요." + ("" if has_pat else " 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요."))
+                               "Enter 를 누르세요." + ("\n발명의 명칭(일부)을 넣으면 찾은 특허 목록에서 골라 넣어요." if has_pat else " 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요."))
         self.pat_status.setText("" if has_pat else
                                 "KIPRIS Plus 인증키가 없어 특허 정보를 직접 입력해요. 표의 칸을 두 번 눌러 고치세요.")
         any_key = has_biz or has_pat
@@ -939,7 +940,7 @@ class ContractDialog(QDialog):
             r = self.tpl_list.rowCount()
             self.tpl_list.insertRow(r)
             name = QTableWidgetItem(t["name"])
-            name.setToolTip("두 번 누르거나 F2 를 눌러 이름을 고쳐요. 엑셀 '서식' 칸에 이 이름을 적어요."
+            name.setToolTip("두 번 누르면 서식 파일을 열어요. F2 를 눌러 이름을 고쳐요. 엑셀 '서식' 칸에 이 이름을 적어요."
                             + (f"\n기본 서식 원래 이름: {t['stem']} (이름을 비우면 되돌아가요)" if t.get("builtin") else ""))
             if t.get("builtin"):
                 file_ = QTableWidgetItem("기본 서식 (프로그램에 들어 있음)")
@@ -950,7 +951,7 @@ class ContractDialog(QDialog):
                 file_ = QTableWidgetItem(Path(t["path"]).stem if ok else f"{Path(t['path']).name} (파일 없음)")
                 if not ok:
                     file_.setFlags(file_.flags() & ~Qt.ItemIsEditable)
-                file_.setToolTip(t["path"] + ("\n두 번 눌러 실제 파일 이름을 바꿔요 (.hwpx 는 그대로)" if ok else ""))
+                file_.setToolTip(t["path"] + ("\n두 번 누르면 파일을 열고, F2 로 실제 파일 이름을 바꿔요 (.hwpx 는 그대로)" if ok else ""))
             self.tpl_list.setItem(r, 0, name)
             self.tpl_list.setItem(r, 1, file_)
         self.tpl_list.blockSignals(False)
@@ -1136,7 +1137,7 @@ class ContractDialog(QDialog):
         if not (0 <= r < len(allt)):
             return None
         if allt[r].get("builtin"):
-            QMessageBox.information(self, "기본 서식", "기본 서식은 목록에서 뺄 수 없어요. 이름은 두 번 눌러 바꿀 수 있어요.")
+            QMessageBox.information(self, "기본 서식", "기본 서식은 목록에서 뺄 수 없어요. 이름은 F2 나 [이름 바꾸기]로 바꿀 수 있어요.")
             return None
         users = self._user_templates()
         return next((i for i, t in enumerate(users) if t["path"] == allt[r]["path"] and t["name"] == allt[r]["name"]), None)
@@ -1156,6 +1157,36 @@ class ContractDialog(QDialog):
         if r is not None:
             items.pop(r)
             self._save_templates(items)
+
+    def _open_template_file(self, row: int) -> str:
+        """서식 목록 줄을 두 번 누르면 그 서식 파일을 한글로 연다 → 연 파일 경로 (못 열면 빈 글).
+        기본 서식은 프로그램 안 파일이 바뀌지 않게 임시 폴더에 복사본을 만들어 연다."""
+        import shutil
+        import tempfile
+        rows = getattr(self, "_tpl_rows", [])
+        if not 0 <= row < len(rows):
+            return ""
+        t = rows[row]
+        src = Path(t["path"])
+        if not src.exists():
+            QMessageBox.warning(self, "서식 열기", f"서식 파일이 없어요:\n{src}")
+            return ""
+        path = src
+        if t.get("builtin"):
+            try:
+                d = Path(tempfile.gettempdir()) / "계약서 서식 보기"
+                d.mkdir(exist_ok=True)
+                path = d / src.name
+                try:
+                    shutil.copyfile(src, path)
+                except PermissionError:
+                    if not path.exists():              # 이미 한글에서 열어 둔 복사본이면 그것을 그대로 연다
+                        raise
+            except OSError as e:
+                QMessageBox.warning(self, "서식 열기", f"서식을 열지 못했어요: {e}")
+                return ""
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        return str(path)
 
     def _template_path(self, name: str) -> str:
         return template_aliases(self.lib).get(name, "")
@@ -2014,11 +2045,57 @@ class ContractDialog(QDialog):
         from .lookup import digits
         return {digits(self._cell(self.patents, r, c)) for r in range(self.patents.rowCount()) for c in (0, 1)} - {""}
 
+    def _is_title(self, text: str) -> bool:
+        """계약 특허 입력칸의 글이 발명의 명칭인지 — '발명의 명칭'을 골랐거나, 자동일 때 글자가 있고 번호다운 긴 숫자가 없으면."""
+        import re
+        if self.pat_kind.currentIndex() == 3:
+            return True
+        return (self.pat_kind.currentIndex() == 0 and bool(re.search(r"[^\W\d_]", text))
+                and not re.search(r"\d(?:-?\d){6,}", text))
+
+    def _search_title(self, text: str, key: str | None):
+        """발명의 명칭으로 찾아 목록에서 고른 특허를 계약 특허 표에 넣는다. 키가 없으면 명칭만 적은 줄을 넣는다."""
+        from .extras_gui import PatentPickDialog
+        from .lookup import search_patents
+        if not key:
+            self._add_row(self.patents, ["", "", text, ""])
+            self.pat_no.clear()
+            self.pat_status.setText("KIPRIS Plus 인증키가 없어 명칭만 넣었어요. 번호는 표에서 직접 적으세요.")
+            return
+        self.pat_status.setText(f"'{text}' 찾는 중…")
+
+        def done(res):
+            found, total = res
+            self.pat_no.setFocus()
+            if not found:
+                self.pat_status.setText(f"발명의 명칭이 '{text}'인 특허를 찾지 못했어요. 낱말을 줄여 다시 찾아 보세요.")
+                return
+            self.pat_status.setText("")
+            dlg = PatentPickDialog(text, found, total, key, self)
+            if not dlg.exec() or not dlg.picked:
+                return
+            added, skipped = self.add_patents(dlg.picked)
+            notes = [f"{added}건을 넣었어요."] if added else []
+            if skipped:
+                notes.append(f"이미 표에 있는 {skipped}건은 건너뛰었어요.")
+            notes += [f"⚠ {p.title}: {DEAD_STATUS[p.status]} 계약할 수 있는 특허인지 확인하세요"
+                      for p in dlg.picked if p.status in DEAD_STATUS]
+            self.pat_status.setText("\n".join(notes))
+            self.pat_no.clear()
+
+        def fail(msg):
+            self.pat_status.setText("")
+            QMessageBox.warning(self, "찾지 못했어요", msg)
+        self._run(lambda: search_patents(text, key, "발명의 명칭"), done, self.pat_btn, fail)
+
     def _lookup_patent(self):
         import re
         from .lookup import digits, format_application, format_registration, kipris_register_number
         key = get_secret(self.lib, "kipris")
-        nos = [n for n in re.split(r"[,;\s]+", self.pat_no.text()) if n]
+        text = self.pat_no.text().strip()
+        if text and self._is_title(text):
+            return self._search_title(text, key)
+        nos = [n for n in re.split(r"[,;\s]+", text) if n]
         kind = {1: "출원", 2: "등록"}.get(self.pat_kind.currentIndex())
         have = self._patent_numbers()
         dup = [n for n in nos if digits(n) in have or kipris_register_number(n) in have
