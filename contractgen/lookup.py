@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -23,6 +24,7 @@ KIPRIS = "https://plus.kipris.or.kr/kipo-api/kipi/patUtiModInfoSearchSevice"
 NTS_STATUS = "https://api.odcloud.kr/api/nts-businessman/v1/status"
 CORP_OUTLINE = "https://apis.data.go.kr/1160100/service/GetCorpBasicInfoService_V2/getCorpOutline_V2"
 TIMEOUT = 15
+RETRY_WAIT = 0.8            # 일시 오류 뒤 다시 하기까지 (초)
 
 
 class LookupError(RuntimeError):     # noqa: A001 — 화면에 그대로 보여 줄 오류
@@ -71,15 +73,35 @@ def _get(url: str, params: dict) -> bytes:
 
 
 def _open(req) -> bytes:
+    """요청 한 번. 서버의 일시 오류(5xx)나 끊긴 연결은 잠깐 뒤 한 번만 더 해 본다 (오래 기다린 시간 초과는 다시 하지 않는다)."""
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.read()
+        return _read(req)
     except urllib.error.HTTPError as e:
+        if e.code < 500:
+            _raise(e)
+    except (urllib.error.URLError, OSError) as e:
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            _raise(e)
+    time.sleep(RETRY_WAIT)
+    try:
+        return _read(req)
+    except OSError as e:                               # URLError·HTTPError·TimeoutError 모두 OSError
+        _raise(e)
+
+
+def _read(req) -> bytes:
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return r.read()
+
+
+def _raise(e):
+    if isinstance(e, urllib.error.HTTPError):
         if e.code in (401, 403):
             raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다. [인증키 설정…]의 키를 확인하세요.") from e
+        if e.code == 429:
+            raise LookupError("조회를 너무 많이 했어요 (하루 사용량이나 속도 제한). 잠시 뒤나 내일 다시 하세요.") from e
         raise LookupError(f"조회 서버 오류 ({e.code}). 잠시 뒤 다시 시도하세요.") from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise LookupError("조회 서버에 연결하지 못했습니다. 인터넷·사내 방화벽을 확인하세요.") from e
+    raise LookupError("조회 서버에 연결하지 못했습니다. 인터넷·사내 방화벽을 확인하세요.") from e
 
 
 def _service_key(key: str) -> str:
@@ -115,7 +137,9 @@ def _xml_items(data: bytes) -> ET.Element:
     code = root.findtext(".//resultCode") or root.findtext(".//successYN")
     msg = root.findtext(".//resultMsg") or ""
     if code not in (None, "00", "Y", "0") and "NORMAL" not in msg.upper():
-        if "KEY" in msg.upper() or code in ("30", "31", "20", "22"):
+        if code == "22" or "LIMITED NUMBER" in msg.upper().replace("_", " "):
+            raise LookupError("KIPRIS 사용량을 다 썼어요. 사용량이 다시 채워진 뒤 조회하거나 KIPRIS Plus 에서 사용량을 확인하세요.")
+        if "KEY" in msg.upper() or code in ("30", "31", "20"):
             raise LookupError("KIPRIS 인증키가 올바르지 않거나 사용 기간이 지났습니다. [인증키 설정…]의 키를 확인하세요.")
         raise LookupError(f"KIPRIS 조회 오류: {msg or code}")
     return root
@@ -145,8 +169,9 @@ SEARCH_FIELDS = {"전체": "word", "발명의 명칭": "inventionTitle", "출원
 
 
 def search_patents(query: str, key: str, field_name: str = "전체", page: int = 1, rows: int = 30,
-                   opener=None) -> tuple[list[Patent], int]:
-    """낱말로 특허·실용신안을 찾는다 → (결과, 전체 건수). field_name: '전체'(자유 검색)·'발명의 명칭'·'출원인'."""
+                   opener=None, live: bool = False) -> tuple[list[Patent], int]:
+    """낱말로 특허·실용신안을 찾는다 → (결과, 전체 건수). field_name: '전체'(자유 검색)·'발명의 명칭'·'출원인'.
+    live: 등록상태가 '등록'인 것만 (소멸·거절·공개 등은 빼고)."""
     if not key:
         raise LookupError("KIPRIS Plus 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
     query = (query or "").strip()
@@ -154,7 +179,8 @@ def search_patents(query: str, key: str, field_name: str = "전체", page: int =
         raise LookupError("검색어를 넣으세요.")
     root = _xml_items((opener or _get)(f"{KIPRIS}/getAdvancedSearch",
                                        {SEARCH_FIELDS.get(field_name, "word"): query, "ServiceKey": key,
-                                        "patent": "true", "utility": "true", "numOfRows": str(rows), "pageNo": str(page)}))
+                                        "patent": "true", "utility": "true", "numOfRows": str(rows), "pageNo": str(page),
+                                        **({"lastvalue": "R"} if live else {})}))
     out = []
     for it in root.iter("item"):
         app = digits(it.findtext("applicationNumber") or "")
@@ -170,6 +196,39 @@ def search_patents(query: str, key: str, field_name: str = "전체", page: int =
                           abstract=(it.findtext("astrtCont") or "").strip()))
     total = digits(root.findtext(".//totalCount") or "")
     return out, int(total) if total else len(out)
+
+
+TITLE_ROWS = 100
+
+
+def flat_title(text: str) -> str:
+    """명칭이 같은지 볼 때 쓰는 꼴 — 띄어쓰기·문장부호·대소문자 차이는 같은 것으로."""
+    return re.sub(r"[\W_]", "", text or "").lower()
+
+
+def patents_titled(title: str, key: str, search=None) -> list[Patent]:
+    """발명의 명칭이 똑같은 특허들. KIPRIS 는 긴 명칭을 통째로 넣으면 '및'·'위한' 같은 말 때문에 못 찾는 일이 많아,
+    못 찾으면 긴 낱말부터 하나씩, 그다음 두 개씩 넣어 찾은 것 가운데 명칭이 같은 것을 고른다."""
+    search = search or search_patents
+    words = sorted(dict.fromkeys(re.findall(r"\w{2,}", title)), key=len, reverse=True)[:4]
+    pairs = [f"{a} {b}" for i, a in enumerate(words) for b in words[i + 1:]]
+    for query in dict.fromkeys([title.strip(), *words, *pairs]):
+        found, total = search(query, key, "발명의 명칭", 1, TITLE_ROWS)
+        same = [p for p in found if flat_title(p.title) == flat_title(title)]
+        if same and total <= TITLE_ROWS:               # 다 받지 못했으면 같은 명칭이 더 있을 수 있다 → 더 좁혀서
+            return same
+        if query in words and 0 < total <= TITLE_ROWS:
+            break                                      # 그 낱말이 든 특허를 다 봤는데 없다 → 더 찾을 필요가 없다
+    return []
+
+
+def search_title(title: str, key: str, page: int = 1, live: bool = False) -> tuple[list[Patent], int]:
+    """발명의 명칭으로 찾는다. 긴 명칭을 통째로 넣어 못 찾으면 patents_titled 로 다시 찾는다 → (결과, 전체 건수)."""
+    found, total = search_patents(title, key, "발명의 명칭", page, live=live)
+    if not found and page == 1 and len(title.split()) > 2:
+        found = [p for p in patents_titled(title, key) if not live or p.status == "등록"]
+        total = len(found)
+    return found, total
 
 
 def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -> Patent:

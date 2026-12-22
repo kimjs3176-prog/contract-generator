@@ -81,32 +81,89 @@ def _num(t: str, kind=float, bad: list | None = None, label: str = ""):
     return v
 
 
+# 한 계약에 하나뿐인 칸 — 첫 줄(처음 적은 줄)의 값을 쓴다. 뒤 줄에 다른 값이 있으면 계약번호를 잘못 적었을 수 있다
+ONE_PER_CONTRACT = ["서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "실시 시작일", "실시기간(년)", "계약일", "특약사항"]
+
+
+def _same_key(name: str, text: str) -> str:
+    """값이 같은지 볼 때 쓰는 꼴 — 띄어쓰기, 번호의 하이픈, 날짜 적는 법 차이는 같은 것으로."""
+    if name == "사업자등록번호":
+        return re.sub(r"[^0-9]", "", text)
+    if name in ("실시 시작일", "계약일"):
+        return str(date_value(text) or text)
+    return re.sub(r"\s", "", text)
+
+
+HEAD_ROWS = 20                                            # 머리행을 찾아볼 줄 수
+TEXT_COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "출원번호", "등록번호", "발명의 명칭",
+                "실시제품명", "단위", "특약사항", "개업일자", "권리자"]
+_XL_ERROR = re.compile(r"#(N/A|REF!|VALUE!|NAME\?|DIV/0!|NULL!|NUM!|SPILL!|CALC!)")
+
+
+def _head_count(row: list[str]) -> int:
+    """줄에 들어 있는 머리글 수."""
+    cells = {re.sub(r"\s", "", x).split("(")[0] for x in row}
+    return len(cells & {re.sub(r"\s", "", c).split("(")[0] for c in COLUMNS})
+
+
+def _same_patent(p: PatentRow, app: str, reg: str, title: str) -> bool:
+    """이미 적은 특허인지 — 번호는 하이픈 차이를 무시하고, 어느 한쪽에 번호가 없으면 명칭으로 본다."""
+    from .lookup import digits, flat_title, format_registration
+    if app and p.application_number:
+        return digits(app) == digits(p.application_number)
+    if reg and p.register_number:
+        return digits(format_registration(reg)) == digits(format_registration(p.register_number))
+    return bool(title and flat_title(title) == flat_title(p.title)
+                and not ((app or reg) and (p.application_number or p.register_number)))
+
+
 def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
     """'계약' 시트 행들 → 계약 목록. 머리행은 이름으로 찾으므로 열 순서가 바뀌어도 된다."""
-    if not rows:
+    if not any(any(x.strip() for x in r) for r in rows):
         return []
-    head = [re.sub(r"\s", "", h) for h in rows[0]]
+    top = next((i for i, r in enumerate(rows[:HEAD_ROWS]) if _head_count(r) >= 2), None)    # 머리행 위에 제목 줄이 있어도 된다
+    if top is None:
+        raise ValueError("'계약번호·상호·출원번호' 같은 머리글이 있는 줄을 찾지 못했어요. "
+                         "[엑셀 양식 내려받기…]로 받은 양식에 적었는지, '계약' 시트가 맞는지 확인하세요.")
+    head = [re.sub(r"\s", "", h) for h in rows[top]]
 
     def col(name):
         key = re.sub(r"\s", "", name)
-        return next((i for i, h in enumerate(head) if h == key or h.startswith(key.split("(")[0])), None)
+        if key in head:                                   # '대표자'가 '대표자직함' 열을 집지 않게, 똑같은 이름이 먼저
+            return head.index(key)
+        return next((i for i, h in enumerate(head) if h.startswith(key.split("(")[0]) and h not in names), None)
+    names = {re.sub(r"\s", "", c) for c in COLUMNS}
     idx = {c: col(c) for c in COLUMNS}
     items: dict[str, BatchItem] = {}
     last_key = ""
-    for n, row in enumerate(rows[1:], start=2):
+    first: dict[str, dict[str, str]] = {}                 # 계약번호 → 처음 적은 값
+    for n, row in enumerate(rows[top + 1:], start=top + 2):
+        broken = [c for c in TEXT_COLUMNS if idx[c] is not None and idx[c] < len(row) and _XL_ERROR.fullmatch(row[idx[c]].strip())]
+        row = ["" if any(i == idx[c] for c in broken) else x for i, x in enumerate(row)]
         g = lambda c: (row[idx[c]].strip() if idx[c] is not None and idx[c] < len(row) else "")
         if not any(x.strip() for x in row):
             continue
-        key = g("계약번호") or last_key or f"{n}행"
+        # 계약번호가 수식 오류면 앞 계약에 섞이지 않게 따로 만든다
+        key = f"{n}행" if "계약번호" in broken else g("계약번호") or last_key or f"{n}행"
         last_key = key
         it = items.setdefault(key, BatchItem(key))
         it.rows.append(n)
+        if broken:
+            it.notes.append(f"{n}행: {'·'.join(broken)} 칸이 엑셀 오류(#N/A 등)라 빈 칸으로 봤어요. 엑셀의 수식을 확인하세요.")
         d = it.data
+        mine = first.setdefault(key, {})
+        fresh = {c for c in ONE_PER_CONTRACT if g(c) and c not in mine}      # 이 줄에서 처음 나온 칸
+        diff = [c for c in ONE_PER_CONTRACT if g(c) and c in mine and _same_key(c, g(c)) != _same_key(c, mine[c])]
+        mine.update({c: g(c) for c in fresh})
+        if diff:
+            it.notes.append(f"{n}행: 같은 계약번호({key})인데 앞줄과 달라요 — "
+                            + ", ".join(f"{c} '{g(c)[:30]}'(앞줄 '{mine[c][:30]}')" for c in diff)
+                            + ". 앞줄 값으로 만드니, 다른 계약이면 계약번호를 고치세요.")
         it.template = it.template or g("서식")
         it.start_date = it.start_date or g("개업일자")
         d.company = d.company or g("상호")
         d.ceo = d.ceo or g("대표자")
-        if g("대표자 직함"):
+        if "대표자 직함" in fresh:
             d.ceo_title = g("대표자 직함")
         d.bizno = d.bizno or g("사업자등록번호")
         d.address = d.address or g("주소")
@@ -116,14 +173,25 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
             if d.start is None:
                 it.notes.append(f"{n}행: 실시 시작일 '{g('실시 시작일')}'을 날짜로 읽지 못했습니다.")
         bad: list[str] = []
-        if g("실시기간(년)"):
-            d.years = max(1, _num(g("실시기간(년)"), int, bad, "실시기간"))
-        if d.contract_date is None and g("계약일"):
+        if "실시기간(년)" in fresh:
+            years = _num(g("실시기간(년)"), int, bad, "실시기간")
+            if years < 1 and not bad:                     # 숫자로 못 읽은 것은 bad 가 알린다
+                it.notes.append(f"{n}행: 실시기간 '{g('실시기간(년)')}'을(를) 쓸 수 없어 1년으로 만들어요. 1년 이상으로 적으세요.")
+            d.years = max(1, years)
+        if "계약일" in fresh:
             d.contract_date = date_value(g("계약일"))
+            if d.contract_date is None:
+                it.notes.append(f"{n}행: 계약일 '{g('계약일')}'을 날짜로 읽지 못해 계약일을 비워 만들어요.")
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
         if app or reg or title:
-            if not any((p.application_number == app and app) or (p.register_number == reg and reg) for p in d.patents):
+            same = next((p for p in d.patents if _same_patent(p, app, reg, title)), None)
+            if same is None:
                 d.patents.append(PatentRow(app, reg, title, g("권리자")))
+            else:                                         # 같은 특허를 다시 적은 줄 — 앞줄에서 빈 칸만 채운다
+                same.application_number = same.application_number or app
+                same.register_number = same.register_number or reg
+                same.title = same.title or title
+                same.holder = same.holder or g("권리자")
         if g("실시제품명") or g("총판매예정수량"):
             d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int, bad, "총판매예정수량"),
                                       g("단위") or "개",
@@ -136,7 +204,8 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
 
 
 def read_contracts(path: str | Path) -> list[BatchItem]:
-    sheets = read_sheets(Path(path).read_bytes(), percentage_columns=("점유율", "기본율", "국가지분율"))
+    sheets = read_sheets(Path(path).read_bytes(), percentage_columns=("점유율", "기본율", "국가지분율"),
+                         header=lambda cells: _head_count(cells) >= 2)      # parse_rows 와 같은 줄을 머리행으로
     rows = next((r for name, r in sheets if name.strip() == "계약"), sheets[0][1] if sheets else [])
     return parse_rows(rows)
 
@@ -192,14 +261,13 @@ def verify_business(item: BatchItem, data_key: str, validate=None) -> None:
 
 def _patent_diff(p, found) -> list[str]:
     """엑셀에 적은 등록번호·발명의 명칭이 KIPRIS 와 다르면 알려 줄 글 (띄어쓰기·문장부호 차이는 같은 것으로)."""
-    from .lookup import digits, format_registration
+    from .lookup import digits, flat_title, format_registration
     no, out = p.application_number or p.register_number, []
     reg = lambda s: digits(format_registration(s)) if s else ""       # noqa: E731
     if p.application_number and p.register_number and reg(p.register_number) != reg(found.register_number):
         out.append(f"{no}: 적은 등록번호 {p.register_number}이(가) KIPRIS 와 달라요 "
                    f"(KIPRIS: {found.register_number or '등록번호 없음'})")
-    flat = lambda s: re.sub(r"[\W_]", "", s or "").lower()             # noqa: E731
-    if p.title and found.title and flat(p.title) != flat(found.title):
+    if p.title and found.title and flat_title(p.title) != flat_title(found.title):
         out.append(f"{no}: 적은 발명의 명칭이 KIPRIS 와 달라요 (KIPRIS: {found.title})")
     return out
 
@@ -216,7 +284,34 @@ def _cached(fn):
     return look
 
 
-def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None) -> None:
+def _merged(patents: list) -> list:
+    """조회로 번호를 채우고 보니 같은 특허인 줄은 하나로 (한 줄은 출원번호, 다른 줄은 등록번호나 명칭만 적었을 때)."""
+    out, seen = [], set()
+    for p in patents:
+        no = re.sub(r"[^0-9]", "", p.application_number or "")
+        if no and no in seen:
+            continue
+        seen.add(no)
+        out.append(p)
+    return out
+
+
+def _number_from_title(item, p, key, title_search) -> None:
+    """번호 없이 명칭만 적은 특허: 명칭이 똑같은 특허가 하나뿐이면 번호를 채운다. 여럿이면 고르지 않고 후보를 알린다."""
+    from .lookup import patents_titled
+    same = patents_titled(p.title, key, title_search)
+    if len(same) == 1:
+        p.application_number = same[0].application_number
+        item.notes.append(f"'{p.title}': 명칭이 똑같은 특허를 찾아 출원번호 {p.application_number}을(를) 넣었어요. 맞는지 확인하세요.")
+    elif same:
+        item.notes.append(f"'{p.title}': 명칭이 똑같은 특허가 {len(same)}건이라 고르지 못했어요 — 출원번호를 적으세요: "
+                          + ", ".join(f"{s.application_number}({s.status or '상태 모름'})" for s in same[:5]))
+    else:
+        item.notes.append(f"'{p.title}': 명칭이 똑같은 특허를 찾지 못했어요. 출원번호를 적으세요.")
+
+
+def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None,
+           title_search=None) -> None:
     """비어 있는 특허·사업자 정보를 조회로 채운다 (키가 있을 때만). 조회 실패는 확인할 점으로 남긴다.
     특허는 다 적은 줄도 조회해 권리 상태를 확인하고, 적은 등록번호·명칭이 KIPRIS 와 다르면 알려 준다 (적은 값은 그대로 쓴다)."""
     from .lookup import LookupError, format_application, format_bizno, lookup_business, lookup_patent
@@ -226,6 +321,10 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
     if kipris_key:
         for p in d.patents:
             try:
+                if p.title and not p.application_number and not p.register_number:
+                    _number_from_title(item, p, kipris_key, title_search)
+                if not p.application_number and not p.register_number:
+                    continue
                 found = patent_lookup(p.application_number or p.register_number, kipris_key,
                                       kind="출원" if p.application_number else "등록")
                 item.notes += _patent_diff(p, found)
@@ -238,7 +337,8 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 if found.status and found.status != "등록" and p.register_number == "" and found.status not in DEAD_STATUS:
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
-                item.notes.append(f"특허 조회 실패({p.application_number or p.register_number}): {e}")
+                item.notes.append(f"특허 조회 실패({p.application_number or p.register_number or p.title}): {e}")
+        d.patents = _merged(d.patents)
     for p in d.patents:
         if re.fullmatch(r"\d{13}", p.application_number or ""):
             p.application_number = format_application(p.application_number)
@@ -394,13 +494,18 @@ def _write_unique(path: Path, data: bytes, *, paired_pdf: bool = False, retry_lo
         return target
 
 
+STOPPED = "중지해서 만들지 않았어요."
+
+
 def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, out_dir: str | Path,
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
               patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
-              auto_kind: bool = False, partners_lib=None, validate=None, status_post=None) -> Path:
+              auto_kind: bool = False, partners_lib=None, validate=None, status_post=None,
+              stop=None) -> Path:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
     pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
     auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
+    stop() 이 참이 되면 만들던 계약까지만 끝내고 나머지는 만들지 않는다 (결과 엑셀에는 모두 적는다).
     partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
     from tempfile import TemporaryDirectory
@@ -417,6 +522,10 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     maker = None
     with stack:
         for k, it in enumerate(items):
+            if stop is not None and stop():
+                it.output, it.ok = "", False
+                it.notes.append(STOPPED)
+                continue
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
                  patent_lookup, business_lookup, verify, auto_kind, validate, pdf=pdf)
             if it.ok and partners_lib is not None:

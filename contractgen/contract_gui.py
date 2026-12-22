@@ -5,19 +5,21 @@
 """
 from __future__ import annotations
 
+import copy
 import datetime as _dt
+import re
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QMenu,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import DEAD_STATUS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
-from .contract_batch import pick_template, read_contracts, run_batch, template_xlsx
+from .contract import DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
+from .contract_batch import STOPPED, pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
 from .lookup import digits as digits_of
@@ -28,6 +30,9 @@ PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가
 PRODUCT_TIPS = ["실시제품명", "총판매예정수량", "수량 단위 (개·병·kg …)", "제품판매단가 (원/단위)", "점유율 (%)", "기본율 (%)",
                 "국가지분율 (%)", "예정 실시료 = 수량 × 단가 × 점유율 × 기본율 × 국가지분율 (자동 계산)"]
 PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭", "권리자", "출원일"]
+PASTE_ALIAS = {"출원인·권리자": "권리자", "총판매예정수량": "판매예정수량", "제품판매단가": "판매단가", "국가지분율": "국가지분",
+               "제품명": "실시제품명"}       # 특허 검색·엑셀 양식의 머리글 → 표의 머리글
+PASTE_TIP = "엑셀·한글 표에서 여러 칸을 복사해 칸을 고른 뒤 Ctrl+V 로 붙여 넣을 수 있어요"
 TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
 
 
@@ -219,7 +224,7 @@ def contract_qss() -> str:
 class ContractDialog(QDialog):
     def __init__(self, lib, parent=None):
         super().__init__(parent)
-        from .ui import CARD, Worker, hline, label
+        from .ui import CARD, StatusLabel, Worker, hline, label
         self._Worker, self._label = Worker, label
         self.lib = lib
         self.workers = []
@@ -461,14 +466,22 @@ class ContractDialog(QDialog):
         for c in (0, 1, 3, 4):
             ph.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         ph.setSectionResizeMode(2, QHeaderView.Stretch)
+        self._table_keys(self.patents, ["", "", "", "", ""])
+        self.patents.setToolTip(PASTE_TIP)
         self.patents.itemChanged.connect(lambda it: self._unmark_patent(it.row()))
         self.patents.horizontalHeaderItem(4).setToolTip("출원일 (조회하면 채워져요, 예: 2020-09-24). 실시기간이 특허 존속기간"
                                                          "(출원일 + 20년)을 넘는지 확인하는 데 써요. 비워 두면 출원번호의 연도로 봐요.")
         self.patents.horizontalHeaderItem(3).setToolTip("특허권자·출원인 (조회하면 채워져요). 서식 자동 선택에 써요 — "
                                                          "예) 대한민국(농림축산검역본부장) → 검역본부 서식")
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
-        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", "", ""])))
-        self.pat_status = label("", "faint", wrap=True)
+        prow2 = self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", "", ""]))
+        self.pat_check = QPushButton("상태 확인")
+        self.pat_check.setToolTip("표에 있는 특허를 KIPRIS 로 다시 조회해 소멸·거절된 것과 등록번호·명칭이 다른 것을 알려 줘요. "
+                                  "빈 칸은 채우고, 적은 값은 그대로 둬요")
+        self.pat_check.clicked.connect(self._recheck_patents)
+        prow2.insertWidget(0, self.pat_check)
+        self._head_buttons(l2, prow2)
+        self.pat_status = StatusLabel()
         l2.addWidget(self.pat_status)
         left.addWidget(c2, 1)
 
@@ -479,7 +492,7 @@ class ContractDialog(QDialog):
         self.start.setCalendarPopup(True)
         self.start.setDisplayFormat("yyyy. M. d.")
         self.years = QSpinBox()
-        self.years.setRange(1, 20)
+        self.years.setRange(1, MAX_YEARS)
         self.years.setValue(3)
         self.years.setSuffix("년간")
         self.period = label("", "sub")
@@ -492,6 +505,8 @@ class ContractDialog(QDialog):
         for i, tip in enumerate(PRODUCT_TIPS):
             self.products.horizontalHeaderItem(i).setToolTip(tip)
         self.products.itemChanged.connect(lambda *_: self._recalc())
+        self._table_keys(self.products, ["", "", "개", "", "", "3", "100", ""])
+        self.products.setToolTip(PASTE_TIP)
         l3.addWidget(self.products, 1)
         self._head_buttons(l3, self._row_buttons(self.products, lambda: self._add_row(
             self.products, ["", "", "개", "", "", "3", "100", ""])))
@@ -677,6 +692,7 @@ class ContractDialog(QDialog):
         self.biz_status.setText("" if has_biz else
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
                                 "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
+        self.pat_check.setVisible(has_pat)
         self.pat_btn.setText("조회해서 추가" if has_pat else "추가")
         self.pat_no.setPlaceholderText("출원번호·등록번호 또는 발명의 명칭" if has_pat else "출원번호 또는 등록번호")
         self.pat_no.setToolTip("예) 출원번호 10-2020-0123456, 등록번호 10-2345678. 여러 건은 쉼표·띄어쓰기로 나눠 한꺼번에 넣고 "
@@ -1319,7 +1335,9 @@ class ContractDialog(QDialog):
         self.batch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.batch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.batch_table.setWordWrap(False)              # 긴 글은 … 로 줄이고 툴팁에 전체
-        self.batch_table.setToolTip("줄을 두 번 누르면 그 계약을 '한 건 만들기'로 불러와 고쳐서 만들 수 있어요")
+        self.batch_table.setToolTip("줄을 두 번 누르면 그 계약을 '한 건 만들기'로 불러와 고쳐서 만들 수 있어요. 오른쪽 클릭하면 메뉴가 나와요")
+        self.batch_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.batch_table.customContextMenuRequested.connect(self._batch_menu_at)
         self.batch_table.doubleClicked.connect(lambda ix: self._batch_to_single(ix.row()))
         bh = self.batch_table.horizontalHeader()
         for i in (0, 1, 4, 5, 6):
@@ -1376,6 +1394,12 @@ class ContractDialog(QDialog):
         self.batch_now = self._label("", "faint")
         prog.addWidget(self.batch_bar, 1)
         prog.addWidget(self.batch_now)
+        self.batch_stop = QPushButton("중지")
+        self.batch_stop.setObjectName("small")
+        self.batch_stop.setToolTip("만들던 계약까지만 끝내고 멈춰요. 이미 만든 계약서는 그대로 있어요")
+        self.batch_stop.clicked.connect(self._stop_batch)
+        self.batch_stop.hide()
+        prog.addWidget(self.batch_stop)
         b.addLayout(prog)
         self.batch_bar.hide()
         self.batch_now.hide()
@@ -1386,6 +1410,7 @@ class ContractDialog(QDialog):
         self._batch_ran = False
         self._batch_out = ""
         self._batch_progress = None
+        self._batch_stop = False
         self.batch_timer = QTimer(self)
         self.batch_timer.setInterval(150)
         self.batch_timer.timeout.connect(self._batch_tick)
@@ -1414,7 +1439,7 @@ class ContractDialog(QDialog):
         self._batch_path = path
         from .contract_batch import fill_from_partners
         fill_from_partners(self.batch_items, self.lib)   # 개인사업자 등 빈 상호·대표자·주소를 거래처 기록으로 (미리보기에도)
-        self._batch_base = [list(it.notes) for it in self.batch_items]
+        self._batch_base = [(list(it.notes), copy.deepcopy(it.data), it.start_date) for it in self.batch_items]
         self._batch_ran = False
         self.batch_reload.setEnabled(True)
         self.batch_file.setText(f"{Path(path).name} — 계약 {len(self.batch_items)}건")
@@ -1431,7 +1456,8 @@ class ContractDialog(QDialog):
         if not it.output:
             notes += [p for p in it.data.problems() if p not in notes and
                       ("출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked())]
-            notes += [n for n in it.data.check_notes() if n not in notes]
+            notes += [n for n in it.data.check_notes() if n not in notes and
+                      (n != NO_ADDRESS or not self.batch_lookup.isChecked())]      # 주소도 조회로 채울 수 있다
         return notes
 
     def _show_batch(self):
@@ -1505,7 +1531,31 @@ class ContractDialog(QDialog):
             k, n, key = p
             self.batch_bar.setRange(0, n)
             self.batch_bar.setValue(k)
-            self.batch_now.setText(f"{k + 1}/{n} · {key} 만드는 중…")
+            self.batch_now.setText(f"{k + 1}/{n} · {key} " + ("까지만 만들고 멈춰요…" if self._batch_stop else "만드는 중…"))
+
+    def _stop_batch(self):
+        self._batch_stop = True
+        self.batch_stop.setEnabled(False)
+
+    def _batch_menu_at(self, pos):
+        r = self.batch_table.rowAt(pos.y())
+        if r >= 0:
+            self.batch_table.selectRow(r)
+            self._batch_menu(r).exec(self.batch_table.viewport().mapToGlobal(pos))
+
+    def _batch_menu(self, row: int) -> QMenu:
+        """엑셀 계약 목록 오른쪽 클릭 메뉴."""
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        it, idle = self.batch_items[row], not self.batch_timer.isActive()
+        file = Path(self._batch_out) / it.output.split(", ")[0] if it.ok and it.output and self._batch_out else None
+        notes = self._batch_notes(it)
+        menu.addAction("만든 계약서 열기", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(file)))
+                       ).setEnabled(bool(idle and file and file.exists()))
+        menu.addAction("한 건 만들기로 불러오기", lambda: self._batch_to_single(row)).setEnabled(idle)
+        menu.addAction("확인할 점 복사", lambda: QApplication.clipboard().setText(
+            "\n".join([f"{it.key} {it.data.company}".strip(), *(f"· {n}" for n in notes)]))).setEnabled(bool(notes))
+        return menu
 
     def _run_batch(self):
         out = QFileDialog.getExistingDirectory(self, "계약서를 저장할 폴더", self.lib.config().get("save_dir") or str(Path.home()))
@@ -1518,11 +1568,15 @@ class ContractDialog(QDialog):
         datak = get_secret(self.lib, "datagokr") if self.batch_lookup.isChecked() else ""
         items, unify = self.batch_items, self.unify.isChecked()
         for it, base in zip(items, self._batch_base):   # 다시 만들 때 앞 결과는 지우고 엑셀을 읽었을 때로
-            it.output, it.ok, it.notes = "", False, list(base)
+            it.output, it.ok = "", False                # (조회로 채운 값도 되돌려 다시 조회하고, 알림도 다시 나오게)
+            it.notes, it.data, it.start_date = list(base[0]), copy.deepcopy(base[1]), base[2]
         self.batch_bar.setRange(0, 0)              # 진행 중 표시 (작업은 뒤에서)
         self.batch_bar.show()
         self.batch_now.setText("준비 중…")
         self.batch_now.show()
+        self._batch_stop = False
+        self.batch_stop.setEnabled(True)
+        self.batch_stop.show()
         self.batch_go.setEnabled(False)
         self.batch_reload.setEnabled(False)
         self.batch_reset.setEnabled(False)               # 만드는 중에는 비우지 않게
@@ -1536,7 +1590,8 @@ class ContractDialog(QDialog):
             self._batch_progress = (k, n, key)
         auto = self.batch_auto.isChecked()
         w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify,
-                                           progress=progress, pdf=pdf, auto_kind=auto, partners_lib=self.lib))
+                                           progress=progress, pdf=pdf, auto_kind=auto, partners_lib=self.lib,
+                                           stop=lambda: self._batch_stop))
         self.workers.append(w)
 
         def finish_ui():
@@ -1544,6 +1599,7 @@ class ContractDialog(QDialog):
             self.batch_reset.setEnabled(True)
             self.batch_bar.hide()
             self.batch_now.hide()
+            self.batch_stop.hide()
             self.batch_go.setEnabled(True)
             self.batch_reload.setEnabled(bool(self._batch_path))
 
@@ -1559,7 +1615,8 @@ class ContractDialog(QDialog):
             self._show_batch()
             made = sum(1 for i in items if i.ok)
             extra = f" (PDF {sum(1 for i in items if '.pdf' in i.output)}건)" if pdf else ""
-            QMessageBox.information(self, "다 만들었어요",
+            left = sum(1 for i in items if STOPPED in i.notes)
+            QMessageBox.information(self, f"중지했어요 — {left}건 남음" if left else "다 만들었어요",
                                     f"{len(items)}건 중 {made}건을 만들었어요{extra}.\n결과와 확인할 점은 '{report.name}'에 적어 뒀어요.")
             QDesktopServices.openUrl(QUrl.fromLocalFile(out))
 
@@ -1591,6 +1648,68 @@ class ContractDialog(QDialog):
             t.setColumnWidth(i, w)
         h.setSectionResizeMode(len(cols) - 1, QHeaderView.Stretch)
         return t
+
+    @staticmethod
+    def _grid_text(text: str) -> list[list[str]]:
+        """엑셀·한글 표에서 복사한 글 → 줄·칸 (칸 안의 줄바꿈은 빈칸으로).
+        가운데 빈 줄은 그대로 둔다 — 빼면 뒤의 값이 한 줄씩 밀려 엉뚱한 특허·제품에 들어간다. 끝의 빈 줄만 뺀다."""
+        import csv
+        import io
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        rows = csv.reader(io.StringIO(text), dialect="excel-tab") if text.count('"') % 2 == 0 else \
+            [ln.split("\t") for ln in text.split("\n")]                # 짝이 안 맞는 따옴표는 그냥 글자
+        out = [[re.sub(r"\s+", " ", c).strip() for c in r] for r in rows]
+        while out and not any(out[-1]):
+            out.pop()
+        return [r or [""] for r in out]
+
+    def _table_keys(self, table, blank: list[str]):
+        """표에서 Ctrl+C(고른 줄 복사)·Ctrl+V(엑셀 등에서 복사한 여러 칸 붙여넣기). 칸을 고치는 중에는 그 칸의 글만 다룬다."""
+        for seq, fn in ((QKeySequence.Copy, lambda: self._copy_rows(table)),
+                        (QKeySequence.Paste, lambda: self._paste_rows(table, blank))):
+            sc = QShortcut(QKeySequence(seq), table)
+            sc.setContext(Qt.WidgetShortcut)
+            sc.activated.connect(fn)
+
+    def _copy_rows(self, table):
+        rows = sorted({i.row() for i in table.selectedIndexes()})
+        if rows:
+            QApplication.clipboard().setText("\n".join("\t".join(self._cell(table, r, c) for c in range(table.columnCount()))
+                                                       for r in rows))
+
+    def _paste_rows(self, table, blank: list[str]) -> int:
+        """클립보드의 표를 지금 칸부터 채운다. 줄이 모자라면 더한다. 머리글 줄이 있으면 머리글 이름에 맞는 열에 넣고
+        표에 없는 열(특허 검색의 '상태' 등)은 버린다 → 붙인 줄 수."""
+        grid = self._grid_text(QApplication.clipboard().text())
+        flat = lambda s: re.sub(r"[\s%]|\(.*?\)", "", s)              # noqa: E731
+        last = table.columnCount() - (1 if table is self.products else 0)   # 예정 실시료는 계산하는 칸
+        heads = {flat(table.horizontalHeaderItem(c).text()): c for c in range(table.columnCount())}
+        cols = [heads.get(PASTE_ALIAS.get(flat(c), flat(c))) for c in grid[0]] if grid else []
+        named = sum(c is not None for c in cols) >= min(2, len(cols) or 1)
+        if named:
+            grid = grid[1:]
+        if not grid:
+            return 0
+        top, left = max(0, table.currentRow()), max(0, table.currentColumn())
+        width = max(map(len, grid))
+        if width > 1 and width > last - left:
+            left = 0                                                   # 줄째로 복사한 것은 첫 칸부터
+        for i, cells in enumerate(grid):
+            r = top + i
+            if r >= table.rowCount():
+                self._add_row(table, blank)
+            table.blockSignals(True)
+            for i_col, v in enumerate(cells):
+                c = (cols[i_col] if i_col < len(cols) else None) if named else left + i_col
+                if c is not None and c < last:
+                    if table.item(r, c) is None:
+                        table.setItem(r, c, QTableWidgetItem())
+                    table.item(r, c).setText(v)
+            table.blockSignals(False)
+            if table is self.patents:
+                self._unmark_patent(r)
+        self._recalc()
+        return len(grid)
 
     @staticmethod
     def _head_buttons(card_lay, row):
@@ -2178,11 +2297,11 @@ class ContractDialog(QDialog):
             for p in d.products:
                 self._add_row(self.products, [p.name, f"{p.quantity:,}" if p.quantity else "", p.unit,
                                               f"{p.price:,}" if p.price else "", f"{p.share:g}" if p.share else "",
-                                              f"{p.base_rate:g}" if p.base_rate else "",
+                                              f"{p.base_rate:g}",
                                               f"{p.gov_share:g}" if p.gov_share else "", ""])
         if d.start:
             self.start.setDate(QDate(d.start.year, d.start.month, d.start.day))
-        self.years.setValue(max(1, min(20, d.years)))
+        self.years.setValue(max(1, min(MAX_YEARS, d.years)))
         if d.contract_date:
             self.use_date.setChecked(True)
             self.cdate.setDate(QDate(d.contract_date.year, d.contract_date.month, d.contract_date.day))
@@ -2202,6 +2321,59 @@ class ContractDialog(QDialog):
         from .lookup import digits
         return {digits(self._cell(self.patents, r, c)) for r in range(self.patents.rowCount()) for c in (0, 1)} - {""}
 
+    def _recheck_patents(self):
+        """표에 있는 특허(직접 적었거나 예전 계약에서 불러온 것 포함)의 지금 상태를 조회한다."""
+        from .contract_batch import _patent_diff
+        key = get_secret(self.lib, "kipris")
+        nos = [(self._cell(self.patents, r, 0), self._cell(self.patents, r, 1)) for r in range(self.patents.rowCount())]
+        nos = list(dict.fromkeys(n for n in nos if any(n)))
+        if not nos:
+            self.pat_status.setText("확인할 특허가 없어요. 번호를 먼저 넣으세요.")
+            return
+        self.pat_status.setText(f"상태 확인 중… ({len(nos)}건)")
+
+        def work():
+            out = {}
+            for app, reg in nos:
+                try:
+                    out[app, reg] = lookup_patent(app or reg, key or "", kind="출원" if app else "등록")
+                except LookupError as e:
+                    out[app, reg] = str(e)
+            return out
+
+        def done(results):
+            notes, good = [], 0
+            for r in range(self.patents.rowCount()):           # 조회하는 사이에 줄을 고치거나 지웠을 수 있어 번호로 맞춘다
+                app, reg = self._cell(self.patents, r, 0), self._cell(self.patents, r, 1)
+                p = results.get((app, reg))
+                if p is None:
+                    continue
+                if isinstance(p, str):
+                    notes.append(f"{app or reg}: {p}")
+                    continue
+                diff = _patent_diff(PatentRow(app, reg, self._cell(self.patents, r, 2)), p)
+                for c, v in enumerate(self._patent_cells(p)):
+                    if v and not self._cell(self.patents, r, c):
+                        self.patents.setItem(r, c, QTableWidgetItem(v))
+                it = self.patents.item(r, 0)
+                if it.data(Qt.UserRole):                       # 예전 표시를 지우고 새로 붙인다
+                    it.setData(Qt.UserRole, ("", "", ""))
+                self._unmark_patent(r)
+                self._mark_patent(r, p.status)
+                if p.status in DEAD_STATUS:
+                    diff.insert(0, f"⚠ {app or reg}: 등록상태 '{p.status}' — {DEAD_STATUS[p.status]}")
+                notes += diff
+                good += not diff
+            if good:
+                notes.insert(0, f"✔ {good}건은 이상 없어요.")
+            self.pat_status.setText("\n".join(notes))
+            self._recalc()
+
+        def fail(msg):
+            self.pat_status.setText("")
+            QMessageBox.warning(self, "확인하지 못했어요", msg)
+        self._run(work, done, self.pat_check, fail)
+
     def _is_title(self, text: str) -> bool:
         """계약 특허 입력칸의 글이 발명의 명칭인지 — '발명의 명칭'을 골랐거나, 자동일 때 글자가 있고 번호다운 긴 숫자가 없으면."""
         import re
@@ -2213,7 +2385,7 @@ class ContractDialog(QDialog):
     def _search_title(self, text: str, key: str | None):
         """발명의 명칭으로 찾아 목록에서 고른 특허를 계약 특허 표에 넣는다. 키가 없으면 명칭만 적은 줄을 넣는다."""
         from .extras_gui import PatentPickDialog
-        from .lookup import search_patents
+        from .lookup import search_title
         if not key:
             self._add_row(self.patents, ["", "", text, ""])
             self.pat_no.clear()
@@ -2243,7 +2415,7 @@ class ContractDialog(QDialog):
         def fail(msg):
             self.pat_status.setText("")
             QMessageBox.warning(self, "찾지 못했어요", msg)
-        self._run(lambda: search_patents(text, key, "발명의 명칭"), done, self.pat_btn, fail)
+        self._run(lambda: search_title(text, key), done, self.pat_btn, fail)
 
     def _lookup_patent(self):
         import re
@@ -2346,7 +2518,7 @@ class ContractDialog(QDialog):
             return
         over = data.check_notes()
         if over and not confirmed and QMessageBox.question(
-                self, "사업자등록번호를 확인해 주세요" if data.bizno_notes() else "특허를 확인해 주세요" if data.status_notes() else "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
+                self, "사업자등록번호를 확인해 주세요" if data.bizno_notes() else "특허를 확인해 주세요" if data.status_notes() else "만들기 전에 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         sel = self._selected_template()
@@ -2361,8 +2533,9 @@ class ContractDialog(QDialog):
             QMessageBox.warning(self, "만들지 못했어요", f"양식을 읽지 못했어요: {e}")
             return
         problems = verify(out)
+        who = re.sub(r'[\\/:*?"<>|\s]+', " ", data.company).strip(" .")      # 파일 이름에 못 쓰는 글자는 빈칸으로
         default = Path(self.lib.config().get("save_dir") or Path.home()) / \
-            f"통상실시권_실시계약서_{data.company or '실시권자'}.hwpx"
+            f"통상실시권_실시계약서_{who or '실시권자'}.hwpx"
         path, _ = QFileDialog.getSaveFileName(self, "계약서 저장", str(default), "한글 문서 (*.hwpx)")
         if not path:
             return

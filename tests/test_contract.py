@@ -435,7 +435,7 @@ def test_template_selected_in_list_is_used(tmp_path, monkeypatch):
     used = []
     monkeypatch.setattr(cg, "fill_contract", lambda path, data, unify=True: used.append(path) or (_ for _ in ()).throw(RuntimeError("stop")))
     monkeypatch.setattr(cg.QMessageBox, "warning", staticmethod(lambda *a, **k: None))
-    d2._input = lambda: _input()
+    d2._input = lambda: _input(contract_date=None)
     d2._make()
     assert used == [want["path"]]
 

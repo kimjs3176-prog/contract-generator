@@ -64,16 +64,24 @@ def _percentage_text(value: str, style: bool | None) -> str:
     return "백분율 값을 확인하세요"
 
 
-def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> list[tuple[str, list[list[str]]]]:
-    """[(시트 이름, 행들)] — 숨긴 시트는 뺀다. 옵션을 켜면 백분율 서식 숫자는 표시 단위로 읽는다."""
+def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = (),
+                header=None) -> list[tuple[str, list[list[str]]]]:
+    """[(시트 이름, 행들)] — 숨긴 시트는 뺀다. 옵션을 켜면 백분율 서식 숫자는 표시 단위로 읽는다.
+    header(칸 글 목록) → 머리행인지. 머리행 위에 안내 줄이 있을 때 비율 열을 엉뚱한 줄에서 정하지 않게 (없으면 첫 줄)."""
     out = []
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise ValueError("엑셀 통합 문서(.xlsx)가 아니에요. 예전 형식(.xls)이거나 암호가 걸린 파일이면, 엑셀에서 열어 "
+                         "암호를 풀고 [다른 이름으로 저장] → 'Excel 통합 문서 (*.xlsx)'로 저장한 뒤 다시 고르세요.")
     with zipfile.ZipFile(io.BytesIO(data)) as z:
+        if "xl/workbook.xml" not in z.namelist():
+            raise ValueError("엑셀 통합 문서(.xlsx)가 아니에요. 엑셀에서 'Excel 통합 문서 (*.xlsx)'로 저장한 파일을 고르세요.")
         names = set(z.namelist())
         pct_styles = _percentage_styles(z.read("xl/styles.xml")) if percentage_columns and "xl/styles.xml" in names else []
         shared: list[str] = []
         if "xl/sharedStrings.xml" in names:
             for si in etree.fromstring(z.read("xl/sharedStrings.xml")).iter(f"{_XL}si"):
-                shared.append("".join(t.text or "" for t in si.iter(f"{_XL}t")))
+                shared.append("".join(t.text or "" for t in si.iter(f"{_XL}t")
+                                      if t.getparent().tag != f"{_XL}rPh"))
         wb = etree.fromstring(z.read("xl/workbook.xml"))
         rels = {}
         if "xl/_rels/workbook.xml.rels" in names:
@@ -88,6 +96,7 @@ def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> lis
                 continue
             rows: list[list[str]] = []
             pct_columns: set[int] = set()
+            headed = False
             for row in etree.fromstring(z.read(path)).iter(f"{_XL}row"):
                 cells: dict[int, str] = {}
                 for c in row.iter(f"{_XL}c"):
@@ -112,8 +121,12 @@ def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> lis
                         elif re.fullmatch(r"-?\d+\.\d{6,}", val):       # 부동소수 잔여 자리 정리
                             val = f"{float(val):.10g}"
                     cells[col] = val
-                if cells:
-                    if not rows and percentage_columns:
+                if any(cells.values()):
+                    no = row.get("r") or ""
+                    while no.isdecimal() and len(rows) < int(no) - 1:    # 빈 줄도 자리를 지킨다 — 엑셀의 행 번호와 맞게
+                        rows.append([])
+                    if percentage_columns and not headed and (header is None or header(list(cells.values()))):
+                        headed = True
                         pct_columns = {i for i, title in cells.items()
                                        if re.sub(r"\s", "", title).startswith(percentage_columns)}
                     width = max(cells) + 1
@@ -127,6 +140,7 @@ def date_value(text: str) -> _dt.date | None:
     t = (text or "").strip()
     if not t:
         return None
+    t = re.sub(r"\s*\([일월화수목금토](요일)?\)$|[ T]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?$", "", t)      # 뒤에 붙은 요일·시각
     if re.fullmatch(r"\d{5}(\.\d+)?", t):                       # 엑셀 일련번호 (1900 날짜 체계, 시각이 붙은 날짜도)
         return _dt.date(1899, 12, 30) + _dt.timedelta(days=int(float(t)))
     m = re.fullmatch(r"(\d{4})\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})\s*[.일]?", t) or \
