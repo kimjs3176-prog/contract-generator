@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QMenu,
@@ -30,6 +30,7 @@ PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가
 PRODUCT_TIPS = ["실시제품명", "총판매예정수량", "수량 단위 (개·병·kg …)", "제품판매단가 (원/단위)", "점유율 (%)", "기본율 (%)",
                 "국가지분율 (%)", "예정 실시료 = 수량 × 단가 × 점유율 × 기본율 × 국가지분율 (자동 계산)"]
 PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭", "권리자", "출원일"]
+PASTE_TIP = "엑셀·한글 표에서 여러 칸을 복사해 칸을 고른 뒤 Ctrl+V 로 붙여 넣을 수 있어요"
 TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
 
 
@@ -463,6 +464,8 @@ class ContractDialog(QDialog):
         for c in (0, 1, 3, 4):
             ph.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         ph.setSectionResizeMode(2, QHeaderView.Stretch)
+        self._table_keys(self.patents, ["", "", "", "", ""])
+        self.patents.setToolTip(PASTE_TIP)
         self.patents.itemChanged.connect(lambda it: self._unmark_patent(it.row()))
         self.patents.horizontalHeaderItem(4).setToolTip("출원일 (조회하면 채워져요, 예: 2020-09-24). 실시기간이 특허 존속기간"
                                                          "(출원일 + 20년)을 넘는지 확인하는 데 써요. 비워 두면 출원번호의 연도로 봐요.")
@@ -500,6 +503,8 @@ class ContractDialog(QDialog):
         for i, tip in enumerate(PRODUCT_TIPS):
             self.products.horizontalHeaderItem(i).setToolTip(tip)
         self.products.itemChanged.connect(lambda *_: self._recalc())
+        self._table_keys(self.products, ["", "", "개", "", "", "3", "100", ""])
+        self.products.setToolTip(PASTE_TIP)
         l3.addWidget(self.products, 1)
         self._head_buttons(l3, self._row_buttons(self.products, lambda: self._add_row(
             self.products, ["", "", "개", "", "", "3", "100", ""])))
@@ -1640,6 +1645,58 @@ class ContractDialog(QDialog):
             t.setColumnWidth(i, w)
         h.setSectionResizeMode(len(cols) - 1, QHeaderView.Stretch)
         return t
+
+    @staticmethod
+    def _grid_text(text: str) -> list[list[str]]:
+        """엑셀·한글 표에서 복사한 글 → 줄·칸 (칸 안의 줄바꿈은 빈칸으로). 빈 줄은 뺀다."""
+        import csv
+        import io
+        rows = csv.reader(io.StringIO(text.replace("\r\n", "\n").replace("\r", "\n")), dialect="excel-tab")
+        out = [[re.sub(r"\s+", " ", c).strip() for c in r] for r in rows]
+        return [r for r in out if any(r)]
+
+    def _table_keys(self, table, blank: list[str]):
+        """표에서 Ctrl+C(고른 줄 복사)·Ctrl+V(엑셀 등에서 복사한 여러 칸 붙여넣기). 칸을 고치는 중에는 그 칸의 글만 다룬다."""
+        for seq, fn in ((QKeySequence.Copy, lambda: self._copy_rows(table)),
+                        (QKeySequence.Paste, lambda: self._paste_rows(table, blank))):
+            sc = QShortcut(QKeySequence(seq), table)
+            sc.setContext(Qt.WidgetShortcut)
+            sc.activated.connect(fn)
+
+    def _copy_rows(self, table):
+        rows = sorted({i.row() for i in table.selectedIndexes()})
+        if rows:
+            QApplication.clipboard().setText("\n".join("\t".join(self._cell(table, r, c) for c in range(table.columnCount()))
+                                                       for r in rows))
+
+    def _paste_rows(self, table, blank: list[str]) -> int:
+        """클립보드의 표를 지금 칸부터 채운다. 줄이 모자라면 더한다. 머리글 줄은 건너뛴다 → 붙인 줄 수."""
+        grid = self._grid_text(QApplication.clipboard().text())
+        flat = lambda s: re.sub(r"[\s%]|\(.*?\)", "", s)              # noqa: E731
+        heads = {flat(table.horizontalHeaderItem(c).text()) for c in range(table.columnCount())}
+        if grid and sum(flat(c) in heads for c in grid[0]) >= max(1, (len(grid[0]) + 1) // 2):
+            grid = grid[1:]
+        if not grid:
+            return 0
+        top, left = max(0, table.currentRow()), max(0, table.currentColumn())
+        if len(grid[0]) > 1 and max(map(len, grid)) > table.columnCount() - left:
+            left = 0                                                   # 줄째로 복사한 것은 첫 칸부터
+        last = table.columnCount() - (1 if table is self.products else 0)   # 예정 실시료는 계산하는 칸
+        for i, cells in enumerate(grid):
+            r = top + i
+            if r >= table.rowCount():
+                self._add_row(table, blank)
+            table.blockSignals(True)
+            for c, v in enumerate(cells, start=left):
+                if c < last:
+                    if table.item(r, c) is None:
+                        table.setItem(r, c, QTableWidgetItem())
+                    table.item(r, c).setText(v)
+            table.blockSignals(False)
+            if table is self.patents:
+                self._unmark_patent(r)
+        self._recalc()
+        return len(grid)
 
     @staticmethod
     def _head_buttons(card_lay, row):
