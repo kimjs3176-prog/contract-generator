@@ -19,7 +19,7 @@ def test_bizno_check_digit():
 
 
 def _enrich(row, found):
-    it = BatchItem("1", data=ContractInput(patents=[row]))
+    it = BatchItem("1", data=ContractInput(address="서울", patents=[row]))
     enrich(it, "KEY", patent_lookup=lambda *a, **k: found)
     return it
 

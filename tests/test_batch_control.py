@@ -113,3 +113,14 @@ def test_save_name_without_bad_characters(win, tmp_path, monkeypatch):
     d._make(confirmed=True)
     from pathlib import Path
     assert Path(asked[0]).name == "통상실시권_실시계약서_A B C 주식회사.hwpx"
+
+
+def test_empty_address_is_told_and_bad_base_rate_stays_bad(win):
+    from contractgen.contract import NO_ADDRESS
+    app, cg, d, said, opened = win
+    x = _data()
+    assert NO_ADDRESS not in x.check_notes()
+    x.address, x.products[0].base_rate = " ", 0                          # 엑셀에서 읽지 못한 기본율
+    assert NO_ADDRESS in x.check_notes()
+    d._load_input(x)
+    assert any("기본율" in p for p in d._input().problems())             # 3% 로 바뀌지 않는다

@@ -41,7 +41,7 @@ def test_bad_contract_date_and_years():
 
 def test_check_notes_for_numbers_dates_products():
     def notes(app="10-2020-0123456", reg="", **k):
-        return ContractInput(patents=[PatentRow(app, reg, "t")], **k).check_notes()
+        return ContractInput(patents=[PatentRow(app, reg, "t")], address="서울", **k).check_notes()
     assert notes() == notes(reg="10-2345678") == notes(app="1020200123456", reg="10-2345678-0000") == notes(app="20-2020-0003252") == []
     assert "출원번호" in notes(app="10-2020-123")[0] and "출원번호" in notes(app="11-2020-0123456")[0]
     assert "등록번호" in notes(reg="10-234567")[0]

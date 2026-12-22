@@ -116,6 +116,7 @@ DEAD_STATUS = {"소멸": "권리가 이미 끝났어요(존속기간 만료·등
                "취하": "취하된 출원이에요.", "포기": "포기된 출원·권리예요.", "무효": "무효가 된 권리예요."}
 
 
+NO_ADDRESS = "실시권자 주소가 비어 있어요 — 계약서의 주소 자리가 빈칸이 돼요."
 MAX_YEARS = 50                       # 특허 존속기간(20년)보다 넉넉히 — 이보다 길면 연도 등을 잘못 적은 것
 
 
@@ -221,7 +222,7 @@ class ContractInput:
 
     def check_notes(self) -> list[str]:
         """만들기 전에 확인할 점 — 사업자등록번호·특허번호 오타, 권리 상태, 날짜, 존속기간, 겹친 제품."""
-        return (self.bizno_notes() + self.number_notes() + self.twice_notes() + self.status_notes() + self.date_notes() + self.term_notes()
+        return (self.bizno_notes() + ([] if self.address.strip() else [NO_ADDRESS]) + self.number_notes() + self.twice_notes() + self.status_notes() + self.date_notes() + self.term_notes()
                 + self.product_notes())
 
     def number_notes(self) -> list[str]:

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayo
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import DEAD_STATUS, MAX_YEARS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
+from .contract import DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
 from .contract_batch import STOPPED, pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -1456,7 +1456,8 @@ class ContractDialog(QDialog):
         if not it.output:
             notes += [p for p in it.data.problems() if p not in notes and
                       ("출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked())]
-            notes += [n for n in it.data.check_notes() if n not in notes]
+            notes += [n for n in it.data.check_notes() if n not in notes and
+                      (n != NO_ADDRESS or not self.batch_lookup.isChecked())]      # 주소도 조회로 채울 수 있다
         return notes
 
     def _show_batch(self):
@@ -2296,7 +2297,7 @@ class ContractDialog(QDialog):
             for p in d.products:
                 self._add_row(self.products, [p.name, f"{p.quantity:,}" if p.quantity else "", p.unit,
                                               f"{p.price:,}" if p.price else "", f"{p.share:g}" if p.share else "",
-                                              f"{p.base_rate:g}" if p.base_rate else "",
+                                              f"{p.base_rate:g}",
                                               f"{p.gov_share:g}" if p.gov_share else "", ""])
         if d.start:
             self.start.setDate(QDate(d.start.year, d.start.month, d.start.day))
