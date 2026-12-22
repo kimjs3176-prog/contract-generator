@@ -217,8 +217,34 @@ class ContractInput:
         return out
 
     def check_notes(self) -> list[str]:
-        """만들기 전에 확인할 점 — 사업자등록번호 오타, 권리 상태, 존속기간."""
-        return self.bizno_notes() + self.status_notes() + self.term_notes()
+        """만들기 전에 확인할 점 — 사업자등록번호·특허번호 오타, 권리 상태, 날짜, 존속기간, 겹친 제품."""
+        return (self.bizno_notes() + self.number_notes() + self.status_notes() + self.date_notes() + self.term_notes()
+                + self.product_notes())
+
+    def number_notes(self) -> list[str]:
+        """출원번호·등록번호의 자릿수나 앞자리(특허 10·실용신안 20)가 맞지 않으면 알려 줄 글."""
+        out = []
+        for p in self.patents:
+            for name, text, sizes, eg in (("출원번호", p.application_number, (13,), "10-2020-0123456"),
+                                          ("등록번호", p.register_number, (9, 13), "10-2345678")):
+                d = re.sub(r"[^0-9]", "", text or "")
+                if (text or "").strip() and (len(d) not in sizes or d[:2] not in ("10", "20")):
+                    out.append(f"{name} '{text}': 번호 꼴이 맞지 않아요 — 빠지거나 잘못 친 숫자가 있는지 확인하세요 (예: {eg}).")
+        return out
+
+    def date_notes(self) -> list[str]:
+        if not (self.contract_date and self.start and self.contract_date > self.start):
+            return []
+        return [f"계약일({date_text(self.contract_date)})이 실시 시작일({date_text(self.start)})보다 늦어요. 날짜를 확인하세요."]
+
+    def product_notes(self) -> list[str]:
+        """이름·수량·단가·비율이 모두 같은 제품이 되풀이되면 알려 줄 글 (실시료가 그만큼 여러 번 더해진다)."""
+        seen: dict[tuple, list[int]] = {}
+        for i, p in enumerate(self.products, 1):
+            if p.name:
+                seen.setdefault((p.name, p.quantity, p.unit, p.price, p.share, p.base_rate, p.gov_share), []).append(i)
+        return [f"제품 {'·'.join(map(str, nos))}번({key[0]})의 내용이 똑같아요 — 실시료가 {len(nos)}번 더해져요. 겹쳐 적었는지 확인하세요."
+                for key, nos in seen.items() if len(nos) > 1]
 
     def bizno_notes(self) -> list[str]:
         """사업자등록번호 10자리의 검증번호가 맞지 않으면 알려 줄 글 (자릿수가 모자라면 problems 가 맡는다)."""

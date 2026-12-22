@@ -2346,7 +2346,7 @@ class ContractDialog(QDialog):
             return
         over = data.check_notes()
         if over and not confirmed and QMessageBox.question(
-                self, "사업자등록번호를 확인해 주세요" if data.bizno_notes() else "특허를 확인해 주세요" if data.status_notes() else "실시기간을 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
+                self, "사업자등록번호를 확인해 주세요" if data.bizno_notes() else "특허를 확인해 주세요" if data.status_notes() else "만들기 전에 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         sel = self._selected_template()

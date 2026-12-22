@@ -81,6 +81,19 @@ def _num(t: str, kind=float, bad: list | None = None, label: str = ""):
     return v
 
 
+# 한 계약에 하나뿐인 칸 — 첫 줄(처음 적은 줄)의 값을 쓴다. 뒤 줄에 다른 값이 있으면 계약번호를 잘못 적었을 수 있다
+ONE_PER_CONTRACT = ["서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "실시 시작일", "실시기간(년)", "계약일", "특약사항"]
+
+
+def _same_key(name: str, text: str) -> str:
+    """값이 같은지 볼 때 쓰는 꼴 — 띄어쓰기, 번호의 하이픈, 날짜 적는 법 차이는 같은 것으로."""
+    if name == "사업자등록번호":
+        return re.sub(r"[^0-9]", "", text)
+    if name in ("실시 시작일", "계약일"):
+        return str(date_value(text) or text)
+    return re.sub(r"\s", "", text)
+
+
 def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
     """'계약' 시트 행들 → 계약 목록. 머리행은 이름으로 찾으므로 열 순서가 바뀌어도 된다."""
     if not rows:
@@ -93,6 +106,7 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
     idx = {c: col(c) for c in COLUMNS}
     items: dict[str, BatchItem] = {}
     last_key = ""
+    first: dict[str, dict[str, str]] = {}                 # 계약번호 → 처음 적은 값
     for n, row in enumerate(rows[1:], start=2):
         g = lambda c: (row[idx[c]].strip() if idx[c] is not None and idx[c] < len(row) else "")
         if not any(x.strip() for x in row):
@@ -102,11 +116,19 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         it = items.setdefault(key, BatchItem(key))
         it.rows.append(n)
         d = it.data
+        mine = first.setdefault(key, {})
+        fresh = {c for c in ONE_PER_CONTRACT if g(c) and c not in mine}      # 이 줄에서 처음 나온 칸
+        diff = [c for c in ONE_PER_CONTRACT if g(c) and c in mine and _same_key(c, g(c)) != _same_key(c, mine[c])]
+        mine.update({c: g(c) for c in fresh})
+        if diff:
+            it.notes.append(f"{n}행: 같은 계약번호({key})인데 앞줄과 달라요 — "
+                            + ", ".join(f"{c} '{g(c)[:30]}'(앞줄 '{mine[c][:30]}')" for c in diff)
+                            + ". 앞줄 값으로 만드니, 다른 계약이면 계약번호를 고치세요.")
         it.template = it.template or g("서식")
         it.start_date = it.start_date or g("개업일자")
         d.company = d.company or g("상호")
         d.ceo = d.ceo or g("대표자")
-        if g("대표자 직함"):
+        if "대표자 직함" in fresh:
             d.ceo_title = g("대표자 직함")
         d.bizno = d.bizno or g("사업자등록번호")
         d.address = d.address or g("주소")
@@ -116,10 +138,15 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
             if d.start is None:
                 it.notes.append(f"{n}행: 실시 시작일 '{g('실시 시작일')}'을 날짜로 읽지 못했습니다.")
         bad: list[str] = []
-        if g("실시기간(년)"):
-            d.years = max(1, _num(g("실시기간(년)"), int, bad, "실시기간"))
-        if d.contract_date is None and g("계약일"):
+        if "실시기간(년)" in fresh:
+            years = _num(g("실시기간(년)"), int, bad, "실시기간")
+            if years < 1 and not bad:                     # 숫자로 못 읽은 것은 bad 가 알린다
+                it.notes.append(f"{n}행: 실시기간 '{g('실시기간(년)')}'을(를) 쓸 수 없어 1년으로 만들어요. 1년 이상으로 적으세요.")
+            d.years = max(1, years)
+        if "계약일" in fresh:
             d.contract_date = date_value(g("계약일"))
+            if d.contract_date is None:
+                it.notes.append(f"{n}행: 계약일 '{g('계약일')}'을 날짜로 읽지 못해 계약일을 비워 만들어요.")
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
         if app or reg or title:
             if not any((p.application_number == app and app) or (p.register_number == reg and reg) for p in d.patents):
