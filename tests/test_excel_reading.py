@@ -64,3 +64,44 @@ def test_old_or_locked_file(tmp_path):
     p.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"0" * 600)
     with pytest.raises(ValueError, match="암호"):
         read_contracts(p)
+
+
+def test_percent_cells_under_a_guide_line(tmp_path):
+    """머리글 위 안내 줄이 '점유율…'로 시작해도 % 서식 칸(0.3 → 30%)을 제대로 읽는다."""
+    import zipfile
+    p, q = tmp_path / "a.xlsx", tmp_path / "b.xlsx"
+    p.write_bytes(write_xlsx({"계약": [["점유율·기본율·국가지분율은 %로 적으세요"], COLUMNS,
+                                       [{"점유율(%)": 0.3, "기본율(%)": 0.03, "국가지분율(%)": 1, "실시제품명": "x", "상호": "가",
+                                         "총판매예정수량": 1000, "제품판매단가(원)": 1000}.get(c, "") for c in COLUMNS]]}))
+    with zipfile.ZipFile(p) as a, zipfile.ZipFile(q, "w") as b:
+        for n in a.namelist():
+            t = a.read(n).decode()
+            if n.endswith("styles.xml"):
+                t = t.replace('<cellXfs count="2"><xf/>', '<cellXfs count="3"><xf/>').replace("</cellXfs>", '<xf numFmtId="9"/></cellXfs>')
+            if n.endswith("sheet1.xml"):
+                for c in "RST":
+                    t = t.replace(f'<c r="{c}3">', f'<c r="{c}3" s="2">')
+            b.writestr(n, t)
+    it, = read_contracts(q)
+    x = it.data.products[0]
+    assert (x.share, x.base_rate, x.gov_share, x.royalty) == (30, 3, 100, 9000)
+
+
+def test_error_in_contract_number_starts_its_own_contract(tmp_path):
+    a, b = _read(tmp_path, [COLUMNS, R(계약번호="K1", 상호="가", 실시제품명="x"), R(계약번호="#N/A", 상호="나", 실시제품명="y")])
+    assert (a.data.company, len(a.data.products), b.key, b.data.company) == ("가", 1, "3행", "나")
+
+
+def test_title_only_second_row_is_the_same_patent(tmp_path):
+    it, = _read(tmp_path, [COLUMNS, R(계약번호="1", 출원번호="10-2020-0123456", 발명의명칭="딸기", 실시제품명="x"),
+                           R(계약번호="1", 발명의명칭="딸기", 실시제품명="y")])
+    assert len(it.data.patents) == 1 and len(it.data.products) == 2
+
+
+def test_same_patent_found_after_lookup_is_merged(tmp_path):
+    from contractgen.contract_batch import enrich
+    from contractgen.lookup import Patent
+    it, = _read(tmp_path, [COLUMNS, R(계약번호="1", 출원번호="10-2020-0123456"), R(계약번호="1", 등록번호="10-1234567")])
+    assert len(it.data.patents) == 2
+    enrich(it, "K", patent_lookup=lambda no, key, kind=None: Patent("10-2020-0123456", "10-1234567", "딸기", "등록"))
+    assert len(it.data.patents) == 1

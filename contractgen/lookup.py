@@ -222,6 +222,15 @@ def patents_titled(title: str, key: str, search=None) -> list[Patent]:
     return []
 
 
+def search_title(title: str, key: str, page: int = 1, live: bool = False) -> tuple[list[Patent], int]:
+    """발명의 명칭으로 찾는다. 긴 명칭을 통째로 넣어 못 찾으면 patents_titled 로 다시 찾는다 → (결과, 전체 건수)."""
+    found, total = search_patents(title, key, "발명의 명칭", page, live=live)
+    if not found and page == 1 and len(title.split()) > 2:
+        found = [p for p in patents_titled(title, key) if not live or p.status == "등록"]
+        total = len(found)
+    return found, total
+
+
 def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -> Patent:
     """출원번호(10-2020-0123456)나 등록번호(10-2345678)로 특허 정보를 찾는다. kind: '출원'/'등록' (없으면 번호 꼴로)."""
     if not key:

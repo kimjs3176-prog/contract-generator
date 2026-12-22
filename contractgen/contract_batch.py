@@ -107,14 +107,14 @@ def _head_count(row: list[str]) -> int:
 
 
 def _same_patent(p: PatentRow, app: str, reg: str, title: str) -> bool:
-    """이미 적은 특허인지 — 번호는 하이픈 차이를 무시하고, 번호가 둘 다 없으면 명칭으로 본다."""
+    """이미 적은 특허인지 — 번호는 하이픈 차이를 무시하고, 어느 한쪽에 번호가 없으면 명칭으로 본다."""
     from .lookup import digits, flat_title, format_registration
     if app and p.application_number:
         return digits(app) == digits(p.application_number)
     if reg and p.register_number:
         return digits(format_registration(reg)) == digits(format_registration(p.register_number))
     return bool(title and flat_title(title) == flat_title(p.title)
-                and not (app or reg or p.application_number or p.register_number))
+                and not ((app or reg) and (p.application_number or p.register_number)))
 
 
 def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
@@ -143,7 +143,8 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         g = lambda c: (row[idx[c]].strip() if idx[c] is not None and idx[c] < len(row) else "")
         if not any(x.strip() for x in row):
             continue
-        key = g("계약번호") or last_key or f"{n}행"
+        # 계약번호가 수식 오류면 앞 계약에 섞이지 않게 따로 만든다
+        key = f"{n}행" if "계약번호" in broken else g("계약번호") or last_key or f"{n}행"
         last_key = key
         it = items.setdefault(key, BatchItem(key))
         it.rows.append(n)
@@ -203,7 +204,8 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
 
 
 def read_contracts(path: str | Path) -> list[BatchItem]:
-    sheets = read_sheets(Path(path).read_bytes(), percentage_columns=("점유율", "기본율", "국가지분율"))
+    sheets = read_sheets(Path(path).read_bytes(), percentage_columns=("점유율", "기본율", "국가지분율"),
+                         header=lambda cells: _head_count(cells) >= 2)      # parse_rows 와 같은 줄을 머리행으로
     rows = next((r for name, r in sheets if name.strip() == "계약"), sheets[0][1] if sheets else [])
     return parse_rows(rows)
 
@@ -282,6 +284,18 @@ def _cached(fn):
     return look
 
 
+def _merged(patents: list) -> list:
+    """조회로 번호를 채우고 보니 같은 특허인 줄은 하나로 (한 줄은 출원번호, 다른 줄은 등록번호나 명칭만 적었을 때)."""
+    out, seen = [], set()
+    for p in patents:
+        no = re.sub(r"[^0-9]", "", p.application_number or "")
+        if no and no in seen:
+            continue
+        seen.add(no)
+        out.append(p)
+    return out
+
+
 def _number_from_title(item, p, key, title_search) -> None:
     """번호 없이 명칭만 적은 특허: 명칭이 똑같은 특허가 하나뿐이면 번호를 채운다. 여럿이면 고르지 않고 후보를 알린다."""
     from .lookup import patents_titled
@@ -324,6 +338,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
                 item.notes.append(f"특허 조회 실패({p.application_number or p.register_number or p.title}): {e}")
+        d.patents = _merged(d.patents)
     for p in d.patents:
         if re.fullmatch(r"\d{13}", p.application_number or ""):
             p.application_number = format_application(p.application_number)

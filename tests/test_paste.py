@@ -75,3 +75,31 @@ def test_empty_clipboard_does_nothing(win):
     app, d = win
     app.clipboard().setText("")
     assert d._paste_rows(d.products, BLANK) == 0
+
+
+def test_blank_row_inside_a_column_does_not_shift_values(win):
+    app, d = win
+    for i in (1, 2, 3):
+        d._add_row(d.patents, [f"10-2020-000000{i}", "", "가", "", ""])
+    app.clipboard().setText("10-1111111\r\n\r\n10-3333333\r\n")
+    d.patents.setCurrentCell(0, 1)
+    d._paste_rows(d.patents, [""] * 5)
+    assert [d._cell(d.patents, r, 1) for r in range(3)] == ["10-1111111", "", "10-3333333"]
+
+
+def test_header_names_decide_columns(win):
+    """특허 검색 탭의 [복사] 결과: '상태' 열이 권리자로 들어가지 않는다."""
+    app, d = win
+    from contractgen.extras_gui import PatentSearchTab
+    from contractgen.lookup import Patent
+    import datetime as dt
+    tab = d.findChild(PatentSearchTab)
+    tab.results = [Patent("10-2020-0123456", "10-1234567", "딸기", "등록", ["검역본부장"], dt.date(2020, 9, 24))]
+    tab._copy()
+    d._paste_rows(d.patents, [""] * 5)
+    assert [d._cell(d.patents, 0, c) for c in range(5)] == ["10-2020-0123456", "10-1234567", "딸기", "검역본부장", "2020-09-24"]
+
+
+def test_unbalanced_quote_is_plain_text(win):
+    app, d = win
+    assert d._grid_text('"친환경 배\t200\r\n사과\t300') == [['"친환경 배', "200"], ["사과", "300"]]

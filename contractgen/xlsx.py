@@ -64,8 +64,10 @@ def _percentage_text(value: str, style: bool | None) -> str:
     return "백분율 값을 확인하세요"
 
 
-def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> list[tuple[str, list[list[str]]]]:
-    """[(시트 이름, 행들)] — 숨긴 시트는 뺀다. 옵션을 켜면 백분율 서식 숫자는 표시 단위로 읽는다."""
+def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = (),
+                header=None) -> list[tuple[str, list[list[str]]]]:
+    """[(시트 이름, 행들)] — 숨긴 시트는 뺀다. 옵션을 켜면 백분율 서식 숫자는 표시 단위로 읽는다.
+    header(칸 글 목록) → 머리행인지. 머리행 위에 안내 줄이 있을 때 비율 열을 엉뚱한 줄에서 정하지 않게 (없으면 첫 줄)."""
     out = []
     if not zipfile.is_zipfile(io.BytesIO(data)):
         raise ValueError("엑셀 통합 문서(.xlsx)가 아니에요. 예전 형식(.xls)이거나 암호가 걸린 파일이면, 엑셀에서 열어 "
@@ -94,6 +96,7 @@ def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> lis
                 continue
             rows: list[list[str]] = []
             pct_columns: set[int] = set()
+            headed = False
             for row in etree.fromstring(z.read(path)).iter(f"{_XL}row"):
                 cells: dict[int, str] = {}
                 for c in row.iter(f"{_XL}c"):
@@ -122,7 +125,8 @@ def read_sheets(data: bytes, *, percentage_columns: tuple[str, ...] = ()) -> lis
                     no = row.get("r") or ""
                     while no.isdecimal() and len(rows) < int(no) - 1:    # 빈 줄도 자리를 지킨다 — 엑셀의 행 번호와 맞게
                         rows.append([])
-                    if percentage_columns and not pct_columns:
+                    if percentage_columns and not headed and (header is None or header(list(cells.values()))):
+                        headed = True
                         pct_columns = {i for i, title in cells.items()
                                        if re.sub(r"\s", "", title).startswith(percentage_columns)}
                     width = max(cells) + 1

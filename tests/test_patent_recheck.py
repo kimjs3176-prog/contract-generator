@@ -123,3 +123,12 @@ def test_pick_dialog_live_only(win, monkeypatch):
     dlg.live.setChecked(False)
     _wait(app, lambda: dlg.table.rowCount() == 2)
     assert asked == [(1, True), (1, False)]
+
+
+def test_live_only_keeps_result_of_long_title(monkeypatch):
+    hit = Patent("10-2020-0000001", "", "딸기재배용 스마트 온실 장치", "등록")
+    monkeypatch.setattr(lookup, "search_patents",
+                        lambda q, key, field="전체", page=1, rows=30, live=False: ([hit], 1) if q == "딸기재배용" else ([], 0))
+    assert lookup.search_title(hit.title, "K", live=True) == ([hit], 1)
+    hit.status = "소멸"
+    assert lookup.search_title(hit.title, "K", live=True) == ([], 0) and lookup.search_title(hit.title, "K")[1] == 1

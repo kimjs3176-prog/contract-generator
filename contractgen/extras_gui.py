@@ -409,11 +409,11 @@ class PatentPickDialog(QDialog):
 
     def _fetch(self, page: int):
         """page 쪽을 더 가져온다. 1 이면 처음부터 다시 ('등록 특허만'을 바꿨을 때)."""
-        from .lookup import search_patents
+        from .lookup import search_title
         live = self.live.isChecked()
         self.more.setEnabled(False)
         self.live.setEnabled(False)
-        w = Worker(lambda: search_patents(self.text, self.key, "발명의 명칭", page, live=live))
+        w = Worker(lambda: search_title(self.text, self.key, page, live=live))
         self.workers.append(w)
 
         def done(res):

@@ -30,6 +30,8 @@ PRODUCT_COLS = ["실시제품명", "판매예정수량", "단위", "판매단가
 PRODUCT_TIPS = ["실시제품명", "총판매예정수량", "수량 단위 (개·병·kg …)", "제품판매단가 (원/단위)", "점유율 (%)", "기본율 (%)",
                 "국가지분율 (%)", "예정 실시료 = 수량 × 단가 × 점유율 × 기본율 × 국가지분율 (자동 계산)"]
 PATENT_COLS = ["출원번호", "등록번호", "발명의 명칭", "권리자", "출원일"]
+PASTE_ALIAS = {"출원인·권리자": "권리자", "총판매예정수량": "판매예정수량", "제품판매단가": "판매단가", "국가지분율": "국가지분",
+               "제품명": "실시제품명"}       # 특허 검색·엑셀 양식의 머리글 → 표의 머리글
 PASTE_TIP = "엑셀·한글 표에서 여러 칸을 복사해 칸을 고른 뒤 Ctrl+V 로 붙여 넣을 수 있어요"
 TABLE_ROW = 36          # 표 한 줄 높이 — 칸을 눌러 고칠 때 글자가 잘리지 않게
 
@@ -1648,12 +1650,17 @@ class ContractDialog(QDialog):
 
     @staticmethod
     def _grid_text(text: str) -> list[list[str]]:
-        """엑셀·한글 표에서 복사한 글 → 줄·칸 (칸 안의 줄바꿈은 빈칸으로). 빈 줄은 뺀다."""
+        """엑셀·한글 표에서 복사한 글 → 줄·칸 (칸 안의 줄바꿈은 빈칸으로).
+        가운데 빈 줄은 그대로 둔다 — 빼면 뒤의 값이 한 줄씩 밀려 엉뚱한 특허·제품에 들어간다. 끝의 빈 줄만 뺀다."""
         import csv
         import io
-        rows = csv.reader(io.StringIO(text.replace("\r\n", "\n").replace("\r", "\n")), dialect="excel-tab")
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        rows = csv.reader(io.StringIO(text), dialect="excel-tab") if text.count('"') % 2 == 0 else \
+            [ln.split("\t") for ln in text.split("\n")]                # 짝이 안 맞는 따옴표는 그냥 글자
         out = [[re.sub(r"\s+", " ", c).strip() for c in r] for r in rows]
-        return [r for r in out if any(r)]
+        while out and not any(out[-1]):
+            out.pop()
+        return [r or [""] for r in out]
 
     def _table_keys(self, table, blank: list[str]):
         """표에서 Ctrl+C(고른 줄 복사)·Ctrl+V(엑셀 등에서 복사한 여러 칸 붙여넣기). 칸을 고치는 중에는 그 칸의 글만 다룬다."""
@@ -1670,25 +1677,30 @@ class ContractDialog(QDialog):
                                                        for r in rows))
 
     def _paste_rows(self, table, blank: list[str]) -> int:
-        """클립보드의 표를 지금 칸부터 채운다. 줄이 모자라면 더한다. 머리글 줄은 건너뛴다 → 붙인 줄 수."""
+        """클립보드의 표를 지금 칸부터 채운다. 줄이 모자라면 더한다. 머리글 줄이 있으면 머리글 이름에 맞는 열에 넣고
+        표에 없는 열(특허 검색의 '상태' 등)은 버린다 → 붙인 줄 수."""
         grid = self._grid_text(QApplication.clipboard().text())
         flat = lambda s: re.sub(r"[\s%]|\(.*?\)", "", s)              # noqa: E731
-        heads = {flat(table.horizontalHeaderItem(c).text()) for c in range(table.columnCount())}
-        if grid and sum(flat(c) in heads for c in grid[0]) >= max(1, (len(grid[0]) + 1) // 2):
+        last = table.columnCount() - (1 if table is self.products else 0)   # 예정 실시료는 계산하는 칸
+        heads = {flat(table.horizontalHeaderItem(c).text()): c for c in range(table.columnCount())}
+        cols = [heads.get(PASTE_ALIAS.get(flat(c), flat(c))) for c in grid[0]] if grid else []
+        named = sum(c is not None for c in cols) >= min(2, len(cols) or 1)
+        if named:
             grid = grid[1:]
         if not grid:
             return 0
         top, left = max(0, table.currentRow()), max(0, table.currentColumn())
-        if len(grid[0]) > 1 and max(map(len, grid)) > table.columnCount() - left:
+        width = max(map(len, grid))
+        if width > 1 and width > last - left:
             left = 0                                                   # 줄째로 복사한 것은 첫 칸부터
-        last = table.columnCount() - (1 if table is self.products else 0)   # 예정 실시료는 계산하는 칸
         for i, cells in enumerate(grid):
             r = top + i
             if r >= table.rowCount():
                 self._add_row(table, blank)
             table.blockSignals(True)
-            for c, v in enumerate(cells, start=left):
-                if c < last:
+            for i_col, v in enumerate(cells):
+                c = (cols[i_col] if i_col < len(cols) else None) if named else left + i_col
+                if c is not None and c < last:
                     if table.item(r, c) is None:
                         table.setItem(r, c, QTableWidgetItem())
                     table.item(r, c).setText(v)
@@ -2372,7 +2384,7 @@ class ContractDialog(QDialog):
     def _search_title(self, text: str, key: str | None):
         """발명의 명칭으로 찾아 목록에서 고른 특허를 계약 특허 표에 넣는다. 키가 없으면 명칭만 적은 줄을 넣는다."""
         from .extras_gui import PatentPickDialog
-        from .lookup import patents_titled, search_patents
+        from .lookup import search_title
         if not key:
             self._add_row(self.patents, ["", "", text, ""])
             self.pat_no.clear()
@@ -2402,13 +2414,7 @@ class ContractDialog(QDialog):
         def fail(msg):
             self.pat_status.setText("")
             QMessageBox.warning(self, "찾지 못했어요", msg)
-        def work():
-            found, total = search_patents(text, key, "발명의 명칭")
-            if not found and len(text.split()) > 2:            # 긴 명칭을 통째로 넣으면 KIPRIS 가 못 찾는 일이 많다
-                found = patents_titled(text, key)
-                total = len(found)
-            return found, total
-        self._run(work, done, self.pat_btn, fail)
+        self._run(lambda: search_title(text, key), done, self.pat_btn, fail)
 
     def _lookup_patent(self):
         import re
