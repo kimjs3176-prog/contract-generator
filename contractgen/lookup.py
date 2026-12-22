@@ -217,6 +217,8 @@ def patents_titled(title: str, key: str, search=None) -> list[Patent]:
         same = [p for p in found if flat_title(p.title) == flat_title(title)]
         if same and total <= TITLE_ROWS:               # 다 받지 못했으면 같은 명칭이 더 있을 수 있다 → 더 좁혀서
             return same
+        if query in words and 0 < total <= TITLE_ROWS:
+            break                                      # 그 낱말이 든 특허를 다 봤는데 없다 → 더 찾을 필요가 없다
     return []
 
 

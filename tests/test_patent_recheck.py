@@ -36,6 +36,15 @@ def test_titled_falls_back_to_words_and_narrows():
     assert asked[0] == title and asked[1] == "딸기재배용" and asked[-1].startswith("딸기재배용 ")
 
 
+def test_titled_stops_when_a_word_is_exhausted():
+    asked = []
+
+    def search(q, *a):
+        asked.append(q)
+        return ([Patent("10-2020-0000002", "", "다른 것")], 1) if q == "딸기재배용" else ([], 0)
+    assert patents_titled("딸기재배용 없는 장치 이름", "K", search) == [] and asked[-1] == "딸기재배용" and len(asked) == 2
+
+
 def _run(found):
     it = BatchItem("1", data=ContractInput(patents=[PatentRow("", "", "딸기 장치")]))
     enrich(it, "K", patent_lookup=lambda no, key, kind=None: Patent(no, "10-1234567", "딸기 장치", "등록"),
