@@ -12,7 +12,7 @@ from PySide6.QtCore import QDate, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QIcon
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QDateEdit, QDialog, QFileDialog, QFrame,
-                               QGridLayout, QHBoxLayout, QHeaderView, QLineEdit,
+                               QGridLayout, QHBoxLayout, QHeaderView, QLineEdit, QMenu,
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
@@ -269,6 +269,7 @@ class ContractDialog(QDialog):
         head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
         self._new_release = None
+        self._auto_state = None                        # 자동 업데이트: None / 'downloading' / 'ready'
         from .updater import after_update_message, check_pending
         failed = check_pending(lib)                    # 지난번 업데이트가 실제로 깔렸는지 (안 됐으면 까닭)
         msg = after_update_message(lib)                # 업데이트하고 처음 켰으면 바뀐 점을 한 번 알려 준다
@@ -285,7 +286,7 @@ class ContractDialog(QDialog):
 
         # 등록한 서식 (모든 탭 공통) — 늘 펼쳐 두되 안내·옵션은 머리줄에 모아 높이를 줄인다
         tcard, tl = self._card("서식", "계약서 서식 (HWPX)",
-                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 눌러 이름·파일 이름 고치기")
+                               "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 누르면 서식 파일 열기 · 오른쪽 클릭하면 이름 바꾸기·복사 등")
         self.unify = QCheckBox("글꼴·크기·여백 하나로 맞추기")
         self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
         self.unify.setChecked(cfg.get("contract_unify", True))
@@ -304,7 +305,7 @@ class ContractDialog(QDialog):
         self.tpl_body = QWidget()
         trow = QHBoxLayout(self.tpl_body)
         trow.setContentsMargins(0, 0, 0, 0)
-        # 서식 목록: 칸을 두 번 누르거나 F2 로 이름·파일 이름을 그 자리에서 고친다
+        # 서식 목록: 두 번 누르면 서식 파일을 연다 (한글). 이름·파일 이름은 F2 나 [이름 바꾸기]로 그 자리에서 고친다
         self.tpl_list = QTableWidget(0, 2)
         self.tpl_list.setObjectName("tplList")
         self.tpl_list.setHorizontalHeaderLabels(["서식 이름", "파일 이름"])
@@ -312,7 +313,10 @@ class ContractDialog(QDialog):
         self.tpl_list.verticalHeader().setDefaultSectionSize(24)
         self.tpl_list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tpl_list.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.tpl_list.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        self.tpl_list.setEditTriggers(QAbstractItemView.EditKeyPressed)
+        self.tpl_list.cellDoubleClicked.connect(lambda r, _c: self._open_template_file(r))
+        self.tpl_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tpl_list.customContextMenuRequested.connect(self._template_menu_at)
         self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setFixedHeight(26)
@@ -429,9 +433,9 @@ class ContractDialog(QDialog):
         c2, l2 = self._card("2", "계약 특허", "제1조 — 특허가 여럿이면 줄을 더하세요")
         prow = QHBoxLayout()
         self.pat_no = QLineEdit()
-        self.pat_no.setPlaceholderText("출원번호 또는 등록번호")
+        self.pat_no.setPlaceholderText("출원번호·등록번호")
         self.pat_kind = QComboBox()
-        self.pat_kind.addItems(["번호 꼴로 판단", "출원번호", "등록번호"])
+        self.pat_kind.addItems(["자동 판단", "출원번호", "등록번호", "발명의 명칭"])
         self.pat_btn = QPushButton("조회해서 추가")
         self.pat_btn.setObjectName("soft")
         self.pat_btn.clicked.connect(self._lookup_patent)
@@ -669,9 +673,9 @@ class ContractDialog(QDialog):
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
                                 "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
         self.pat_btn.setText("조회해서 추가" if has_pat else "추가")
-        self.pat_no.setPlaceholderText("출원번호 또는 등록번호")
+        self.pat_no.setPlaceholderText("출원번호·등록번호 또는 발명의 명칭" if has_pat else "출원번호 또는 등록번호")
         self.pat_no.setToolTip("예) 출원번호 10-2020-0123456, 등록번호 10-2345678. 여러 건은 쉼표·띄어쓰기로 나눠 한꺼번에 넣고 "
-                               "Enter 를 누르세요." + ("" if has_pat else " 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요."))
+                               "Enter 를 누르세요." + ("\n발명의 명칭(일부)을 넣으면 찾은 특허 목록에서 골라 넣어요." if has_pat else " 추가한 뒤 표에서 나머지 번호·발명의 명칭을 적으세요."))
         self.pat_status.setText("" if has_pat else
                                 "KIPRIS Plus 인증키가 없어 특허 정보를 직접 입력해요. 표의 칸을 두 번 눌러 고치세요.")
         any_key = has_biz or has_pat
@@ -689,8 +693,10 @@ class ContractDialog(QDialog):
     def _check_update(self, quiet: bool):
         """새 버전 확인. quiet: 켤 때 자동 확인 — 새 버전이 없거나 실패하면 아무것도 띄우지 않는다."""
         from . import __version__, updater
-        if getattr(self, "_installing", False):          # 설치 중에는 다시 확인·설치하지 않는다
+        if getattr(self, "_installing", False) or self._auto_state == "downloading":   # 설치·미리 받기 중에는 다시 않는다
             return
+        if self._auto_state == "ready" and not quiet:
+            return self._offer_restart()
         if self._new_release is not None and not quiet:
             return self._offer_update(self._new_release)
         self.update_btn.setEnabled(False)
@@ -701,14 +707,19 @@ class ContractDialog(QDialog):
             self.update_btn.setEnabled(True)
             if rel is None:
                 if not quiet:
-                    QMessageBox.information(self, "최신 버전이에요", f"지금 쓰는 {__version__} 이(가) 최신 버전이에요.")
+                    box = QMessageBox(QMessageBox.Information, "최신 버전이에요",
+                                      f"지금 쓰는 {__version__} 이(가) 최신 버전이에요.", QMessageBox.Ok, self)
+                    self._auto_checkbox(box)
+                    box.exec()
                 return
             self._new_release = rel
-            self.update_btn.setText(f"새 버전 {rel.version} 설치")
-            self.update_btn.setObjectName("primary")
-            self.update_btn.style().unpolish(self.update_btn)
-            self.update_btn.style().polish(self.update_btn)
-            if not quiet:
+            self._set_update_btn(f"새 버전 {rel.version} 설치")
+            ready = updater.staged(self.lib) if quiet and updater.auto_enabled(self.lib) else None
+            if ready and ready[0] == rel.version:   # 이미 받아 두었으면 (다른 창이 켜져 있어 미룬 경우) 다시 받지 않는다
+                self._auto_ready(rel.version)
+            elif quiet and updater.auto_allowed(self.lib, rel.version) and updater.can_self_update():
+                self._auto_download(rel)          # 자동 업데이트: 알아서 받아 두고 다음에 켤 때 설치
+            elif not quiet:
                 self._offer_update(rel)
 
         def fail(msg):
@@ -718,6 +729,121 @@ class ContractDialog(QDialog):
         w.done.connect(done)
         w.failed.connect(fail)
         w.start()
+
+    def _set_update_btn(self, text: str, primary: bool = True, enabled: bool = True, tip: str = ""):
+        self.update_btn.setText(text)
+        self.update_btn.setEnabled(enabled)
+        self.update_btn.setToolTip(tip or "새 버전이 있는지 확인하고, 있으면 프로그램 안에서 바로 설치해요")
+        self.update_btn.setObjectName("primary" if primary else "")
+        self.update_btn.style().unpolish(self.update_btn)
+        self.update_btn.style().polish(self.update_btn)
+
+    def _auto_checkbox(self, box: QMessageBox) -> QCheckBox:
+        """업데이트 안내 창 아래에 '자동 업데이트' 켜기·끄기 칸을 붙인다 (바로 저장)."""
+        from . import updater
+        cb = QCheckBox("자동 업데이트 — 새 버전을 알아서 받아 두고, 다음에 켤 때 설치")
+        cb.setChecked(updater.auto_enabled(self.lib))
+        cb.toggled.connect(self._set_auto_update)
+        box.setCheckBox(cb)
+        return cb
+
+    def _set_auto_update(self, on: bool):
+        from . import updater
+        self.lib.set_config(auto_update=bool(on))
+        if not on and self._auto_state == "ready":     # 끄면 받아 둔 것은 버리고 직접 설치로
+            updater.drop_staged(self.lib)
+            self._auto_state = None
+            if self._new_release is not None:
+                self._set_update_btn(f"새 버전 {self._new_release.version} 설치")
+
+    def _auto_ready(self, version: str):
+        self._auto_state = "ready"
+        self._set_update_btn(f"새 버전 {version} 준비됨",
+                             tip="새 버전을 받아 두었어요. 다음에 프로그램을 켤 때 저절로 설치돼요. 눌러서 지금 설치할 수도 있어요.")
+
+    def _others_open(self) -> bool:
+        """이 프로그램 창이 또 켜져 있으면 알리고 True — 켜져 있으면 파일을 바꿀 수 없어 설치가 실패한다."""
+        from . import updater
+        if not updater.other_running(self.lib):
+            return False
+        QMessageBox.information(self, "다른 창을 닫아 주세요", "이 프로그램 창이 하나 더 켜져 있어 지금은 설치할 수 없어요.\n"
+                                                      "다른 창을 닫은 뒤 다시 눌러 주세요.")
+        return True
+
+    def _auto_download(self, rel):
+        """자동 업데이트: 새 버전을 조용히 받아 풀어 둔다. 다 되면 다음에 켤 때 저절로 설치되고,
+        버튼으로 바로 다시 시작해 설치할 수도 있다. 실패하면 조용히 [새 버전 설치] 버튼으로 돌아간다."""
+        from . import updater
+        self._auto_state = "downloading"
+        self._set_update_btn(f"새 버전 {rel.version} 받는 중…", enabled=False,
+                             tip="자동 업데이트 — 새 버전을 뒤에서 받고 있어요. 계속 쓰셔도 돼요.")
+        lib = self.lib
+        w = self._Worker(lambda: updater.prepare(rel, work=updater.stage_work(lib)))
+        self.workers.append(w)
+
+        def done(res):
+            work, new_dir = res
+            updater.save_staged(self.lib, rel.version, work, new_dir)
+            self._auto_ready(rel.version)
+
+        def fail(_msg):
+            self._auto_state = None
+            self._set_update_btn(f"새 버전 {rel.version} 설치")
+        w.done.connect(done)
+        w.failed.connect(fail)
+        w.start()
+
+    def _offer_restart(self):
+        """미리 받아 둔 새 버전 — 지금 다시 시작해 설치할지, 다음에 켤 때 설치할지."""
+        from . import __version__, updater
+        st = updater.staged(self.lib)
+        if st is None:                                  # 받아 둔 파일이 없어졌으면 처음부터
+            self._auto_state = None
+            self._new_release = None
+            self._set_update_btn("업데이트 확인", primary=False)
+            return self._check_update(quiet=False)
+        version, work, new_dir = st
+        box = QMessageBox(self)
+        box.setWindowTitle(f"새 버전 {version}")
+        box.setText(f"새 버전 {version} 을(를) 받아 두었어요 (지금 {__version__}).\n\n"
+                    "[지금 다시 시작]을 누르면 프로그램을 닫고 새 버전으로 다시 열어요. 입력 중인 내용은 사라지니 먼저 계약서를 만들어 두세요.\n"
+                    "[다음에 켤 때]를 누르면 지금은 그대로 쓰고, 다음에 프로그램을 켤 때 저절로 설치돼요.")
+        if self._new_release is not None and self._new_release.notes:
+            n = self._new_release.notes
+            box.setDetailedText(n[:1200] + ("…" if len(n) > 1200 else ""))
+        now = box.addButton("지금 다시 시작", QMessageBox.AcceptRole)
+        box.addButton("다음에 켤 때", QMessageBox.RejectRole)
+        self._auto_checkbox(box)
+        box.exec()
+        if box.clickedButton() is not now or self._auto_state != "ready":   # 창에서 자동 업데이트를 껐으면 그대로
+            return
+        if self._others_open():
+            return
+        self._installing = True
+        self.update_btn.setEnabled(False)
+        dlg = UpdateDialog(version, 0, self)
+        dlg.show()
+        self._launch_update(version, work, new_dir, dlg, {"stage": "restart", "got": 0, "total": 0},
+                            lambda text: (dlg.finish(), setattr(self, "_installing", False),
+                                          self.update_btn.setEnabled(True),
+                                          QMessageBox.warning(self, "업데이트하지 못했어요", text)))
+
+    def _launch_update(self, version: str, work, new_dir, dlg, state: dict, failed) -> None:
+        """받아 둔 새 버전으로 교체 스크립트를 띄우고 프로그램을 끝낸다. 띄우지 못하면 failed(안내 글)."""
+        from . import updater
+        try:
+            log = updater.begin_install(self.lib, version)   # 다음에 켰을 때 실제로 깔렸는지 확인
+            # 새 버전이 켜지면 남기는 표식 — 스크립트가 기다렸다가, 안 생기면 예전 버전으로 되돌린다
+            updater.launch(work, new_dir, log=log, version=version, marker=Path(self.lib.home) / updater.MARKER)
+        except OSError as e:
+            self.lib.set_config(pending_update="")
+            updater.cleanup(work)
+            return failed(f"설치를 시작하지 못했어요: {e}")
+        state["stage"] = "restart"
+        dlg.show_stage(state)
+        # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
+        QTimer.singleShot(700, QApplication.instance().quit)
+        updater.exit_soon(6)                     # 조회 중인 작업 등으로 안 끝나면 강제로 — 끝나야 파일을 바꾼다
 
     def _show_changes(self):
         from . import __version__
@@ -764,7 +890,8 @@ class ContractDialog(QDialog):
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.button(QMessageBox.Yes).setText("지금 설치")
         box.button(QMessageBox.No).setText("나중에")
-        if box.exec() != QMessageBox.Yes:
+        self._auto_checkbox(box)
+        if box.exec() != QMessageBox.Yes or self._others_open():
             return
         self._install_update(rel)
 
@@ -797,21 +924,7 @@ class ContractDialog(QDialog):
 
         def done(res):
             work, new_dir = res
-            log = Path(self.lib.home) / "update.log"
-            try:
-                log.unlink(missing_ok=True)            # 이번 설치 기록만 남게
-                self.lib.set_config(pending_update=rel.version)   # 다음에 켰을 때 실제로 깔렸는지 확인
-                # 새 버전이 켜지면 남기는 표식 — 스크립트가 기다렸다가, 안 생기면 예전 버전으로 되돌린다
-                updater.launch(work, new_dir, log=log, version=rel.version, marker=Path(self.lib.home) / updater.MARKER)
-            except OSError as e:
-                self.lib.set_config(pending_update="")
-                updater.cleanup(work)
-                return finish_failed(f"설치를 시작하지 못했어요: {e}")
-            state["stage"] = "restart"
-            dlg.show_stage(state)
-            # 창이 '다시 여는 중'을 보여 준 뒤 끝낸다 — 끝나면 스크립트가 파일을 바꾸고 새 버전을 연다
-            QTimer.singleShot(700, QApplication.instance().quit)
-            updater.exit_soon(6)                     # 조회 중인 작업 등으로 안 끝나면 강제로 — 끝나야 파일을 바꾼다
+            self._launch_update(rel.version, work, new_dir, dlg, state, finish_failed)
 
         def fail(msg):
             finish_failed(msg + f"\n\n릴리스 페이지에서 직접 받을 수도 있어요: {rel.page}")
@@ -843,7 +956,7 @@ class ContractDialog(QDialog):
             r = self.tpl_list.rowCount()
             self.tpl_list.insertRow(r)
             name = QTableWidgetItem(t["name"])
-            name.setToolTip("두 번 누르거나 F2 를 눌러 이름을 고쳐요. 엑셀 '서식' 칸에 이 이름을 적어요."
+            name.setToolTip("두 번 누르면 서식 파일을 열어요. F2 를 눌러 이름을 고쳐요. 엑셀 '서식' 칸에 이 이름을 적어요."
                             + (f"\n기본 서식 원래 이름: {t['stem']} (이름을 비우면 되돌아가요)" if t.get("builtin") else ""))
             if t.get("builtin"):
                 file_ = QTableWidgetItem("기본 서식 (프로그램에 들어 있음)")
@@ -854,7 +967,7 @@ class ContractDialog(QDialog):
                 file_ = QTableWidgetItem(Path(t["path"]).stem if ok else f"{Path(t['path']).name} (파일 없음)")
                 if not ok:
                     file_.setFlags(file_.flags() & ~Qt.ItemIsEditable)
-                file_.setToolTip(t["path"] + ("\n두 번 눌러 실제 파일 이름을 바꿔요 (.hwpx 는 그대로)" if ok else ""))
+                file_.setToolTip(t["path"] + ("\n두 번 누르면 파일을 열고, F2 로 실제 파일 이름을 바꿔요 (.hwpx 는 그대로)" if ok else ""))
             self.tpl_list.setItem(r, 0, name)
             self.tpl_list.setItem(r, 1, file_)
         self.tpl_list.blockSignals(False)
@@ -1040,7 +1153,7 @@ class ContractDialog(QDialog):
         if not (0 <= r < len(allt)):
             return None
         if allt[r].get("builtin"):
-            QMessageBox.information(self, "기본 서식", "기본 서식은 목록에서 뺄 수 없어요. 이름은 두 번 눌러 바꿀 수 있어요.")
+            QMessageBox.information(self, "기본 서식", "기본 서식은 목록에서 뺄 수 없어요. 이름은 F2 나 [이름 바꾸기]로 바꿀 수 있어요.")
             return None
         users = self._user_templates()
         return next((i for i, t in enumerate(users) if t["path"] == allt[r]["path"] and t["name"] == allt[r]["name"]), None)
@@ -1060,6 +1173,106 @@ class ContractDialog(QDialog):
         if r is not None:
             items.pop(r)
             self._save_templates(items)
+
+    def _open_template_file(self, row: int) -> str:
+        """서식 목록 줄을 두 번 누르면 그 서식 파일을 한글로 연다 → 연 파일 경로 (못 열면 빈 글).
+        기본 서식은 프로그램 안 파일이 바뀌지 않게 임시 폴더에 복사본을 만들어 연다."""
+        import shutil
+        import tempfile
+        rows = getattr(self, "_tpl_rows", [])
+        if not 0 <= row < len(rows):
+            return ""
+        t = rows[row]
+        src = Path(t["path"])
+        if not src.exists():
+            QMessageBox.warning(self, "서식 열기", f"서식 파일이 없어요:\n{src}")
+            return ""
+        path = src
+        if t.get("builtin"):
+            try:
+                d = Path(tempfile.gettempdir()) / "계약서 서식 보기"
+                d.mkdir(exist_ok=True)
+                path = d / src.name
+                try:
+                    shutil.copyfile(src, path)
+                except PermissionError:
+                    if not path.exists():              # 이미 한글에서 열어 둔 복사본이면 그것을 그대로 연다
+                        raise
+            except OSError as e:
+                QMessageBox.warning(self, "서식 열기", f"서식을 열지 못했어요: {e}")
+                return ""
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        return str(path)
+
+    def _template_menu_at(self, pos):
+        r = self.tpl_list.rowAt(pos.y())
+        if r >= 0:
+            self.tpl_list.setCurrentCell(r, 0)
+        self._template_menu(r).exec(self.tpl_list.viewport().mapToGlobal(pos))
+
+    def _template_menu(self, row: int) -> QMenu:
+        """서식 목록 오른쪽 클릭 메뉴. 빈 곳(row < 0)이면 [서식 추가…]만."""
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        rows = getattr(self, "_tpl_rows", [])
+        if 0 <= row < len(rows):
+            mine, exists = not rows[row].get("builtin"), Path(rows[row]["path"]).exists()
+
+            def add(text, fn, on=True):
+                menu.addAction(text, fn).setEnabled(on)
+            add("열기", lambda: self._open_template_file(row), exists)
+            add("이름 바꾸기", self._rename_template)
+            if mine:                                   # 기본 서식은 프로그램 안 파일이라 파일 쪽 기능은 없다
+                add("파일 이름 바꾸기", lambda: self.tpl_list.editItem(self.tpl_list.item(row, 1)), exists)
+            add("서식 목록에 복사", lambda: self._duplicate_template(row), exists)
+            add("다른 이름으로 저장…", lambda: self._export_template(row), exists)
+            if mine:
+                add("파일이 있는 폴더 열기", lambda: QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(str(Path(rows[row]["path"]).parent))), Path(rows[row]["path"]).parent.exists())
+                menu.addSeparator()
+                add("목록에서 빼기", self._remove_template)
+            menu.addSeparator()
+        menu.addAction("서식 추가…", self._add_template)
+        return menu
+
+    def _duplicate_template(self, row: int) -> str:
+        """서식 파일을 복사해 새 서식으로 목록에 넣고 이름을 바로 고치게 연다 → 새 파일 경로 (못 하면 빈 글).
+        등록한 서식은 같은 폴더에, 기본 서식은 설정 폴더의 '서식' 폴더에 (업데이트해도 남게) 복사한다."""
+        t = self._tpl_rows[row]
+        src = Path(t["path"])
+        folder = Path(self.lib.home) / "서식" if t.get("builtin") else src.parent
+        taken = {x["name"] for x in self._templates()}
+        n = 1
+        while True:                                    # 이름도 파일도 겹치지 않게
+            tail = " 복사본" if n == 1 else f" 복사본 ({n})"
+            name, dst = t["name"] + tail, folder / f"{src.stem}{tail}.hwpx"
+            if name not in taken and not dst.exists():
+                break
+            n += 1
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        except OSError as e:
+            QMessageBox.warning(self, "복사하지 못했어요", f"{dst} 에 복사하지 못했어요.\n\n({e.strerror or e})")
+            return ""
+        self._save_templates(self._user_templates() + [{"name": name, "path": str(dst)}])
+        r = next((i for i, x in enumerate(self._tpl_rows) if x["path"] == str(dst)), None)
+        if r is not None:
+            self.tpl_list.setCurrentCell(r, 0)
+            self.tpl_list.editItem(self.tpl_list.item(r, 0))
+        return str(dst)
+
+    def _export_template(self, row: int):
+        t = self._tpl_rows[row]
+        path, _ = QFileDialog.getSaveFileName(self, "서식 저장", str(Path.home() / Path(t["path"]).name), "한글 문서 (*.hwpx)")
+        if not path or Path(path) == Path(t["path"]):
+            return
+        try:
+            data = Path(t["path"]).read_bytes()
+        except OSError as e:
+            QMessageBox.warning(self, "서식을 읽지 못했어요", str(e.strerror or e))
+            return
+        _write_file(self, path, data, "한글")
 
     def _template_path(self, name: str) -> str:
         return template_aliases(self.lib).get(name, "")
@@ -1918,11 +2131,57 @@ class ContractDialog(QDialog):
         from .lookup import digits
         return {digits(self._cell(self.patents, r, c)) for r in range(self.patents.rowCount()) for c in (0, 1)} - {""}
 
+    def _is_title(self, text: str) -> bool:
+        """계약 특허 입력칸의 글이 발명의 명칭인지 — '발명의 명칭'을 골랐거나, 자동일 때 글자가 있고 번호다운 긴 숫자가 없으면."""
+        import re
+        if self.pat_kind.currentIndex() == 3:
+            return True
+        return (self.pat_kind.currentIndex() == 0 and bool(re.search(r"[^\W\d_]", text))
+                and not re.search(r"\d(?:-?\d){6,}", text))
+
+    def _search_title(self, text: str, key: str | None):
+        """발명의 명칭으로 찾아 목록에서 고른 특허를 계약 특허 표에 넣는다. 키가 없으면 명칭만 적은 줄을 넣는다."""
+        from .extras_gui import PatentPickDialog
+        from .lookup import search_patents
+        if not key:
+            self._add_row(self.patents, ["", "", text, ""])
+            self.pat_no.clear()
+            self.pat_status.setText("KIPRIS Plus 인증키가 없어 명칭만 넣었어요. 번호는 표에서 직접 적으세요.")
+            return
+        self.pat_status.setText(f"'{text}' 찾는 중…")
+
+        def done(res):
+            found, total = res
+            self.pat_no.setFocus()
+            if not found:
+                self.pat_status.setText(f"발명의 명칭이 '{text}'인 특허를 찾지 못했어요. 낱말을 줄여 다시 찾아 보세요.")
+                return
+            self.pat_status.setText("")
+            dlg = PatentPickDialog(text, found, total, key, self)
+            if not dlg.exec() or not dlg.picked:
+                return
+            added, skipped = self.add_patents(dlg.picked)
+            notes = [f"{added}건을 넣었어요."] if added else []
+            if skipped:
+                notes.append(f"이미 표에 있는 {skipped}건은 건너뛰었어요.")
+            notes += [f"⚠ {p.title}: {DEAD_STATUS[p.status]} 계약할 수 있는 특허인지 확인하세요"
+                      for p in dlg.picked if p.status in DEAD_STATUS]
+            self.pat_status.setText("\n".join(notes))
+            self.pat_no.clear()
+
+        def fail(msg):
+            self.pat_status.setText("")
+            QMessageBox.warning(self, "찾지 못했어요", msg)
+        self._run(lambda: search_patents(text, key, "발명의 명칭"), done, self.pat_btn, fail)
+
     def _lookup_patent(self):
         import re
         from .lookup import digits, format_application, format_registration, kipris_register_number
         key = get_secret(self.lib, "kipris")
-        nos = [n for n in re.split(r"[,;\s]+", self.pat_no.text()) if n]
+        text = self.pat_no.text().strip()
+        if text and self._is_title(text):
+            return self._search_title(text, key)
+        nos = [n for n in re.split(r"[,;\s]+", text) if n]
         kind = {1: "출원", 2: "등록"}.get(self.pat_kind.currentIndex())
         have = self._patent_numbers()
         dup = [n for n in nos if digits(n) in have or kipris_register_number(n) in have

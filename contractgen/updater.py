@@ -33,6 +33,13 @@ TIMEOUT = 15
 
 # 업데이트한 뒤 처음 켤 때 보여 줄 '바뀐 점' (새 버전을 낼 때 맨 위에 더한다)
 CHANGES: dict[str, list[str]] = {
+    "1.9.0": ["자동 업데이트: 켤 때 새 버전이 있으면 뒤에서 알아서 받아 두고, 다음에 프로그램을 켤 때 저절로 설치해요. "
+              "버튼이 [새 버전 x 준비됨]으로 바뀌면 눌러서 바로 다시 시작해 설치할 수도 있어요.",
+              "자동 업데이트는 업데이트 안내 창 아래 칸에서 끄고 켤 수 있어요 (끄면 예전처럼 버튼을 눌러 설치).",
+              "업데이트 안정성: 창이 여러 개 켜져 있거나 설치 중에 다시 켜도 꼬이지 않고, 실패한 버전은 저절로 되풀이하지 않아요.",
+              "계약 특허 칸에 발명의 명칭(일부)을 넣으면 찾은 특허 목록에서 골라 넣을 수 있어요.",
+              "서식 목록을 두 번 누르면 서식 파일이 바로 열려요. 오른쪽 클릭하면 이름 바꾸기·서식 목록에 복사·"
+              "다른 이름으로 저장 같은 메뉴가 나와요."],
     "1.8.2": ["계약서 마지막 쪽 서명란(농진원·실시권자)의 줄 간격을 넓혀 인장을 찍기 편해졌어요.",
               "서식 목록을 접어 둘 수 있어요 — 평소에는 고른 서식 이름만 보이고 [목록 펼치기]로 바꿔요. "
               "노트북 화면에서도 계약 특허 표와 특약사항 칸이 가려지지 않아요.",
@@ -604,12 +611,151 @@ def check_pending(lib, current: str = __version__) -> str:
         return ""
     lib.set_config(pending_update="")
     if parse_version(current) >= parse_version(want):
+        lib.set_config(update_failed="")
         return ""
+    lib.set_config(update_failed=want)                 # 이 버전은 저절로 다시 받지 않는다 (켤 때마다 실패를 되풀이하지 않게)
     tail = last_log_lines(Path(lib.home) / "update.log")
     return (f"새 버전 {want} 을(를) 설치하지 못하고 {current} 그대로예요.\n\n"
             + (f"설치 기록:\n{tail}\n\n" if tail else "설치 스크립트가 실행되지 않았어요 (보안 프로그램이 막았을 수 있어요).\n\n")
             + "예전 버전은 그대로라 계속 쓸 수 있어요. 프로그램 창을 모두 닫고 다시 업데이트하거나, "
               "프로그램 폴더를 바탕화면·문서 폴더처럼 쓸 수 있는 곳에 두고 다시 시도하세요. 릴리스 페이지에서 직접 받을 수도 있어요.")
+
+
+STAGE_DIR = "update-ready"          # 미리 받아 둔 새 버전을 두는 곳 (설정 폴더 안 — 임시 폴더 정리에 지워지지 않게)
+
+
+def auto_enabled(lib) -> bool:
+    """자동 업데이트(새 버전을 알아서 받아 두고 다음에 켤 때 설치)를 켰는지. 처음에는 켜져 있다."""
+    return bool(lib.config().get("auto_update", True))
+
+
+INSTALL_WAIT = 180                    # 초 — 설치가 이보다 오래 걸리면 멈춘 것으로 보고 그냥 켠다
+
+
+def hold_running(lib, pid: int | None = None):
+    """켜져 있는 동안 'running-번호.lock' 을 열어 둔다 (돌려준 파일을 쥐고 있어야 한다). Windows 는 열린 파일을 지울 수 없어,
+    다른 창이 그것으로 이 창이 켜져 있는지 안다. 비정상으로 꺼져도 파일이 닫히므로 잘못 남지 않는다."""
+    try:
+        return open(Path(lib.home) / f"running-{pid or os.getpid()}.lock", "w")
+    except OSError:
+        return None
+
+
+def other_running(lib, pid: int | None = None) -> bool:
+    """이 프로그램의 다른 창(프로세스)이 켜져 있는지. 켜져 있으면 파일을 바꿀 수 없다. 꺼진 창이 남긴 표식은 치운다."""
+    mine, found = f"running-{pid or os.getpid()}.lock", False
+    for p in Path(lib.home).glob("running-*.lock"):
+        if p.name == mine:
+            continue
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            found = True
+    return found
+
+
+def auto_allowed(lib, version: str) -> bool:
+    """이 버전을 저절로 받아 설치해도 되는지 — 꺼 두었거나, 설치에 실패한 적이 있는 버전이면 안 된다 (직접 설치는 된다)."""
+    return auto_enabled(lib) and lib.config().get("update_failed", "") != version
+
+
+def begin_install(lib, version: str) -> Path:
+    """교체 스크립트를 띄우기 직전: 지난 기록을 지우고 '설치 중'으로 적어 둔다 → 기록 파일."""
+    import time
+    log = Path(lib.home) / "update.log"
+    log.unlink(missing_ok=True)                         # 이번 설치 기록만 남게
+    lib.set_config(pending_update=version, pending_since=time.time(), staged_update={})
+    return log
+
+
+def installing(lib, current: str = __version__, now: float | None = None) -> str:
+    """교체 스크립트가 지금 파일을 바꾸는 중이면 그 버전. 이때 예전 버전이 켜지면 파일이 잠겨 설치가 실패한다."""
+    import time
+    cfg = lib.config()
+    want = cfg.get("pending_update", "")
+    if not want or parse_version(current) >= parse_version(want):
+        return ""
+    age = (time.time() if now is None else now) - float(cfg.get("pending_since") or 0)
+    if not 0 <= age < INSTALL_WAIT:
+        return ""
+    log = last_log_lines(Path(lib.home) / "update.log", 1000)
+    if "실패:" in log or "파일을 바꿨음" in log:          # 끝났다 (스크립트가 예전 버전을 다시 켠 경우도)
+        return ""
+    return want if log or age < 15 else ""              # 15초가 지나도 기록이 없으면 스크립트가 막힌 것
+
+
+def _measure(folder: Path) -> list[int]:
+    sizes = [p.stat().st_size for p in folder.rglob("*") if p.is_file()]
+    return [len(sizes), sum(sizes)]
+
+
+def stage_work(lib) -> Path:
+    """미리 받기용 작업 폴더를 새로 만든다. 지난번에 받다 만 것은 지운다 (다른 창이 받는 중일 수 있으면 둔다)."""
+    base = Path(lib.home) / STAGE_DIR
+    if not other_running(lib):
+        cleanup(base)
+    base.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="v", dir=base))
+
+
+def save_staged(lib, version: str, work: Path, new_dir: Path) -> None:
+    lib.set_config(staged_update={"version": version, "work": str(work), "new_dir": str(new_dir),
+                                  "size": _measure(new_dir)})
+
+
+def drop_staged(lib) -> None:
+    st = lib.config().get("staged_update") or {}
+    lib.set_config(staged_update={})
+    if st.get("work"):
+        cleanup(Path(st["work"]))
+
+
+def _intact(new_dir: Path, size) -> bool:
+    """받아 둔 뒤로 파일이 빠지거나 바뀌지 않았는지 (백신이 일부를 치우는 일이 있다)."""
+    try:
+        return _measure(new_dir) == size
+    except OSError:
+        return False
+
+
+def staged(lib, current: str = __version__, exe_name: str | None = None) -> tuple[str, Path, Path] | None:
+    """미리 받아 둔 새 버전 (버전, 작업 폴더, 새 프로그램 폴더). 쓸 수 없으면(이미 그 버전이거나, 파일이 없어졌으면)
+    치우고 None."""
+    st = lib.config().get("staged_update") or {}
+    if not st.get("version"):
+        return None
+    work, new_dir = Path(st.get("work", "")), Path(st.get("new_dir", ""))
+    exe_name = exe_name or Path(sys.executable).name
+    if not is_newer(st["version"], current) or not (new_dir / exe_name).is_file() \
+            or not (new_dir / "_internal").is_dir() or not _intact(new_dir, st.get("size")):
+        drop_staged(lib)
+        return None
+    return st["version"], work, new_dir
+
+
+def apply_staged(lib, current: str = __version__, popen=None, target: Path | None = None,
+                 exe_name: str | None = None) -> str:
+    """켤 때: 미리 받아 둔 새 버전이 있으면 교체 스크립트를 띄우고 그 버전을 돌려준다 (부른 쪽은 바로 끝내야 한다).
+    없거나, 자동 업데이트를 껐거나, 설치할 수 없으면 빈 글 — 그냥 켜면 된다.
+    한 번만 시도한다: 스크립트가 실패해도 다음에 켤 때 다시 붙잡지 않고(check_pending 이 까닭을 알려 준다) 그대로 켜진다."""
+    st = staged(lib, current, exe_name)
+    if st is None:
+        return ""
+    version, work, new_dir = st
+    if other_running(lib):                               # 다른 창이 켜져 있으면 바꿀 수 없다 — 받아 둔 채 다음 기회에
+        return ""
+    if not auto_enabled(lib) or (target is None and not can_self_update()):
+        drop_staged(lib)
+        return ""
+    try:
+        log = begin_install(lib, version)                # 받아 둔 기록도 지운다: 한 번만 — 실패해도 되풀이하지 않게
+        launch(work, new_dir, log=log, version=version, popen=popen, target=target, exe_name=exe_name,
+               marker=Path(lib.home) / MARKER)
+    except OSError:
+        lib.set_config(pending_update="", staged_update={}, update_failed=version)
+        cleanup(work)
+        return ""
+    return version
 
 
 def cleanup(work: Path) -> None:
