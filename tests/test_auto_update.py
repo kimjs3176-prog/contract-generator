@@ -19,7 +19,7 @@ def test_staged_and_apply_once(tmp_path):
     lib = Library(tmp_path / "lib")
     assert updater.apply_staged(lib, "1.0.0", exe_name="앱.exe", target=tmp_path / "app") == ""   # 받아 둔 것 없음
     work = updater.stage_work(lib)
-    assert work == Path(lib.home) / updater.STAGE_DIR and work.is_dir()
+    assert work.parent == Path(lib.home) / updater.STAGE_DIR and work.is_dir()
     new = _fake_new(work)
     updater.save_staged(lib, "2.0.0", work, new)
     assert updater.staged(lib, "1.0.0", exe_name="앱.exe") == ("2.0.0", work, new)
@@ -162,3 +162,62 @@ def test_gui_restart_now_launches_staged(tmp_path, monkeypatch):
     for dlg in d.findChildren(cg.UpdateDialog):
         dlg.finish()
     d.close()
+
+
+def _staged_lib(tmp_path):
+    lib = Library(tmp_path / "lib")
+    work = updater.stage_work(lib)
+    updater.save_staged(lib, "2.0.0", work, _fake_new(work))
+    return lib, work
+
+
+def test_other_window_postpones_install(tmp_path, monkeypatch):
+    lib, work = _staged_lib(tmp_path)
+    calls = []
+    kw = dict(popen=lambda *a, **k: calls.append(1), target=tmp_path / "app", exe_name="앱.exe")
+    monkeypatch.setattr(updater, "other_running", lambda *a, **k: True)
+    assert updater.apply_staged(lib, "1.0.0", **kw) == "" and calls == []
+    updater.stage_work(lib)                                          # 다른 창이 받아 둔 것을 지우지 않는다
+    assert updater.staged(lib, "1.0.0", exe_name="앱.exe")
+    monkeypatch.setattr(updater, "other_running", lambda *a, **k: False)
+    assert updater.apply_staged(lib, "1.0.0", **kw) == "2.0.0" and calls == [1]
+
+
+def test_running_mark(tmp_path):
+    lib = Library(tmp_path / "lib")
+    f = updater.hold_running(lib, pid=1)
+    assert not updater.other_running(lib, pid=1)                     # 내 것은 세지 않는다
+    if updater.sys.platform == "win32":
+        assert updater.other_running(lib, pid=2)                     # 열려 있으면 지울 수 없다
+    f.close()
+    assert not updater.other_running(lib, pid=2) and not list(lib.home.glob("running-*"))   # 꺼진 창의 것은 치운다
+
+
+def test_damaged_stage_is_dropped(tmp_path):
+    lib, work = _staged_lib(tmp_path)
+    (work / "new" / "app" / "_internal" / "x.dll").write_bytes(b"1")   # 받아 둔 뒤 내용이 달라짐
+    assert updater.staged(lib, "1.0.0", exe_name="앱.exe") is None and not work.exists()
+
+
+def test_failed_version_not_retried_automatically(tmp_path):
+    lib = Library(tmp_path / "lib")
+    updater.begin_install(lib, "2.0.0")
+    assert "2.0.0" in updater.check_pending(lib, "1.0.0")
+    assert not updater.auto_allowed(lib, "2.0.0") and updater.auto_allowed(lib, "2.0.1")
+    updater.begin_install(lib, "2.0.0")
+    assert updater.check_pending(lib, "2.0.0") == "" and updater.auto_allowed(lib, "2.0.0")
+
+
+def test_opening_again_while_installing(tmp_path):
+    lib = Library(tmp_path / "lib")
+    assert updater.installing(lib, "1.0.0") == ""
+    log = updater.begin_install(lib, "2.0.0")
+    t = lib.config()["pending_since"]
+    assert updater.installing(lib, "1.0.0", now=t + 5) == "2.0.0"
+    assert updater.installing(lib, "1.0.0", now=t + 20) == ""         # 스크립트가 아예 안 돌았다
+    log.write_text("시작: 2.0.0 설치", encoding="utf-8-sig")
+    assert updater.installing(lib, "1.0.0", now=t + 20) == "2.0.0"
+    assert updater.installing(lib, "2.0.0", now=t + 20) == ""         # 새 버전은 켜져야 한다
+    assert updater.installing(lib, "1.0.0", now=t + 999) == ""
+    log.write_text("시작: 2.0.0 설치\n실패: 파일을 바꾸지 못해", encoding="utf-8-sig")
+    assert updater.installing(lib, "1.0.0", now=t + 20) == ""         # 되돌린 예전 버전은 켜져야 한다

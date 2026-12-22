@@ -28,6 +28,8 @@ def run(argv=None) -> int:
     lib = Library()
     if getattr(sys, "frozen", False) and _apply_staged(app, lib):
         return 0                            # 미리 받아 둔 새 버전으로 바꾼 뒤 교체 스크립트가 새 버전을 연다
+    from .updater import hold_running
+    app._running = hold_running(lib)        # 켜져 있다는 표식 — 다른 창이 업데이트로 파일을 바꾸려 들지 않게
     dlg = ContractDialog(lib)
     dlg.setWindowTitle(f"{APP_NAME} {__version__}")
     dlg.showMaximized()                     # 처음부터 크게 — 입력칸을 한 화면에서
@@ -42,12 +44,12 @@ def run(argv=None) -> int:
 
 
 def _apply_staged(app, lib) -> bool:
-    """자동 업데이트로 미리 받아 둔 새 버전이 있으면 설치를 시작하고, 잠깐 안내를 띄운 뒤 True (곧바로 끝낸다)."""
+    """자동 업데이트로 미리 받아 둔 새 버전이 있으면 설치를 시작하고(이미 설치 중이면 그대로 두고), 잠깐 안내를 띄운 뒤 True (곧바로 끝낸다)."""
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtWidgets import QLabel
 
-    from .updater import apply_staged
-    version = apply_staged(lib)
+    from .updater import apply_staged, exit_soon, installing
+    version = installing(lib) or apply_staged(lib)      # 설치하는 사이에 또 켰으면 안내만 하고 끝낸다 (켜져 있으면 설치 실패)
     if not version:
         return False
     note = QLabel(f"  새 버전 {version} 으로 바꾸는 중이에요…\n  잠시 뒤 새 버전이 저절로 열려요.  ")
@@ -55,5 +57,6 @@ def _apply_staged(app, lib) -> bool:
     note.setStyleSheet("QLabel{background:#fff;border:1px solid #c8ccd4;padding:18px;font-size:11pt}")
     note.show()
     QTimer.singleShot(1800, app.quit)
+    exit_soon(6)
     app.exec()
     return True
