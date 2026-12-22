@@ -123,6 +123,15 @@ def add_years(d: _dt.date, years: int) -> _dt.date:
         return d.replace(year=d.year + years, day=28)
 
 
+def bizno_ok(text: str) -> bool:
+    """사업자등록번호 10자리의 검증번호(마지막 자리)가 맞는지 — 한 자리를 잘못 치면 거의 항상 어긋난다."""
+    d = [int(c) for c in re.sub(r"[^0-9]", "", text or "")]
+    if len(d) != 10:
+        return False
+    total = sum(a * w for a, w in zip(d, (1, 3, 7, 1, 3, 7, 1, 3, 5))) + d[8] * 5 // 10
+    return (10 - total % 10) % 10 == d[9]
+
+
 @dataclass
 class PatentRow:
     application_number: str = ""     # 10-2020-0123456
@@ -208,8 +217,14 @@ class ContractInput:
         return out
 
     def check_notes(self) -> list[str]:
-        """만들기 전에 확인할 점 — 권리 상태와 존속기간."""
-        return self.status_notes() + self.term_notes()
+        """만들기 전에 확인할 점 — 사업자등록번호 오타, 권리 상태, 존속기간."""
+        return self.bizno_notes() + self.status_notes() + self.term_notes()
+
+    def bizno_notes(self) -> list[str]:
+        """사업자등록번호 10자리의 검증번호가 맞지 않으면 알려 줄 글 (자릿수가 모자라면 problems 가 맡는다)."""
+        if len(re.sub(r"[^0-9]", "", self.bizno)) != 10 or bizno_ok(self.bizno):
+            return []
+        return [f"사업자등록번호 {self.bizno}: 검증번호가 맞지 않아요 — 잘못 친 숫자가 있는지 확인하세요."]
 
     def problems(self) -> list[str]:
         """채우기 전에 사람이 고쳐야 할 입력."""

@@ -271,7 +271,7 @@ def lookup_business(bizno: str, key: str, name_hint: str = "", get=None, post=No
         raise LookupError("공공데이터포털 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
     d = digits(bizno)
     if len(d) != 10:
-        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")
+        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67891).")
     get, post = get or _get, post or _post_json
     biz = Business(bizno=format_bizno(d))
     skey = _service_key(key)
@@ -612,7 +612,7 @@ def validate_business(bizno: str, key: str, ceo: str, start_date: str, company: 
         raise LookupError("공공데이터포털 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
     d = digits(bizno)
     if len(d) != 10:
-        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")
+        raise LookupError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67891).")
     if not (ceo or "").strip():
         raise LookupError("대표자 성명을 넣어야 진위확인을 할 수 있어요.")
     start = start_date_digits(start_date)

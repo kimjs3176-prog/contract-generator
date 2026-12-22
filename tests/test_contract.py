@@ -32,7 +32,7 @@ def _text(data: bytes) -> list[str]:
 def _input(**kw):
     import datetime as dt
     from contractgen.contract import ContractInput, PatentRow, Product
-    base = dict(company="주식회사 예시바이오", ceo="홍길동", ceo_title="대표이사", bizno="123-45-67890",
+    base = dict(company="주식회사 예시바이오", ceo="홍길동", ceo_title="대표이사", bizno="123-45-67891",
                 address="세종특별자치시 예시로 1", patents=[PatentRow("10-2020-0123456", "10-2345678", "예시 발명")],
                 start=dt.date(2026, 1, 1), years=3, products=[Product("제품1", 1000, "개", 10000, 30, 3, 100)],
                 contract_date=dt.date(2026, 1, 2))
@@ -49,7 +49,7 @@ def test_fill_builtin_forms(kind):
     out, missing = fill_contract(FORMS[kind], data)
     assert missing == [] and verify(out) == []
     text = " ".join(_text(out))
-    assert "주식회사 예시바이오" in text and "홍길동" in text and "123-45-67890" in text and "예시 발명" in text
+    assert "주식회사 예시바이오" in text and "홍길동" in text and "123-45-67891" in text and "예시 발명" in text
     assert "2026. 1. 1." in text and "2028. 12. 31." in text and "(3년간)" in text
     assert "90,000원" in text and "구만원" in text and "2026년 1월 2일" in text
     assert "000000" not in text.split("제3조")[0]                          # 서문~제2조에 자리표시가 남지 않음
@@ -94,23 +94,23 @@ def test_patent_and_business_lookup():
         lookup_patent("10-2020-0123456", "")
 
     def post(url, params, body):
-        assert body == {"b_no": ["1234567890"]}
-        return json.dumps({"data": [{"b_no": "1234567890", "b_stt": "계속사업자", "b_stt_cd": "01",
+        assert body == {"b_no": ["1234567891"]}
+        return json.dumps({"data": [{"b_no": "1234567891", "b_stt": "계속사업자", "b_stt_cd": "01",
                                      "tax_type": "부가가치세 일반과세자"}]}).encode()
 
     def get(url, params):
-        rows = [{"bzno": "1234567890", "corpNm": "주식회사 그린바이오", "enpRprFnm": "홍길동", "enpBsadr": "전주시 덕진구",
+        rows = [{"bzno": "1234567891", "corpNm": "주식회사 그린바이오", "enpRprFnm": "홍길동", "enpBsadr": "전주시 덕진구",
                  "fssCorpChgDtm": "20240101"},
-                {"bzno": "1234567890", "corpNm": "주식회사 그린바이오", "enpRprFnm": "김새대표", "enpBsadr": "전주시 완산구",
+                {"bzno": "1234567891", "corpNm": "주식회사 그린바이오", "enpRprFnm": "김새대표", "enpBsadr": "전주시 완산구",
                  "fssCorpChgDtm": "20260301"}]
         return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
-    b = lookup_business("123-45-67890", "KEY", get=get, post=post)
-    assert (b.bizno, b.name, b.ceo, b.address, b.status) == ("123-45-67890", "주식회사 그린바이오", "김새대표",
+    b = lookup_business("123-45-67891", "KEY", get=get, post=post)
+    assert (b.bizno, b.name, b.ceo, b.address, b.status) == ("123-45-67891", "주식회사 그린바이오", "김새대표",
                                                             "전주시 완산구", "계속사업자")
     assert b.notes == ["개업일자를 넣으면 대표자가 현행인지 국세청으로 확인할 수 있어요."]
     closed = lambda u, p, bd: json.dumps({"data": [{"b_stt": "폐업자", "b_stt_cd": "03"}]}).encode()
     empty = lambda u, p: json.dumps({"response": {"body": {"items": ""}}}).encode()
-    b = lookup_business("1234567890", "KEY", get=empty, post=closed)
+    b = lookup_business("1234567891", "KEY", get=empty, post=closed)
     assert any("폐업" in n for n in b.notes) and any("직접 입력" in n for n in b.notes)
 
 
@@ -120,12 +120,12 @@ def test_contract_batch_from_excel(tmp_path):
     sheets = dict(read_sheets(template_xlsx(["표 양식", "문단 양식"])))
     assert sheets["계약"][0] == COLUMNS and ["문단 양식"] in sheets["작성 방법"]
     rows = [COLUMNS,
-            ["A-1", "표 양식", "주식회사 가", "김가", "대표이사", "1234567890", "서울시 1", "10-2020-0123456", "10-2345678",
+            ["A-1", "표 양식", "주식회사 가", "김가", "대표이사", "1234567891", "서울시 1", "10-2020-0123456", "10-2345678",
              "키트", "2026. 1. 1.", "3", "", "제품1", "1,000", "개", "10000", "30", "3", "100"],
             ["A-1", "", "", "", "", "", "", "10-2021-0000009", "", "두번째 특허", "", "", "", "제품2", "500", "병", "8000", "20", "", "50"],
-            ["B-1", "", "다농업", "박다", "대표", "345-67-89012", "대구시 3", "1020220000002", "", "", "46023", "1", "",
+            ["B-1", "", "다농업", "박다", "대표", "345-67-89013", "대구시 3", "1020220000002", "", "", "46023", "1", "",
              "제품4", "2000", "kg", "3000", "40", "3", "100"],
-            ["C-1", "없는 양식", "주식회사 마", "정마", "", "567-89-01234", "부산", "10-2024-0000004", "", "x", "2026-01-01",
+            ["C-1", "없는 양식", "주식회사 마", "정마", "", "567-89-01230", "부산", "10-2024-0000004", "", "x", "2026-01-01",
              "1", "", "제품9", "1", "개", "1", "1", "3", "1"]]
     items = parse_rows(rows)
     assert [i.key for i in items] == ["A-1", "B-1", "C-1"]
@@ -161,7 +161,7 @@ def test_builtin_contract_templates(tmp_path):
         pytest.skip("기본 계약서 서식이 없음")
     lib = Library(tmp_path / "lib")
     assert [t["name"] for t in templates(lib)][:len(built)] == [t["name"] for t in built]
-    data = ContractInput(company="주식회사 가", ceo="김가", bizno="123-45-67890", address="서울시 1",
+    data = ContractInput(company="주식회사 가", ceo="김가", bizno="123-45-67891", address="서울시 1",
                          patents=[PatentRow("10-2020-0123456", "", "키트")], start=dt.date(2026, 1, 1), years=1,
                          products=[Product("제품1", 10, "개", 1000, 10, 3, 100)])
     for t in built:
@@ -225,7 +225,7 @@ def test_contract_pdf_option(tmp_path):
     items = []
     for i in range(2):
         it = BatchItem(f"2026-00{i}")
-        it.data = ContractInput(company=f"주식회사 가{i}", ceo="김가", bizno="123-45-67890", address="서울시 1",
+        it.data = ContractInput(company=f"주식회사 가{i}", ceo="김가", bizno="123-45-67891", address="서울시 1",
                                 patents=[PatentRow("10-2020-0123456", "", "키트")], start=dt.date(2026, 1, 1), years=1,
                                 products=[Product("제품1", 10, "개", 1000, 10, 3, 100)])
         items.append(it)
@@ -246,7 +246,7 @@ def test_builtin_many_products_beyond_template(tmp_path):
     many = [t for t in builtin_templates() if "여러" in t["name"]]
     if not many:
         pytest.skip("제품 여러 개 서식이 없음")
-    data = ContractInput(company="주식회사 가", ceo="김가", bizno="123-45-67890", address="서울시 1",
+    data = ContractInput(company="주식회사 가", ceo="김가", bizno="123-45-67891", address="서울시 1",
                          patents=[PatentRow("10-2020-0123456", "", "키트")], start=dt.date(2026, 1, 1), years=2,
                          products=[Product(f"제품{i}", 10, "개", 1000, 10, 3, 100) for i in range(1, 6)])
     out, missing = fill_contract(many[0]["path"], data)
@@ -273,7 +273,7 @@ def test_contract_special_terms(tmp_path):
     def lines(out):
         x = zipfile.ZipFile(io.BytesIO(out)).read("Contents/section0.xml").decode()
         return [ln.strip() for ln in re.sub(r"<[^>]+>", "", re.sub(r"</hp:p>", "\n", x)).split("\n") if ln.strip()]
-    base = dict(company="주식회사 가", ceo="김가", bizno="123-45-67890", address="서울시 1",
+    base = dict(company="주식회사 가", ceo="김가", bizno="123-45-67891", address="서울시 1",
                 patents=[PatentRow("10-2020-0123456", "", "키트")], start=dt.date(2026, 1, 1), years=1,
                 products=[Product("제품1", 10, "개", 1000, 10, 3, 100)])
     for t in built:
@@ -284,7 +284,7 @@ def test_contract_special_terms(tmp_path):
         i = next(k for k, ln in enumerate(L) if "(특약사항)" in ln)
         assert missing == [] and re.search(r"\(특약사항\) 1\. 기술지도 1회$", L[i]) and L[i + 1] == "2. 분할 납부", t["name"]
         assert "없음" not in L[i]
-    row = ["2026-001", "", "주식회사 가", "김가", "", "123-45-67890", "서울", "10-2020-0123456", "", "키트",
+    row = ["2026-001", "", "주식회사 가", "김가", "", "123-45-67891", "서울", "10-2020-0123456", "", "키트",
            "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회", "", ""]
     assert len(row) == len(COLUMNS)
     assert parse_rows([COLUMNS, row])[0].data.special == "기술지도 1회"
@@ -299,10 +299,10 @@ def test_business_lookup_ignores_stale_name_hint():
         return json.dumps({"data": [{"b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
 
     def get(url, params):
-        rows = [] if params.get("corpNm") else [{"bzno": "2222222222", "corpNm": "주식회사 둘째", "enpRprFnm": "이대표",
+        rows = [] if params.get("corpNm") else [{"bzno": "2222222227", "corpNm": "주식회사 둘째", "enpRprFnm": "이대표",
                                                    "enpBsadr": "서울시"}]
         return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
-    b = lookup_business("222-22-22222", "KEY", "주식회사 첫째", get=get, post=post)
+    b = lookup_business("222-22-22227", "KEY", "주식회사 첫째", get=get, post=post)
     assert b.name == "주식회사 둘째" and b.ceo == "이대표"
 
 
@@ -342,7 +342,7 @@ def test_user_template_placeholders(tmp_path):
                   products=[Product("제품A", 1000, "개", 10000, 30, 3, 100), Product("제품B", 500, "병", 8000, 20, 3, 50)])
     out, missing = fill_contract(str(tpl), data)
     text = "\n".join(_text(out))
-    assert "계약자 주식회사 예시바이오 (대표 홍길동, 123-45-67890)" in text
+    assert "계약자 주식회사 예시바이오 (대표 홍길동, 123-45-67891)" in text
     assert "명칭: 첫 발명" in text and "명칭: 둘째 발명" in text and "특허출원 제10-2021-0000001호" in text
     assert "2026. 1. 1. ~ 2028. 12. 31.(3년간)" in text and "금 102,000원" in text
     assert "제품A: 90,000원" in text and "제품B: 12,000원" in text
@@ -405,7 +405,7 @@ def test_enter_does_not_open_key_dialog(tmp_path, monkeypatch):
     d.pat_no.returnPressed.connect(lambda: looked.append("pat"))
     d._apply_key_state()
     d.show()
-    for edit, text in ((d.bizno, "1234567890"), (d.pat_no, "10-2345678"), (d.company, "가"), (d.ceo, "나")):
+    for edit, text in ((d.bizno, "1234567891"), (d.pat_no, "10-2345678"), (d.company, "가"), (d.ceo, "나")):
         edit.setFocus()
         edit.setText(text)
         QTest.keyClick(edit, Qt.Key_Return)
@@ -482,7 +482,7 @@ def test_quarantine_forms_signature_lines(kind):
     out, missing = fill_contract(FORMS[kind], _input())
     L = _text(out)
     i = next(k for k, ln in enumerate(L) if ln.startswith("실시권자 :"))
-    assert missing == [] and L[i:i + 4] == ["실시권자 : 주식회사 예시바이오", "[사업자등록번호 : 123-45-67890]",
+    assert missing == [] and L[i:i + 4] == ["실시권자 : 주식회사 예시바이오", "[사업자등록번호 : 123-45-67891]",
                                             "세종특별자치시 예시로 1", "대표이사 홍길동 (인)"]
 
 
@@ -499,17 +499,17 @@ def test_validate_business_request_and_result():
             return json.dumps({"status_code": "OK", "data": [
                 {"valid": a, "status": {"b_stt": "계속사업자"}} for a in answers]}).encode()
         return _post
-    v = validate_business("123-45-67890", "KEY", "홍길동", "2019. 3. 5.", "그린상회", post=post(["01", "01"]))
+    v = validate_business("123-45-67891", "KEY", "홍길동", "2019. 3. 5.", "그린상회", post=post(["01", "01"]))
     url, body = sent[-1]
     assert url.endswith("/validate") and body == {"businesses": [
-        {"b_no": "1234567890", "start_dt": "20190305", "p_nm": "홍길동"},
-        {"b_no": "1234567890", "start_dt": "20190305", "p_nm": "홍길동", "b_nm": "그린상회"}]}
+        {"b_no": "1234567891", "start_dt": "20190305", "p_nm": "홍길동"},
+        {"b_no": "1234567891", "start_dt": "20190305", "p_nm": "홍길동", "b_nm": "그린상회"}]}
     assert v.valid and v.name_ok and "일치" in v.message and v.status == "계속사업자"
-    v = validate_business("1234567890", "KEY", "홍길동", "20190305", "다른상회", post=post(["01", "02"]))
+    v = validate_business("1234567891", "KEY", "홍길동", "20190305", "다른상회", post=post(["01", "02"]))
     assert v.valid and v.name_ok is False and "상호" in v.message
-    v = validate_business("1234567890", "KEY", "김철수", "20190305", post=post(["02"]))
+    v = validate_business("1234567891", "KEY", "김철수", "20190305", post=post(["02"]))
     assert not v.valid and v.name_ok is None and "맞지 않" in v.message
-    for bad in (("123", "홍길동", "20190305"), ("1234567890", "", "20190305"), ("1234567890", "홍길동", "언젠가")):
+    for bad in (("123", "홍길동", "20190305"), ("1234567891", "", "20190305"), ("1234567891", "홍길동", "언젠가")):
         with pytest.raises(LookupError):
             validate_business(bad[0], "KEY", bad[1], bad[2], post=post(["01"]))
 
@@ -519,17 +519,17 @@ def test_partners_records(tmp_path):
     from contractgen import partners
     from contractgen.contract import ContractInput
     lib = Library(tmp_path / "lib")
-    assert partners.remember(lib, "123-45-67890", company="그린상회", ceo="홍길동", ceo_title="대표",
+    assert partners.remember(lib, "123-45-67891", company="그린상회", ceo="홍길동", ceo_title="대표",
                              address="전주시", start_date="2019. 3. 5.")
-    assert not partners.remember(lib, "123", company="x") and not partners.remember(lib, "1112233333", company="")
-    partners.remember(lib, "1234567890", company="그린상회", ceo="", address="전주시 덕진구")
-    rec = partners.get(lib, "1234567890")
-    assert rec["ceo"] == "홍길동" and rec["address"] == "전주시 덕진구" and rec["bizno"] == "123-45-67890"
+    assert not partners.remember(lib, "123", company="x") and not partners.remember(lib, "1112233332", company="")
+    partners.remember(lib, "1234567891", company="그린상회", ceo="", address="전주시 덕진구")
+    rec = partners.get(lib, "1234567891")
+    assert rec["ceo"] == "홍길동" and rec["address"] == "전주시 덕진구" and rec["bizno"] == "123-45-67891"
     assert "그린상회" in partners.by_company(lib)
-    d = ContractInput(bizno="123-45-67890", ceo="직접 적은 대표")
+    d = ContractInput(bizno="123-45-67891", ceo="직접 적은 대표")
     assert partners.fill(lib, d) == ["상호", "주소"] and d.ceo == "직접 적은 대표" and d.company == "그린상회"
-    partners.forget(lib, "123-45-67890")
-    assert partners.get(lib, "1234567890") is None
+    partners.forget(lib, "123-45-67891")
+    assert partners.get(lib, "1234567891") is None
 
 
 def test_batch_uses_partner_records_and_validation(tmp_path):
@@ -538,13 +538,13 @@ def test_batch_uses_partner_records_and_validation(tmp_path):
     from contractgen.contract_batch import COLUMNS, EXAMPLE, parse_rows, run_batch
     from contractgen.lookup import Validation
     lib = Library(tmp_path / "lib")
-    partners.remember(lib, "111-22-33333", company="개인 그린상회", ceo="홍길동", ceo_title="대표", address="전주시")
+    partners.remember(lib, "111-22-33332", company="개인 그린상회", ceo="홍길동", ceo_title="대표", address="전주시")
 
     def row(key, bizno, company="", start=""):
         r = [str(c) for c in EXAMPLE]
         r[0], r[2], r[3], r[5], r[6], r[9], r[COLUMNS.index("개업일자")] = key, company, "", bizno, "", "발명", start
         return r
-    rows = [COLUMNS, row("A", "111-22-33333"), row("B", "444-55-66666", "새회사", "2020. 1. 1.")]
+    rows = [COLUMNS, row("A", "111-22-33332"), row("B", "444-55-66667", "새회사", "2020. 1. 1.")]
     rows[2][3], rows[2][6] = "김새", "서울"
     items = parse_rows(rows)
     calls = []
@@ -558,18 +558,18 @@ def test_batch_uses_partner_records_and_validation(tmp_path):
 
     def status_post(url, params, body):                    # 국세청 상태조회: 모든 계약을 한 번에, B 는 폐업
         status_calls.append(body["b_no"])
-        return json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"},
-                                    {"b_no": "4445566666", "b_stt": "폐업자", "b_stt_cd": "03",
+        return json.dumps({"data": [{"b_no": "1112233332", "b_stt": "계속사업자", "b_stt_cd": "01"},
+                                    {"b_no": "4445566667", "b_stt": "폐업자", "b_stt_cd": "03",
                                      "end_dt": "20250310"}]}).encode()
     run_batch(items, tpls, Path(FORMS["many"]).stem, tmp_path / "out", data_key="K", partners_lib=lib, validate=validate,
               status_post=status_post)
     a, b = items
-    assert status_calls == [["1112233333", "4445566666"]]
+    assert status_calls == [["1112233332", "4445566667"]]
     assert any("폐업자" in n and "2025. 3. 10." in n for n in b.notes) and not any("폐업" in n for n in a.notes)
     assert a.ok and a.data.company == "개인 그린상회" and a.data.ceo == "홍길동" and any("거래처 기록" in n for n in a.notes)
-    assert calls == [("444-55-66666", "김새", "2020. 1. 1.")]                    # 개업일자가 있는 계약만
+    assert calls == [("444-55-66667", "김새", "2020. 1. 1.")]                    # 개업일자가 있는 계약만
     assert b.ok and any("진위확인" in n for n in b.notes)
-    assert partners.get(lib, "444-55-66666")["start_date"] == "2020. 1. 1."      # 만든 사업자는 기록에 남는다
+    assert partners.get(lib, "444-55-66667")["start_date"] == "2020. 1. 1."      # 만든 사업자는 기록에 남는다
 
 
 def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
@@ -581,10 +581,10 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     from contractgen.lookup import Business
     app = QApplication.instance() or QApplication([])
     lib = Library(tmp_path / "lib")
-    partners.remember(lib, "111-22-33333", company="개인 그린상회", ceo="홍길동", ceo_title="대표", address="전주시",
+    partners.remember(lib, "111-22-33332", company="개인 그린상회", ceo="홍길동", ceo_title="대표", address="전주시",
                       start_date="2019. 3. 5.")
     d = cg.ContractDialog(lib)
-    d.bizno.setText("1112233333")
+    d.bizno.setText("1112233332")
     d._bizno_done()
     assert (d.company.text(), d.ceo.text(), d.ceo_title.currentText(), d.address.text(), d.start_date.text()) == \
         ("개인 그린상회", "홍길동", "대표", "전주시", "2019. 3. 5.")
@@ -592,14 +592,14 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     d._bizno_done()
     assert d.company.text() == "내가 고친 이름"
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: Business(bizno="111-22-33333", status="계속사업자",
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: Business(bizno="111-22-33332", status="계속사업자",
                                                                         notes=["기업기본정보에 없는 사업자입니다. 직접 입력하세요."]))
     d._lookup_business()
     assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
     d._reset_business()
     d.company.setText("개인 그린상회")
     d._partner_chosen("개인 그린상회")                                        # 상호 자동완성으로 고르면
-    assert d.bizno.text() == "111-22-33333" and d.ceo.text() == "홍길동"
+    assert d.bizno.text() == "111-22-33332" and d.ceo.text() == "홍길동"
 
 
 def test_updater_release_check_and_extract(tmp_path):
@@ -659,7 +659,7 @@ def test_check_key(monkeypatch):
     import json
     import contractgen.contract_gui as cg
     from contractgen.lookup import LookupError
-    ok = lambda url, params, body: json.dumps({"data": [{"b_no": "1234567890"}]}).encode()
+    ok = lambda url, params, body: json.dumps({"data": [{"b_no": "1234567891"}]}).encode()
     nps_ok = lambda url, params: json.dumps({"response": {"body": {"items": ""}}}).encode()
     assert "✔" in cg.check_key("datagokr", "K", post=ok, get=nps_ok) and "국민연금 사업장 조회도 돼요" in cg.check_key(
         "datagokr", "K", post=ok, get=nps_ok)
@@ -819,13 +819,13 @@ def test_pension_workplaces_parse_and_fallback():
     def get_json(url, params):
         seen.append((url, params["bzowr_rgst_no"]))
         return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
-    ws = pension_workplaces("111-22-33333", "KEY", get=get_json)
+    ws = pension_workplaces("111-22-33332", "KEY", get=get_json)
     assert [w.name for w in ws] == ["그린상회", "탈퇴상회"] and ws[0].active and not ws[1].active
     assert ws[0].address == "전주시 덕진구 2" and ws[0].data_month == "2026-11" and seen == [(NPS_BASES[0], "111223")]
     rows[1]["rprsntvNm"] = "홍길동"                                         # 응답에 대표자가 있으면 쓴다
-    assert pension_workplaces("1112233333", "KEY", get=get_json)[0].ceo == "홍길동"
+    assert pension_workplaces("1112233332", "KEY", get=get_json)[0].ceo == "홍길동"
     rows[1]["wkplRprsntvNmTxt"] = rows[1].pop("rprsntvNm")                  # 이름이 달라도 'rprs' 가 들어 있으면
-    assert pension_workplaces("1112233333", "KEY", get=get_json)[0].ceo == "홍길동"
+    assert pension_workplaces("1112233332", "KEY", get=get_json)[0].ceo == "홍길동"
 
     xml = ("<response><header><resultCode>00</resultCode></header><body><items><item><wkplNm>엑스상회</wkplNm>"
            "<wkplRoadNmDtlAddr>세종시 3</wkplRoadNmDtlAddr><bzowrRgstNo>111223</bzowrRgstNo></item></items></body></response>")
@@ -834,11 +834,11 @@ def test_pension_workplaces_parse_and_fallback():
         if url == NPS_BASES[0]:
             raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다.")
         return xml.encode()
-    assert [w.name for w in pension_workplaces("1112233333", "KEY", get=get_v1_only)] == ["엑스상회"]
+    assert [w.name for w in pension_workplaces("1112233332", "KEY", get=get_v1_only)] == ["엑스상회"]
     denied = ("<OpenAPI_ServiceResponse><cmmMsgHeader><returnAuthMsg>SERVICE_KEY_IS_NOT_REGISTERED_ERROR</returnAuthMsg>"
               "<returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>")
     with pytest.raises(LookupError):
-        pension_workplaces("1112233333", "KEY", get=lambda url, params: denied.encode())
+        pension_workplaces("1112233332", "KEY", get=lambda url, params: denied.encode())
 
 
 def test_business_lookup_falls_back_to_pension(tmp_path, monkeypatch):
@@ -851,30 +851,30 @@ def test_business_lookup_falls_back_to_pension(tmp_path, monkeypatch):
     from contractgen import partners
     from contractgen.lookup import Workplace, lookup_business
     app = QApplication.instance() or QApplication([])
-    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233332", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
 
     def get(url, params):
         if "B552015" in url:
             return json.dumps({"response": {"body": {"items": {"item": [
                 {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "dataCrtYm": "202611"}]}}}}).encode()
         return json.dumps({"response": {"body": {"items": ""}}}).encode()      # 기업기본정보에 없음
-    b = lookup_business("111-22-33333", "KEY", get=get, post=post)            # 앞 6자리만 — 하나여도 채우지 않고 후보로
+    b = lookup_business("111-22-33332", "KEY", get=get, post=post)            # 앞 6자리만 — 하나여도 채우지 않고 후보로
     assert (b.source, b.name, len(b.candidates)) == ("", "", 1) and any("세무서" in n for n in b.notes)
-    b = lookup_business("111-22-33333", "KEY", "그린", get=get, post=post)    # 상호로 좁혀 하나면 채움
+    b = lookup_business("111-22-33332", "KEY", "그린", get=get, post=post)    # 상호로 좁혀 하나면 채움
     assert (b.source, b.name, b.address, b.ceo) == ("nps", "그린상회", "전주시 2", "") and any("진위확인" in n for n in b.notes)
-    assert lookup_business("111-22-33333", "KEY", "다른상호", get=get, post=post).candidates == []
+    assert lookup_business("111-22-33332", "KEY", "다른상호", get=get, post=post).candidates == []
 
     lib = Library(tmp_path / "lib")
     d = cg.ContractDialog(lib)
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
     two = [Workplace("가상회", "주소1", "111223"), Workplace("나상회", "주소2", "111223")]
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: type(b)(bizno="111-22-33333", candidates=two,
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: type(b)(bizno="111-22-33332", candidates=two,
                                                                        notes=["… 2곳 있어요. 목록에서 고르세요."]))
     monkeypatch.setattr(d, "_choose_workplace", lambda cands: cands[1])
-    d.bizno.setText("111-22-33333")
+    d.bizno.setText("111-22-33332")
     d._lookup_business()
-    assert (d.company.text(), d.address.text()) == ("나상회", "주소2") and partners.get(lib, "1112233333") is None
-    partners.remember(lib, "111-22-33333", company="확인된 상회", ceo="홍길동", address="확인된 주소")
+    assert (d.company.text(), d.address.text()) == ("나상회", "주소2") and partners.get(lib, "1112233332") is None
+    partners.remember(lib, "111-22-33332", company="확인된 상회", ceo="홍길동", address="확인된 주소")
     d._lookup_business()                                                    # 기록이 있으면 기록이 먼저
     assert (d.company.text(), d.ceo.text()) == ("확인된 상회", "홍길동")
     d.close()
@@ -909,7 +909,7 @@ def test_business_extra_info():
     assert w.ceo == "김대표" and ("업종", "농업") in w.extra and ("국민연금 가입자", "3명") in w.extra
     assert pension_detail(Workplace("x"), "K", get=None).extra == []              # 상세 번호 없으면 그대로
 
-    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233333", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+    post = lambda url, params, body: json.dumps({"data": [{"b_no": "1112233332", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
 
     def get(url, params):
         if "getDetailInfo" in url:
@@ -918,7 +918,7 @@ def test_business_extra_info():
             return json.dumps({"response": {"body": {"items": {"item": [
                 {"wkplNm": "그린상회", "wkplRoadNmDtlAddr": "전주시 2", "bzowrRgstNo": "111223", "seq": "77"}]}}}}).encode()
         return json.dumps({"response": {"body": {"items": ""}}}).encode()
-    b = lookup_business("111-22-33333", "KEY", "그린상회", get=get, post=post)
+    b = lookup_business("111-22-33332", "KEY", "그린상회", get=get, post=post)
     assert b.ceo == "김대표" and ("업종", "농업") in b.extra and any("상호·대표자·주소" in n for n in b.notes)
 
 
@@ -932,10 +932,10 @@ def test_gui_single_prefix_candidate_needs_confirmation(tmp_path, monkeypatch):
     d = cg.ContractDialog(Library(tmp_path / "lib"))
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
     one = [Workplace("다른상회", "주소", "111223")]
-    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: Business(bizno="111-22-33333", candidates=one))
+    monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: Business(bizno="111-22-33332", candidates=one))
     asked = []
     monkeypatch.setattr(d, "_choose_workplace", lambda cands: asked.append(len(cands)) or None)   # '목록에 없음'
-    d.bizno.setText("111-22-33333")
+    d.bizno.setText("111-22-33332")
     d._lookup_business()
     assert asked == [1] and d.company.text() == "" and d.address.text() == ""
     d.close()
@@ -950,23 +950,23 @@ def test_current_representative_from_sources(tmp_path, monkeypatch):
 
     def post(url, params, body):
         if url.endswith("/status"):
-            return json.dumps({"data": [{"b_no": "1234567890", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
+            return json.dumps({"data": [{"b_no": "1234567891", "b_stt": "계속사업자", "b_stt_cd": "01"}]}).encode()
         sent.append(body["businesses"])
         return json.dumps({"data": [{"valid": "01" if (b["p_nm"], b["start_dt"]) == ("김현행", "20150301") else "02"}
                                     for b in body["businesses"]]}).encode()
-    assert current_representative("1234567890", "K", ["홍예전, 김현행"], ["2015. 3. 1.", "20100101"], post=post) == \
+    assert current_representative("1234567891", "K", ["홍예전, 김현행"], ["2015. 3. 1.", "20100101"], post=post) == \
         ("김현행", "2015. 3. 1.")                                    # 공동대표 표기도 이름별로
-    assert current_representative("1234567890", "K", ["홍예전"], [], post=post) is None     # 개업일자 후보 없음
+    assert current_representative("1234567891", "K", ["홍예전"], [], post=post) is None     # 개업일자 후보 없음
 
     def get(url, params):        # 금융위: 최신 행이 예전 대표자(홍예전), 설립일 2015-03-01
-        rows = [{"bzno": "1234567890", "corpNm": "그린", "enpRprFnm": "홍예전", "fssCorpChgDtm": "20260101",
+        rows = [{"bzno": "1234567891", "corpNm": "그린", "enpRprFnm": "홍예전", "fssCorpChgDtm": "20260101",
                  "enpEstbDt": "20150301", "enpBsadr": "전주"},
-                {"bzno": "1234567890", "corpNm": "그린", "enpRprFnm": "박옛날", "fssCorpChgDtm": "20200101"}]
+                {"bzno": "1234567891", "corpNm": "그린", "enpRprFnm": "박옛날", "fssCorpChgDtm": "20200101"}]
         return json.dumps({"response": {"body": {"items": {"item": rows}}}}).encode()
-    b = lookup_business("123-45-67890", "K", get=get, post=post, known_names=["김현행"])
+    b = lookup_business("123-45-67891", "K", get=get, post=post, known_names=["김현행"])
     assert (b.ceo, b.ceo_verified, b.start_date) == ("김현행", True, "2015. 3. 1.")
     assert any("예전 정보" in n and "홍예전" in n for n in b.notes)
-    b = lookup_business("123-45-67890", "K", get=get, post=post)            # 아무도 안 맞으면 최신 자료 그대로 + 안내
+    b = lookup_business("123-45-67891", "K", get=get, post=post)            # 아무도 안 맞으면 최신 자료 그대로 + 안내
     assert (b.ceo, b.ceo_verified) == ("홍예전", False) and any("사업자등록증의 현행 대표자" in n for n in b.notes)
 
 
@@ -974,12 +974,12 @@ def test_verified_ceo_is_kept_in_partner_record(tmp_path):
     """거래처 기록: 국세청 확인된 현행 대표자는 확인 안 된 값(조회 결과)으로 덮어쓰지 않는다."""
     from contractgen import partners
     lib = Library(tmp_path / "lib")
-    partners.remember(lib, "123-45-67890", verified=True, company="그린", ceo="김현행")
-    partners.remember(lib, "123-45-67890", company="그린", ceo="홍예전", address="전주")
-    rec = partners.get(lib, "1234567890")
-    assert rec["ceo"] == "김현행" and partners.current_ceo(lib, "1234567890") == "김현행" and rec["address"] == "전주"
-    partners.remember(lib, "123-45-67890", verified=True, company="그린", ceo="이새대표")     # 확인으로는 바뀐다
-    assert partners.current_ceo(lib, "1234567890") == "이새대표"
+    partners.remember(lib, "123-45-67891", verified=True, company="그린", ceo="김현행")
+    partners.remember(lib, "123-45-67891", company="그린", ceo="홍예전", address="전주")
+    rec = partners.get(lib, "1234567891")
+    assert rec["ceo"] == "김현행" and partners.current_ceo(lib, "1234567891") == "김현행" and rec["address"] == "전주"
+    partners.remember(lib, "123-45-67891", verified=True, company="그린", ceo="이새대표")     # 확인으로는 바뀐다
+    assert partners.current_ceo(lib, "1234567891") == "이새대표"
 
 
 def test_gui_and_batch_use_verified_current_ceo(tmp_path, monkeypatch):
@@ -993,18 +993,18 @@ def test_gui_and_batch_use_verified_current_ceo(tmp_path, monkeypatch):
     from contractgen.lookup import Business
     app = QApplication.instance() or QApplication([])
     lib = Library(tmp_path / "lib")
-    verified = Business(bizno="123-45-67890", name="그린", ceo="김현행", address="전주", source="fsc", ceo_verified=True,
+    verified = Business(bizno="123-45-67891", name="그린", ceo="김현행", address="전주", source="fsc", ceo_verified=True,
                         start_date="2015. 3. 1.", notes=["조회된 대표자 '홍예전'는 예전 정보로 보여요 — …"])
     d = cg.ContractDialog(lib)
     monkeypatch.setattr(d, "_run", lambda fn, done, btn, fail=None: done(fn()))
     monkeypatch.setattr(cg, "lookup_business", lambda no, key, hint="", **kw: verified)
     monkeypatch.setattr(cg, "get_secret", lambda lib_, name: "K")
-    d.bizno.setText("123-45-67890")
+    d.bizno.setText("123-45-67891")
     d._lookup_business()
-    assert (d.ceo.text(), d.start_date.text()) == ("김현행", "2015. 3. 1.") and partners.current_ceo(lib, "1234567890") == "김현행"
+    assert (d.ceo.text(), d.start_date.text()) == ("김현행", "2015. 3. 1.") and partners.current_ceo(lib, "1234567891") == "김현행"
     d.close()
 
-    it = BatchItem("A", data=ContractInput(bizno="123-45-67890", ceo="홍예전"))     # 엑셀의 예전 대표자
+    it = BatchItem("A", data=ContractInput(bizno="123-45-67891", ceo="홍예전"))     # 엑셀의 예전 대표자
     enrich(it, data_key="K", business_lookup=lambda no, key, hint="", **kw: verified)
     assert it.data.ceo == "김현행" and it.start_date == "2015. 3. 1." and any("현행 대표자" in n for n in it.notes)
 
@@ -1135,11 +1135,11 @@ def test_reset_all(tmp_path, monkeypatch):
     from contractgen import partners
     app = QApplication.instance() or QApplication([])
     lib = Library(tmp_path / "lib")
-    partners.remember(lib, "123-45-67890", company="그린", ceo="홍길동")
+    partners.remember(lib, "123-45-67891", company="그린", ceo="홍길동")
     d = cg.ContractDialog(lib)
     d.tpl_list.selectRow(2)
     chosen = d._selected_template()["path"]
-    d.bizno.setText("123-45-67890"); d.company.setText("그린"); d.ceo.setText("홍길동"); d.address.setText("전주")
+    d.bizno.setText("123-45-67891"); d.company.setText("그린"); d.ceo.setText("홍길동"); d.address.setText("전주")
     d.start_date.setText("2019. 3. 5.")
     d._add_row(d.patents, ["10-2020-0123456", "", "발명", "대한민국"])
     d._add_row(d.products, ["제품A", "10", "개", "1000", "10", "3", "100", ""])
@@ -1152,7 +1152,7 @@ def test_reset_all(tmp_path, monkeypatch):
     assert d.patents.rowCount() == 0 and d.products.rowCount() == 1 and d._input().products == []
     assert d.years.value() == 3 and not d.use_date.isChecked() and d.special.toPlainText() == ""
     assert d.start.date().toPython() == dt.date.today()
-    assert d._selected_template()["path"] == chosen and partners.get(lib, "1234567890")["company"] == "그린"
+    assert d._selected_template()["path"] == chosen and partners.get(lib, "1234567891")["company"] == "그린"
     d.close()
 
 
@@ -1221,11 +1221,11 @@ def test_settings_survive_broken_file(tmp_path):
     """깨진 설정·거래처 파일은 .broken 으로 남기고, 저장은 임시 파일을 거쳐 한 번에 바꾼다."""
     from contractgen import partners
     lib = Library(tmp_path)
-    (tmp_path / "partners.json").write_text('{"1234567890": {"company": "예시"', encoding="utf-8")
+    (tmp_path / "partners.json").write_text('{"1234567891": {"company": "예시"', encoding="utf-8")
     assert partners.load(lib) == {}
-    assert (tmp_path / "partners.json.broken").read_text(encoding="utf-8").startswith('{"1234567890"')
-    assert partners.remember(lib, "123-45-67890", company="예시", ceo="홍길동")
-    assert partners.get(lib, "1234567890")["ceo"] == "홍길동"
+    assert (tmp_path / "partners.json.broken").read_text(encoding="utf-8").startswith('{"1234567891"')
+    assert partners.remember(lib, "123-45-67891", company="예시", ceo="홍길동")
+    assert partners.get(lib, "1234567891")["ceo"] == "홍길동"
     lib.set_config(save_dir="x")
     assert lib.config()["save_dir"] == "x" and not list(tmp_path.glob("*.tmp"))
 

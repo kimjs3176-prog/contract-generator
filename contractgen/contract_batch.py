@@ -35,7 +35,7 @@ GUIDE = [
     ["· 상호·대표자·주소가 비어 있으면 이 PC의 거래처 기록(전에 계약서를 만든 사업자)으로 채웁니다. 개인사업자도 됩니다."],
     ["· 개업일자(사업자등록증의 개업연월일, 선택)를 적으면 인증키가 있을 때 사업자번호·대표자·개업일자가 국세청 자료와 맞는지 확인합니다."],
 ]
-EXAMPLE = ["2026-001", "", "주식회사 예시바이오", "홍길동", "대표이사", "123-45-67890", "○○도 ○○시 ○○로 123",
+EXAMPLE = ["2026-001", "", "주식회사 예시바이오", "홍길동", "대표이사", "123-45-67891", "○○도 ○○시 ○○로 123",
            "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", "", ""]
 
 
@@ -190,19 +190,45 @@ def verify_business(item: BatchItem, data_key: str, validate=None) -> None:
         item.notes.append("국세청 진위확인: " + v.message)
 
 
+def _patent_diff(p, found) -> list[str]:
+    """엑셀에 적은 등록번호·발명의 명칭이 KIPRIS 와 다르면 알려 줄 글 (띄어쓰기·문장부호 차이는 같은 것으로)."""
+    from .lookup import digits, format_registration
+    no, out = p.application_number or p.register_number, []
+    reg = lambda s: digits(format_registration(s)) if s else ""       # noqa: E731
+    if p.application_number and p.register_number and reg(p.register_number) != reg(found.register_number):
+        out.append(f"{no}: 적은 등록번호 {p.register_number}이(가) KIPRIS 와 달라요 "
+                   f"(KIPRIS: {found.register_number or '등록번호 없음'})")
+    flat = lambda s: re.sub(r"[\W_]", "", s or "").lower()             # noqa: E731
+    if p.title and found.title and flat(p.title) != flat(found.title):
+        out.append(f"{no}: 적은 발명의 명칭이 KIPRIS 와 달라요 (KIPRIS: {found.title})")
+    return out
+
+
+def _cached(fn):
+    """같은 특허를 여러 계약에 적었을 때 한 번만 조회한다 (실패는 기억하지 않고 다시 해 본다)."""
+    memo = {}
+
+    def look(no, key, kind=None):
+        k = (re.sub(r"[^0-9]", "", no), kind)
+        if k not in memo:
+            memo[k] = fn(no, key, kind=kind)
+        return memo[k]
+    return look
+
+
 def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None) -> None:
-    """비어 있는 특허·사업자 정보를 조회로 채운다 (키가 있을 때만). 조회 실패는 확인할 점으로 남긴다."""
+    """비어 있는 특허·사업자 정보를 조회로 채운다 (키가 있을 때만). 조회 실패는 확인할 점으로 남긴다.
+    특허는 다 적은 줄도 조회해 권리 상태를 확인하고, 적은 등록번호·명칭이 KIPRIS 와 다르면 알려 준다 (적은 값은 그대로 쓴다)."""
     from .lookup import LookupError, format_application, format_bizno, lookup_business, lookup_patent
     patent_lookup = patent_lookup or lookup_patent
     business_lookup = business_lookup or lookup_business
     d = item.data
     if kipris_key:
         for p in d.patents:
-            if p.title and p.application_number and p.register_number and p.holder:   # 다 채운 줄은 조회하지 않는다
-                continue
             try:
                 found = patent_lookup(p.application_number or p.register_number, kipris_key,
                                       kind="출원" if p.application_number else "등록")
+                item.notes += _patent_diff(p, found)
                 p.application_number = p.application_number or found.application_number
                 p.register_number = p.register_number or found.register_number
                 p.title = p.title or found.title
@@ -384,6 +410,9 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     if partners_lib is not None:
         fill_from_partners(items, partners_lib)
     check_statuses(items, data_key, status_post)          # 휴·폐업 확인 (한 번에)
+    if patent_lookup is None:
+        from .lookup import lookup_patent as patent_lookup
+    patent_lookup = _cached(patent_lookup)
     stack = contextlib.ExitStack()
     maker = None
     with stack:

@@ -9,7 +9,7 @@ from contractgen.xlsx import read_sheets
 
 def _item(key, product):
     return BatchItem(key, data=ContractInput(
-        company="시험 업체", ceo="시험 대표", address="시험 주소", bizno="123-45-67890",
+        company="시험 업체", ceo="시험 대표", address="시험 주소", bizno="123-45-67891",
         patents=[PatentRow("10-2020-0123456", "10-1234567", "발명")],
         start=date(2026, 12, 8), products=[Product(product, 1000, "개", 10000, 30, 3)],
     ))
