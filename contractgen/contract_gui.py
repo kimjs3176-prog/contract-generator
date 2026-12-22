@@ -1985,7 +1985,11 @@ class ContractDialog(QDialog):
         self._draft_timer.start(3000)
         QApplication.instance().aboutToQuit.connect(self.save_draft)
         if left:
-            QTimer.singleShot(800, lambda: self._offer_draft(*left))
+            self._offer_draft_later(800, *left)
+
+    def _offer_draft_later(self, ms: int, file: Path, state: dict):
+        # 그 사이에 창을 닫았으면 묻지 않는다 (다음에 켤 때 다시 묻는다)
+        QTimer.singleShot(ms, self, lambda: self._offer_draft(file, state) if self.isVisible() else None)
 
     def save_draft(self):
         """바뀌었으면 적는다. 비었거나, 이미 만들었거나, 불러온 그대로면 지운다."""
@@ -2008,7 +2012,7 @@ class ContractDialog(QDialog):
     def _offer_draft(self, file: Path, state: dict):
         from . import draft, ledger
         if QApplication.activeModalWidget() is not None:       # 업데이트 안내 등이 떠 있으면 닫힌 뒤에
-            QTimer.singleShot(500, lambda: self._offer_draft(file, state))
+            self._offer_draft_later(500, file, state)
             return
         data = ledger.to_input(state)
         what = data.company or (data.patents[0].title if data.patents else "") or "상호 없음"

@@ -135,3 +135,21 @@ def test_typo_warning_shows_at_ten_digits(gui):
     for text, bad in (("123-45-678", False), ("123-45-67890", True), ("123-45-67891", False)):
         d.bizno.setText(text)
         assert d.biz_bad.isHidden() != bad
+
+
+def test_no_question_after_window_closed(gui, monkeypatch):
+    """이어서 할지 묻기 전에 창을 닫으면 묻지 않는다 (보이지 않는 창의 질문이 떠서 멈추지 않게)."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    cg, lib, new = gui
+    draft.save(lib, {"input": {"company": "가"}}, pid=999999)
+    asked = []
+    monkeypatch.setattr(cg.QMessageBox, "question", staticmethod(lambda *a, **k: asked.append(1)))
+    d = new()
+    d.show()
+    d.close()
+    end = time.time() + 1.2
+    while time.time() < end:
+        QApplication.instance().processEvents()
+        time.sleep(0.01)
+    assert asked == [] and draft.leftover(lib)                            # 다음에 켤 때 다시 묻는다
