@@ -460,6 +460,7 @@ class PatentSearchTab(QWidget):
         super().__init__(win)
         self.win = win
         self.results = []                   # lookup.Patent
+        self._busy = False
         self._query = None                  # (검색어, 분야, 쪽) — 더 보기
         self.total = 0
         self.workers = []
@@ -561,6 +562,8 @@ class PatentSearchTab(QWidget):
 
     def search(self):
         from .lookup import LookupError, lookup_patent, search_patents
+        if self._busy:                      # 찾는 중에 또 누르면 두 결과가 뒤섞인다
+            return
         key, text = self._key(), self.query.text().strip()
         if not key:
             QMessageBox.information(self, "특허 검색", "KIPRIS Plus 인증키가 있어야 검색할 수 있어요.\n위의 [인증키 설정…]에서 키를 넣으세요.")
@@ -604,19 +607,23 @@ class PatentSearchTab(QWidget):
         self._start(work, replace=False)
 
     def _start(self, work, replace: bool):
-        self.go.setEnabled(False)
-        self.more.setEnabled(False)
+        self._busy = True
+        for x in (self.go, self.more, self.live):
+            x.setEnabled(False)
         w = Worker(work)
         self.workers.append(w)
 
+        def idle():
+            self._busy = False
+            for x in (self.go, self.more, self.live):
+                x.setEnabled(True)
+
         def done(res):
-            self.go.setEnabled(True)
-            self.more.setEnabled(True)
+            idle()
             self._done(res, replace)
 
         def fail(msg):
-            self.go.setEnabled(True)
-            self.more.setEnabled(True)
+            idle()
             self.status.setText("")
             QMessageBox.warning(self, "검색하지 못했어요", msg)
         w.done.connect(done)

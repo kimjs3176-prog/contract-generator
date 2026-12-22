@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -23,6 +24,7 @@ KIPRIS = "https://plus.kipris.or.kr/kipo-api/kipi/patUtiModInfoSearchSevice"
 NTS_STATUS = "https://api.odcloud.kr/api/nts-businessman/v1/status"
 CORP_OUTLINE = "https://apis.data.go.kr/1160100/service/GetCorpBasicInfoService_V2/getCorpOutline_V2"
 TIMEOUT = 15
+RETRY_WAIT = 0.8            # 일시 오류 뒤 다시 하기까지 (초)
 
 
 class LookupError(RuntimeError):     # noqa: A001 — 화면에 그대로 보여 줄 오류
@@ -71,15 +73,35 @@ def _get(url: str, params: dict) -> bytes:
 
 
 def _open(req) -> bytes:
+    """요청 한 번. 서버의 일시 오류(5xx)나 끊긴 연결은 잠깐 뒤 한 번만 더 해 본다 (오래 기다린 시간 초과는 다시 하지 않는다)."""
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.read()
+        return _read(req)
     except urllib.error.HTTPError as e:
+        if e.code < 500:
+            _raise(e)
+    except (urllib.error.URLError, OSError) as e:
+        if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+            _raise(e)
+    time.sleep(RETRY_WAIT)
+    try:
+        return _read(req)
+    except OSError as e:                               # URLError·HTTPError·TimeoutError 모두 OSError
+        _raise(e)
+
+
+def _read(req) -> bytes:
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        return r.read()
+
+
+def _raise(e):
+    if isinstance(e, urllib.error.HTTPError):
         if e.code in (401, 403):
             raise LookupError("인증키가 올바르지 않거나 이 서비스에 활용신청이 되어 있지 않습니다. [인증키 설정…]의 키를 확인하세요.") from e
+        if e.code == 429:
+            raise LookupError("조회를 너무 많이 했어요 (하루 사용량이나 속도 제한). 잠시 뒤나 내일 다시 하세요.") from e
         raise LookupError(f"조회 서버 오류 ({e.code}). 잠시 뒤 다시 시도하세요.") from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise LookupError("조회 서버에 연결하지 못했습니다. 인터넷·사내 방화벽을 확인하세요.") from e
+    raise LookupError("조회 서버에 연결하지 못했습니다. 인터넷·사내 방화벽을 확인하세요.") from e
 
 
 def _service_key(key: str) -> str:
@@ -115,7 +137,9 @@ def _xml_items(data: bytes) -> ET.Element:
     code = root.findtext(".//resultCode") or root.findtext(".//successYN")
     msg = root.findtext(".//resultMsg") or ""
     if code not in (None, "00", "Y", "0") and "NORMAL" not in msg.upper():
-        if "KEY" in msg.upper() or code in ("30", "31", "20", "22"):
+        if code == "22" or "LIMITED NUMBER" in msg.upper().replace("_", " "):
+            raise LookupError("KIPRIS 사용량을 다 썼어요. 사용량이 다시 채워진 뒤 조회하거나 KIPRIS Plus 에서 사용량을 확인하세요.")
+        if "KEY" in msg.upper() or code in ("30", "31", "20"):
             raise LookupError("KIPRIS 인증키가 올바르지 않거나 사용 기간이 지났습니다. [인증키 설정…]의 키를 확인하세요.")
         raise LookupError(f"KIPRIS 조회 오류: {msg or code}")
     return root
