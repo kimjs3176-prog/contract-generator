@@ -94,20 +94,52 @@ def _same_key(name: str, text: str) -> str:
     return re.sub(r"\s", "", text)
 
 
+HEAD_ROWS = 20                                            # 머리행을 찾아볼 줄 수
+TEXT_COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "출원번호", "등록번호", "발명의 명칭",
+                "실시제품명", "단위", "특약사항", "개업일자", "권리자"]
+_XL_ERROR = re.compile(r"#(N/A|REF!|VALUE!|NAME\?|DIV/0!|NULL!|NUM!|SPILL!|CALC!)")
+
+
+def _head_count(row: list[str]) -> int:
+    """줄에 들어 있는 머리글 수."""
+    cells = {re.sub(r"\s", "", x).split("(")[0] for x in row}
+    return len(cells & {re.sub(r"\s", "", c).split("(")[0] for c in COLUMNS})
+
+
+def _same_patent(p: PatentRow, app: str, reg: str, title: str) -> bool:
+    """이미 적은 특허인지 — 번호는 하이픈 차이를 무시하고, 번호가 둘 다 없으면 명칭으로 본다."""
+    from .lookup import digits, flat_title, format_registration
+    if app and p.application_number:
+        return digits(app) == digits(p.application_number)
+    if reg and p.register_number:
+        return digits(format_registration(reg)) == digits(format_registration(p.register_number))
+    return bool(title and flat_title(title) == flat_title(p.title)
+                and not (app or reg or p.application_number or p.register_number))
+
+
 def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
     """'계약' 시트 행들 → 계약 목록. 머리행은 이름으로 찾으므로 열 순서가 바뀌어도 된다."""
-    if not rows:
+    if not any(any(x.strip() for x in r) for r in rows):
         return []
-    head = [re.sub(r"\s", "", h) for h in rows[0]]
+    top = next((i for i, r in enumerate(rows[:HEAD_ROWS]) if _head_count(r) >= 2), None)    # 머리행 위에 제목 줄이 있어도 된다
+    if top is None:
+        raise ValueError("'계약번호·상호·출원번호' 같은 머리글이 있는 줄을 찾지 못했어요. "
+                         "[엑셀 양식 내려받기…]로 받은 양식에 적었는지, '계약' 시트가 맞는지 확인하세요.")
+    head = [re.sub(r"\s", "", h) for h in rows[top]]
 
     def col(name):
         key = re.sub(r"\s", "", name)
-        return next((i for i, h in enumerate(head) if h == key or h.startswith(key.split("(")[0])), None)
+        if key in head:                                   # '대표자'가 '대표자직함' 열을 집지 않게, 똑같은 이름이 먼저
+            return head.index(key)
+        return next((i for i, h in enumerate(head) if h.startswith(key.split("(")[0]) and h not in names), None)
+    names = {re.sub(r"\s", "", c) for c in COLUMNS}
     idx = {c: col(c) for c in COLUMNS}
     items: dict[str, BatchItem] = {}
     last_key = ""
     first: dict[str, dict[str, str]] = {}                 # 계약번호 → 처음 적은 값
-    for n, row in enumerate(rows[1:], start=2):
+    for n, row in enumerate(rows[top + 1:], start=top + 2):
+        broken = [c for c in TEXT_COLUMNS if idx[c] is not None and idx[c] < len(row) and _XL_ERROR.fullmatch(row[idx[c]].strip())]
+        row = ["" if any(i == idx[c] for c in broken) else x for i, x in enumerate(row)]
         g = lambda c: (row[idx[c]].strip() if idx[c] is not None and idx[c] < len(row) else "")
         if not any(x.strip() for x in row):
             continue
@@ -115,6 +147,8 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         last_key = key
         it = items.setdefault(key, BatchItem(key))
         it.rows.append(n)
+        if broken:
+            it.notes.append(f"{n}행: {'·'.join(broken)} 칸이 엑셀 오류(#N/A 등)라 빈 칸으로 봤어요. 엑셀의 수식을 확인하세요.")
         d = it.data
         mine = first.setdefault(key, {})
         fresh = {c for c in ONE_PER_CONTRACT if g(c) and c not in mine}      # 이 줄에서 처음 나온 칸
@@ -149,8 +183,14 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
                 it.notes.append(f"{n}행: 계약일 '{g('계약일')}'을 날짜로 읽지 못해 계약일을 비워 만들어요.")
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
         if app or reg or title:
-            if not any((p.application_number == app and app) or (p.register_number == reg and reg) for p in d.patents):
+            same = next((p for p in d.patents if _same_patent(p, app, reg, title)), None)
+            if same is None:
                 d.patents.append(PatentRow(app, reg, title, g("권리자")))
+            else:                                         # 같은 특허를 다시 적은 줄 — 앞줄에서 빈 칸만 채운다
+                same.application_number = same.application_number or app
+                same.register_number = same.register_number or reg
+                same.title = same.title or title
+                same.holder = same.holder or g("권리자")
         if g("실시제품명") or g("총판매예정수량"):
             d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int, bad, "총판매예정수량"),
                                       g("단위") or "개",
