@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFrame,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
                                QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -336,6 +336,10 @@ class LawsDialog(QDialog):
 
 
 # ---------------------------------------------------------------- 특허 검색
+LIVE_TEXT = "등록 특허만"
+LIVE_TIP = "KIPRIS 등록상태가 '등록'인 것만 찾아요 (소멸·거절·취하·출원 중 공개 특허는 빼요)"
+
+
 class PatentPickDialog(QDialog):
     """발명의 명칭으로 찾은 특허 가운데 계약서에 넣을 것을 고른다 → picked (lookup.Patent 목록)."""
     COLS = ["출원번호", "등록번호", "발명의 명칭", "상태", "출원인·권리자", "출원일"]
@@ -348,7 +352,13 @@ class PatentPickDialog(QDialog):
         self.resize(980, 480)
         lay = QVBoxLayout(self)
         self.info = label("", "sub", wrap=True)
-        lay.addWidget(self.info)
+        top = QHBoxLayout()
+        top.addWidget(self.info, 1)
+        self.live = QCheckBox(LIVE_TEXT)
+        self.live.setToolTip(LIVE_TIP)
+        self.live.toggled.connect(lambda: self._fetch(1))
+        top.addWidget(self.live, 0, Qt.AlignTop)
+        lay.addLayout(top)
         self.table = _ro_table(self.COLS)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         h = self.table.horizontalHeader()
@@ -397,19 +407,33 @@ class PatentPickDialog(QDialog):
                           "Ctrl·Shift 로 여러 줄을 골라 [고른 특허 넣기]를 누르세요.")
 
     def _more(self):
+        self._fetch(self.page + 1)
+
+    def _fetch(self, page: int):
+        """page 쪽을 더 가져온다. 1 이면 처음부터 다시 ('등록 특허만'을 바꿨을 때)."""
         from .lookup import search_patents
-        page = self.page + 1
+        live = self.live.isChecked()
         self.more.setEnabled(False)
-        w = Worker(lambda: search_patents(self.text, self.key, "발명의 명칭", page))
+        self.live.setEnabled(False)
+        w = Worker(lambda: search_patents(self.text, self.key, "발명의 명칭", page, live=live))
         self.workers.append(w)
 
         def done(res):
-            self.page = page
             self.more.setEnabled(True)
+            self.live.setEnabled(True)
+            self.page, self.total = page, res[1]
+            if page == 1:
+                self.results = []
+                self.table.setRowCount(0)
             self._append(res[0])
 
         def fail(msg):
             self.more.setEnabled(True)
+            self.live.setEnabled(True)
+            if page == 1:                      # 목록은 그대로 두니 표시도 되돌린다
+                self.live.blockSignals(True)
+                self.live.setChecked(not live)
+                self.live.blockSignals(False)
             QMessageBox.warning(self, "더 찾지 못했어요", msg)
         w.done.connect(done)
         w.failed.connect(fail)
@@ -465,6 +489,10 @@ class PatentSearchTab(QWidget):
         clear.clicked.connect(self.reset)
         row.addWidget(self.query, 1)
         row.addWidget(self.mode)
+        self.live = QCheckBox(LIVE_TEXT)
+        self.live.setToolTip(LIVE_TIP + ". 번호로 조회할 때는 쓰지 않아요")
+        self.live.toggled.connect(lambda: self._query and self.search())     # 낱말로 찾아 둔 결과가 있으면 바로 다시
+        row.addWidget(self.live)
         row.addWidget(self.go)
         row.addWidget(clear)
         cl.addLayout(row)
@@ -557,21 +585,23 @@ class PatentSearchTab(QWidget):
         else:
             field = "전체" if self.mode.currentIndex() in (0, 1) else self.mode.currentText()
 
+            live = self.live.isChecked()
+
             def work():
-                found, total = search_patents(text, key, field, 1)
-                return found, total, [], (text, field, 1)
+                found, total = search_patents(text, key, field, 1, live=live)
+                return found, total, [], (text, field, 1, live)
         self._start(work, replace=True)
 
     def _more(self):
         if not self._query:
             return
         from .lookup import search_patents
-        text, field, page = self._query
+        text, field, page, live = self._query
         key = self._key()
 
         def work():
-            found, total = search_patents(text, key, field, page + 1)
-            return found, total, [], (text, field, page + 1)
+            found, total = search_patents(text, key, field, page + 1, live=live)
+            return found, total, [], (text, field, page + 1, live)
         self.status.setText("더 찾는 중…")
         self._start(work, replace=False)
 

@@ -219,14 +219,13 @@ def verify_business(item: BatchItem, data_key: str, validate=None) -> None:
 
 def _patent_diff(p, found) -> list[str]:
     """엑셀에 적은 등록번호·발명의 명칭이 KIPRIS 와 다르면 알려 줄 글 (띄어쓰기·문장부호 차이는 같은 것으로)."""
-    from .lookup import digits, format_registration
+    from .lookup import digits, flat_title, format_registration
     no, out = p.application_number or p.register_number, []
     reg = lambda s: digits(format_registration(s)) if s else ""       # noqa: E731
     if p.application_number and p.register_number and reg(p.register_number) != reg(found.register_number):
         out.append(f"{no}: 적은 등록번호 {p.register_number}이(가) KIPRIS 와 달라요 "
                    f"(KIPRIS: {found.register_number or '등록번호 없음'})")
-    flat = lambda s: re.sub(r"[\W_]", "", s or "").lower()             # noqa: E731
-    if p.title and found.title and flat(p.title) != flat(found.title):
+    if p.title and found.title and flat_title(p.title) != flat_title(found.title):
         out.append(f"{no}: 적은 발명의 명칭이 KIPRIS 와 달라요 (KIPRIS: {found.title})")
     return out
 
@@ -243,7 +242,22 @@ def _cached(fn):
     return look
 
 
-def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None) -> None:
+def _number_from_title(item, p, key, title_search) -> None:
+    """번호 없이 명칭만 적은 특허: 명칭이 똑같은 특허가 하나뿐이면 번호를 채운다. 여럿이면 고르지 않고 후보를 알린다."""
+    from .lookup import patents_titled
+    same = patents_titled(p.title, key, title_search)
+    if len(same) == 1:
+        p.application_number = same[0].application_number
+        item.notes.append(f"'{p.title}': 명칭이 똑같은 특허를 찾아 출원번호 {p.application_number}을(를) 넣었어요. 맞는지 확인하세요.")
+    elif same:
+        item.notes.append(f"'{p.title}': 명칭이 똑같은 특허가 {len(same)}건이라 고르지 못했어요 — 출원번호를 적으세요: "
+                          + ", ".join(f"{s.application_number}({s.status or '상태 모름'})" for s in same[:5]))
+    else:
+        item.notes.append(f"'{p.title}': 명칭이 똑같은 특허를 찾지 못했어요. 출원번호를 적으세요.")
+
+
+def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_lookup=None, business_lookup=None,
+           title_search=None) -> None:
     """비어 있는 특허·사업자 정보를 조회로 채운다 (키가 있을 때만). 조회 실패는 확인할 점으로 남긴다.
     특허는 다 적은 줄도 조회해 권리 상태를 확인하고, 적은 등록번호·명칭이 KIPRIS 와 다르면 알려 준다 (적은 값은 그대로 쓴다)."""
     from .lookup import LookupError, format_application, format_bizno, lookup_business, lookup_patent
@@ -253,6 +267,10 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
     if kipris_key:
         for p in d.patents:
             try:
+                if p.title and not p.application_number and not p.register_number:
+                    _number_from_title(item, p, kipris_key, title_search)
+                if not p.application_number and not p.register_number:
+                    continue
                 found = patent_lookup(p.application_number or p.register_number, kipris_key,
                                       kind="출원" if p.application_number else "등록")
                 item.notes += _patent_diff(p, found)
@@ -265,7 +283,7 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 if found.status and found.status != "등록" and p.register_number == "" and found.status not in DEAD_STATUS:
                     item.notes.append(f"{found.application_number}: 등록상태 '{found.status}'")
             except LookupError as e:
-                item.notes.append(f"특허 조회 실패({p.application_number or p.register_number}): {e}")
+                item.notes.append(f"특허 조회 실패({p.application_number or p.register_number or p.title}): {e}")
     for p in d.patents:
         if re.fullmatch(r"\d{13}", p.application_number or ""):
             p.application_number = format_application(p.application_number)

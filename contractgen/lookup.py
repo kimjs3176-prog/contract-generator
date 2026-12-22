@@ -145,8 +145,9 @@ SEARCH_FIELDS = {"전체": "word", "발명의 명칭": "inventionTitle", "출원
 
 
 def search_patents(query: str, key: str, field_name: str = "전체", page: int = 1, rows: int = 30,
-                   opener=None) -> tuple[list[Patent], int]:
-    """낱말로 특허·실용신안을 찾는다 → (결과, 전체 건수). field_name: '전체'(자유 검색)·'발명의 명칭'·'출원인'."""
+                   opener=None, live: bool = False) -> tuple[list[Patent], int]:
+    """낱말로 특허·실용신안을 찾는다 → (결과, 전체 건수). field_name: '전체'(자유 검색)·'발명의 명칭'·'출원인'.
+    live: 등록상태가 '등록'인 것만 (소멸·거절·공개 등은 빼고)."""
     if not key:
         raise LookupError("KIPRIS Plus 인증키가 없습니다. [인증키 설정…]에서 키를 넣으세요.")
     query = (query or "").strip()
@@ -154,7 +155,8 @@ def search_patents(query: str, key: str, field_name: str = "전체", page: int =
         raise LookupError("검색어를 넣으세요.")
     root = _xml_items((opener or _get)(f"{KIPRIS}/getAdvancedSearch",
                                        {SEARCH_FIELDS.get(field_name, "word"): query, "ServiceKey": key,
-                                        "patent": "true", "utility": "true", "numOfRows": str(rows), "pageNo": str(page)}))
+                                        "patent": "true", "utility": "true", "numOfRows": str(rows), "pageNo": str(page),
+                                        **({"lastvalue": "R"} if live else {})}))
     out = []
     for it in root.iter("item"):
         app = digits(it.findtext("applicationNumber") or "")
@@ -170,6 +172,28 @@ def search_patents(query: str, key: str, field_name: str = "전체", page: int =
                           abstract=(it.findtext("astrtCont") or "").strip()))
     total = digits(root.findtext(".//totalCount") or "")
     return out, int(total) if total else len(out)
+
+
+TITLE_ROWS = 100
+
+
+def flat_title(text: str) -> str:
+    """명칭이 같은지 볼 때 쓰는 꼴 — 띄어쓰기·문장부호·대소문자 차이는 같은 것으로."""
+    return re.sub(r"[\W_]", "", text or "").lower()
+
+
+def patents_titled(title: str, key: str, search=None) -> list[Patent]:
+    """발명의 명칭이 똑같은 특허들. KIPRIS 는 긴 명칭을 통째로 넣으면 '및'·'위한' 같은 말 때문에 못 찾는 일이 많아,
+    못 찾으면 긴 낱말부터 하나씩, 그다음 두 개씩 넣어 찾은 것 가운데 명칭이 같은 것을 고른다."""
+    search = search or search_patents
+    words = sorted(dict.fromkeys(re.findall(r"\w{2,}", title)), key=len, reverse=True)[:4]
+    pairs = [f"{a} {b}" for i, a in enumerate(words) for b in words[i + 1:]]
+    for query in dict.fromkeys([title.strip(), *words, *pairs]):
+        found, total = search(query, key, "발명의 명칭", 1, TITLE_ROWS)
+        same = [p for p in found if flat_title(p.title) == flat_title(title)]
+        if same and total <= TITLE_ROWS:               # 다 받지 못했으면 같은 명칭이 더 있을 수 있다 → 더 좁혀서
+            return same
+    return []
 
 
 def lookup_patent(number: str, key: str, opener=None, kind: str | None = None) -> Patent:

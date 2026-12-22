@@ -467,7 +467,13 @@ class ContractDialog(QDialog):
         self.patents.horizontalHeaderItem(3).setToolTip("특허권자·출원인 (조회하면 채워져요). 서식 자동 선택에 써요 — "
                                                          "예) 대한민국(농림축산검역본부장) → 검역본부 서식")
         l2.addWidget(self.patents, 1)            # 창을 키우면 표가 함께 늘어난다
-        self._head_buttons(l2, self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", "", ""])))
+        prow2 = self._row_buttons(self.patents, lambda: self._add_row(self.patents, ["", "", "", "", ""]))
+        self.pat_check = QPushButton("상태 확인")
+        self.pat_check.setToolTip("표에 있는 특허를 KIPRIS 로 다시 조회해 소멸·거절된 것과 등록번호·명칭이 다른 것을 알려 줘요. "
+                                  "빈 칸은 채우고, 적은 값은 그대로 둬요")
+        self.pat_check.clicked.connect(self._recheck_patents)
+        prow2.insertWidget(0, self.pat_check)
+        self._head_buttons(l2, prow2)
         self.pat_status = label("", "faint", wrap=True)
         l2.addWidget(self.pat_status)
         left.addWidget(c2, 1)
@@ -677,6 +683,7 @@ class ContractDialog(QDialog):
         self.biz_status.setText("" if has_biz else
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
                                 "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
+        self.pat_check.setVisible(has_pat)
         self.pat_btn.setText("조회해서 추가" if has_pat else "추가")
         self.pat_no.setPlaceholderText("출원번호·등록번호 또는 발명의 명칭" if has_pat else "출원번호 또는 등록번호")
         self.pat_no.setToolTip("예) 출원번호 10-2020-0123456, 등록번호 10-2345678. 여러 건은 쉼표·띄어쓰기로 나눠 한꺼번에 넣고 "
@@ -2202,6 +2209,59 @@ class ContractDialog(QDialog):
         from .lookup import digits
         return {digits(self._cell(self.patents, r, c)) for r in range(self.patents.rowCount()) for c in (0, 1)} - {""}
 
+    def _recheck_patents(self):
+        """표에 있는 특허(직접 적었거나 예전 계약에서 불러온 것 포함)의 지금 상태를 조회한다."""
+        from .contract_batch import _patent_diff
+        key = get_secret(self.lib, "kipris")
+        nos = [(self._cell(self.patents, r, 0), self._cell(self.patents, r, 1)) for r in range(self.patents.rowCount())]
+        nos = list(dict.fromkeys(n for n in nos if any(n)))
+        if not nos:
+            self.pat_status.setText("확인할 특허가 없어요. 번호를 먼저 넣으세요.")
+            return
+        self.pat_status.setText(f"상태 확인 중… ({len(nos)}건)")
+
+        def work():
+            out = {}
+            for app, reg in nos:
+                try:
+                    out[app, reg] = lookup_patent(app or reg, key or "", kind="출원" if app else "등록")
+                except LookupError as e:
+                    out[app, reg] = str(e)
+            return out
+
+        def done(results):
+            notes, good = [], 0
+            for r in range(self.patents.rowCount()):           # 조회하는 사이에 줄을 고치거나 지웠을 수 있어 번호로 맞춘다
+                app, reg = self._cell(self.patents, r, 0), self._cell(self.patents, r, 1)
+                p = results.get((app, reg))
+                if p is None:
+                    continue
+                if isinstance(p, str):
+                    notes.append(f"{app or reg}: {p}")
+                    continue
+                diff = _patent_diff(PatentRow(app, reg, self._cell(self.patents, r, 2)), p)
+                for c, v in enumerate(self._patent_cells(p)):
+                    if v and not self._cell(self.patents, r, c):
+                        self.patents.setItem(r, c, QTableWidgetItem(v))
+                it = self.patents.item(r, 0)
+                if it.data(Qt.UserRole):                       # 예전 표시를 지우고 새로 붙인다
+                    it.setData(Qt.UserRole, ("", "", ""))
+                self._unmark_patent(r)
+                self._mark_patent(r, p.status)
+                if p.status in DEAD_STATUS:
+                    diff.insert(0, f"⚠ {app or reg}: 등록상태 '{p.status}' — {DEAD_STATUS[p.status]}")
+                notes += diff
+                good += not diff
+            if good:
+                notes.insert(0, f"✔ {good}건은 이상 없어요.")
+            self.pat_status.setText("\n".join(notes))
+            self._recalc()
+
+        def fail(msg):
+            self.pat_status.setText("")
+            QMessageBox.warning(self, "확인하지 못했어요", msg)
+        self._run(work, done, self.pat_check, fail)
+
     def _is_title(self, text: str) -> bool:
         """계약 특허 입력칸의 글이 발명의 명칭인지 — '발명의 명칭'을 골랐거나, 자동일 때 글자가 있고 번호다운 긴 숫자가 없으면."""
         import re
@@ -2213,7 +2273,7 @@ class ContractDialog(QDialog):
     def _search_title(self, text: str, key: str | None):
         """발명의 명칭으로 찾아 목록에서 고른 특허를 계약 특허 표에 넣는다. 키가 없으면 명칭만 적은 줄을 넣는다."""
         from .extras_gui import PatentPickDialog
-        from .lookup import search_patents
+        from .lookup import patents_titled, search_patents
         if not key:
             self._add_row(self.patents, ["", "", text, ""])
             self.pat_no.clear()
@@ -2243,7 +2303,13 @@ class ContractDialog(QDialog):
         def fail(msg):
             self.pat_status.setText("")
             QMessageBox.warning(self, "찾지 못했어요", msg)
-        self._run(lambda: search_patents(text, key, "발명의 명칭"), done, self.pat_btn, fail)
+        def work():
+            found, total = search_patents(text, key, "발명의 명칭")
+            if not found and len(text.split()) > 2:            # 긴 명칭을 통째로 넣으면 KIPRIS 가 못 찾는 일이 많다
+                found = patents_titled(text, key)
+                total = len(found)
+            return found, total
+        self._run(work, done, self.pat_btn, fail)
 
     def _lookup_patent(self):
         import re
