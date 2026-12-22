@@ -105,3 +105,18 @@ def test_same_patent_found_after_lookup_is_merged(tmp_path):
     assert len(it.data.patents) == 2
     enrich(it, "K", patent_lookup=lambda no, key, kind=None: Patent("10-2020-0123456", "10-1234567", "딸기", "등록"))
     assert len(it.data.patents) == 1
+
+
+@pytest.mark.parametrize("text, value", [("1 000", 1000), ("12 345 678원", 12345678), ("1E+5", 100000), ("1.5e3", 1500),
+                                         ("1000~2000", None), ("1,000개 ~ 2,000개", None), ("1억 5000", 100005000),
+                                         ("10,000원/500g", 10000), ("3만 5천원", 35000), ("100", 100)])
+def test_numbers_people_type(text, value):
+    from contractgen.contract import to_number
+    assert to_number(text, int) == value
+
+
+@pytest.mark.parametrize("text", ["2026. 1. 1.(목)", "2026-01-01 00:00:00", "2026-01-01T09:30", "2026.1.1 (목요일)", "46023"])
+def test_dates_people_type(text):
+    import datetime as dt
+    from contractgen.xlsx import date_value
+    assert date_value(text) == dt.date(2026, 1, 1)

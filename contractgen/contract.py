@@ -44,6 +44,11 @@ def to_number(text, kind=float):
     t = str(text if text is not None else "").replace(",", "").strip()
     if not t:
         return kind(0)
+    if re.fullmatch(r"-?\d+(?:\.\d+)?[eE][+-]?\d{1,2}", t):       # 엑셀이 큰 수를 적는 꼴 (1E+5)
+        t = f"{Decimal(t):f}"
+    t = re.sub(r"(?<![\d.])\d{1,3}(?: \d{3})+(?![\d.])", lambda k: k.group(0).replace(" ", ""), t)   # '1 000' = 1000
+    if re.search(r"\d[^\d\s]{0,3}\s*[~～∼–]\s*\d", t):            # '1000~2000' — 어느 값인지 사람이 정해야 한다
+        return None
     m = re.search(r"-?\d+(?:\.\d+)?", t)
     if not m:
         return None
