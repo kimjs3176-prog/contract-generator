@@ -9,9 +9,12 @@ import datetime as _dt
 import re
 from pathlib import Path
 
+from .contract import bizno_ok
 from .store import read_json, write_json
+from .xlsx import date_value
 
 FIELDS = ("company", "ceo", "ceo_title", "address", "start_date")
+HEAD = ["상호", "사업자등록번호", "대표자", "대표자 직함", "주소", "개업일자", "대표자 확인일", "마지막 저장일"]      # 엑셀 머리행
 
 
 def _digits(s: str) -> str:
@@ -46,6 +49,12 @@ def remember(lib, bizno: str, verified: bool = False, **values) -> bool:
     if not vals["company"]:
         return False
     data = load(lib)
+    _merge(data, d, vals, verified)
+    _save(lib, data)
+    return True
+
+
+def _merge(data: dict, d: str, vals: dict, verified: bool = False) -> None:
     rec = dict(data.get(d) or {})
     if verified and vals["ceo"]:
         rec["ceo_verified"] = vals["ceo"]
@@ -53,17 +62,110 @@ def remember(lib, bizno: str, verified: bool = False, **values) -> bool:
     elif rec.get("ceo_verified") and vals["ceo"] and vals["ceo"] != rec["ceo_verified"]:
         vals["ceo"] = rec["ceo_verified"]                    # 확인된 현행 대표자를 지킨다
     rec.update({k: v for k, v in vals.items() if v})
+    _stamp(rec, d)
+    data[d] = rec
+
+
+def _stamp(rec: dict, d: str) -> None:
     rec["bizno"] = f"{d[:3]}-{d[3:5]}-{d[5:]}"
     rec["updated"] = _dt.date.today().isoformat()
+
+
+def forget(lib, *biznos: str) -> int:
+    """기록을 지운다. 지운 수."""
+    data = load(lib)
+    n = sum(data.pop(_digits(b), None) is not None for b in biznos)
+    if n:
+        _save(lib, data)
+    return n
+
+
+# ---------------------------------------------------------------- 거래처 목록 화면
+def records(lib) -> list[dict]:
+    """목록에 보일 기록 (상호 순). 'bizno' 가 빠진 기록은 열쇠로 채운다."""
+    out = [dict(r, bizno=r.get("bizno") or k) for k, r in load(lib).items() if isinstance(r, dict)]
+    return sorted(out, key=lambda r: (r.get("company") or "", r["bizno"]))
+
+
+def edit(lib, old_bizno: str, bizno: str, **values) -> None:
+    """목록 화면에서 사람이 고친 값으로 바꾼다 (remember 와 달리 빈 값도 그대로 — 지운 칸은 지워진다). old_bizno 가 비면 새로.
+    국세청 확인은 사업자번호·대표자·개업일자가 그대로일 때만 남는다. 저장할 수 없으면 ValueError(사람이 읽을 까닭)."""
+    d, old = _digits(bizno), _digits(old_bizno)
+    vals = {k: (values.get(k) or "").strip() for k in FIELDS}
+    if not vals["company"]:
+        raise ValueError("상호를 넣으세요.")
+    if len(d) != 10:
+        raise ValueError("사업자등록번호는 숫자 10자리입니다 (예: 123-45-67890).")
+    if vals["start_date"]:
+        day = date_value(vals["start_date"])
+        if day is None:
+            raise ValueError("개업일자를 2019. 3. 5. 처럼 넣으세요 (모르면 비워 두세요).")
+        vals["start_date"] = f"{day.year}. {day.month}. {day.day}."
+    data = load(lib)
+    if d != old and d in data:
+        raise ValueError(f"같은 사업자등록번호의 거래처가 이미 있어요: {data[d].get('company') or '(상호 없음)'}")
+    rec = dict(data.get(old) or {})
+    if d != old or vals["ceo"] != (rec.get("ceo_verified") or "") or \
+            _digits_of_day(vals["start_date"]) != _digits_of_day(rec.get("start_date")):
+        rec.pop("ceo_verified", None)
+        rec.pop("verified", None)
+    rec.update(vals)
+    _stamp(rec, d)
+    data.pop(old, None)
     data[d] = rec
     _save(lib, data)
-    return True
 
 
-def forget(lib, bizno: str) -> None:
+def _digits_of_day(text) -> str:
+    day = date_value(text or "")
+    return day.isoformat() if day else (text or "").strip()
+
+
+def rows(recs: list[dict]) -> list[list]:
+    """엑셀로 내보낼 행 (머리행 포함). 그대로 다시 가져올 수 있다."""
+    return [list(HEAD)] + [[r.get(k) or "" for k in ("company", "bizno", "ceo", "ceo_title", "address", "start_date",
+                                                    "verified", "updated")] for r in recs]
+
+
+def import_rows(lib, table: list[list[str]]) -> tuple[int, int, list[str]]:
+    """엑셀 행들을 거래처 기록에 합친다 → (새로 넣은 수, 고친 수, 확인할 점).
+    빈 칸은 있던 값을 지우지 않고, 국세청으로 확인된 대표자는 그대로 둔다. '대표자 확인일'은 가져오지 않는다 (확인은 이 PC에서)."""
+    squash = lambda s: re.sub(r"\s", "", s or "")       # noqa: E731
+    names = {squash(h): k for h, k in zip(HEAD, ("company", "bizno", "ceo", "ceo_title", "address", "start_date"))}
+    at = next((i for i, r in enumerate(table) if {"상호", "사업자등록번호"} <= {squash(c) for c in r}), None)
+    if at is None:
+        raise ValueError("'상호'와 '사업자등록번호' 머리글이 있는 줄을 찾지 못했어요. [엑셀로 내보내기]로 만든 파일의 꼴로 적어 주세요.")
+    cols: dict[str, int] = {}
+    for i, c in enumerate(table[at]):
+        if squash(c) in names:
+            cols.setdefault(names[squash(c)], i)
     data = load(lib)
-    if data.pop(_digits(bizno), None) is not None:
+    before, new, changed, notes = set(data), set(), set(), []
+    for n, row in enumerate(table[at + 1:], start=at + 2):
+        v = {k: row[i].strip() if i < len(row) else "" for k, i in cols.items()}
+        v = {k: "" if x.startswith("#") else x for k, x in v.items()}          # 수식 오류(#N/A 등)는 빈 칸으로
+        if not any(v.values()):
+            continue
+        d = _digits(v["bizno"])
+        if len(d) != 10 or not v["company"]:
+            notes.append(f"{n}행: " + ("상호가 없어" if len(d) == 10 else f"사업자등록번호 '{v['bizno']}'가 10자리가 아니라") + " 건너뛰었어요")
+            continue
+        if not bizno_ok(d):
+            notes.append(f"{n}행: 사업자등록번호 {v['bizno']}의 검증번호가 맞지 않아요 (넣었으니 확인하세요)")
+        vals = {k: v.get(k, "") for k in FIELDS}
+        if vals["start_date"]:
+            day = date_value(vals["start_date"])
+            if day is None:
+                notes.append(f"{n}행: 개업일자 '{vals['start_date']}'을(를) 날짜로 읽지 못해 뺐어요")
+            vals["start_date"] = f"{day.year}. {day.month}. {day.day}." if day else ""
+        kept = (data.get(d) or {}).get("ceo_verified")
+        if kept and vals["ceo"] and vals["ceo"] != kept:
+            notes.append(f"{n}행: 대표자는 국세청으로 확인된 '{kept}'을(를) 그대로 뒀어요 (엑셀: '{vals['ceo']}')")
+        _merge(data, d, vals)
+        (changed if d in before else new).add(d)
+    if new or changed:
         _save(lib, data)
+    return len(new), len(changed), notes
 
 
 def by_company(lib) -> dict[str, dict]:

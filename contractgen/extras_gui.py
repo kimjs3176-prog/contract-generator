@@ -1,4 +1,4 @@
-"""곁들이 화면 — 만든 계약 목록, 만들기 전 미리보기, 특허 검색 탭, 법령 바로가기."""
+"""곁들이 화면 — 만든 계약 목록, 거래처 목록, 만들기 전 미리보기, 특허 검색 탭, 법령 바로가기."""
 from __future__ import annotations
 
 import datetime as _dt
@@ -11,11 +11,11 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QHBoxLayout, QHeaderView, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import laws, ledger
-from .contract import DEAD_STATUS, PatentRow, date_text
+from . import laws, ledger, partners
+from .contract import DEAD_STATUS, PatentRow, bizno_ok, date_text
 from .keystore import get_secret
 from .ui import GREEN, WARN, Worker, label
-from .xlsx import write_xlsx
+from .xlsx import read_sheets, write_xlsx
 
 ROW = 30
 
@@ -176,6 +176,223 @@ class LedgerDialog(QDialog):
                           {"만든 계약": [12, 10, 24, 15, 10, 28, 40, 12, 12, 10, 16, 28, 50]})
         if _save_bytes(self, path, data):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+
+# ---------------------------------------------------------------- 거래처 목록
+class PartnerEditDialog(QDialog):
+    """거래처 한 곳을 고치거나 새로 넣는다. 저장하면 닫힌다."""
+
+    def __init__(self, lib, rec: dict | None = None, parent=None):
+        super().__init__(parent)
+        self.lib = lib
+        rec = rec or {}
+        self.old = rec.get("bizno") or ""
+        self.setWindowTitle("거래처 고치기" if self.old else "거래처 추가")
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        self.edits: dict[str, QLineEdit | QComboBox] = {}
+        for key, name, hint in (("company", "상호 *", ""), ("bizno", "사업자등록번호 *", "000-00-00000"), ("ceo", "대표자", ""),
+                                ("ceo_title", "대표자 직함", ""), ("address", "주소", ""),
+                                ("start_date", "개업일자", "2019. 3. 5. (사업자등록증의 개업연월일)")):
+            lay.addWidget(label(name, "field"))
+            if key == "ceo_title":
+                ed = QComboBox()
+                ed.setEditable(True)
+                ed.addItems(["대표이사", "대표", "공동대표이사"])
+                ed.setCurrentText(rec.get(key) or ("" if self.old else "대표이사"))
+            else:
+                ed = QLineEdit(str((rec.get("ceo_verified") if key == "ceo" else "") or rec.get(key) or ""))
+                ed.setPlaceholderText(hint)
+                ed.setCursorPosition(0)
+            self.edits[key] = ed
+            lay.addWidget(ed)
+        if rec.get("ceo_verified"):
+            lay.addWidget(label("대표자가 국세청으로 확인된 거래처예요. 사업자등록번호·대표자·개업일자를 고치면 확인 표시가 없어져요.",
+                                "faint", wrap=True))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        save = QPushButton("저장")
+        save.setObjectName("primary")
+        save.setDefault(True)
+        save.clicked.connect(self._save)
+        cancel = QPushButton("취소")
+        cancel.setAutoDefault(False)
+        cancel.clicked.connect(self.reject)
+        row.addWidget(save)
+        row.addWidget(cancel)
+        lay.addLayout(row)
+
+    def _save(self):
+        v = {k: (e.currentText() if isinstance(e, QComboBox) else e.text()).strip() for k, e in self.edits.items()}
+        no = v.pop("bizno")
+        if len(re.sub(r"\D", "", no)) == 10 and no != self.old and not bizno_ok(no) and QMessageBox.question(
+                self, "사업자등록번호 확인", "사업자등록번호의 검증번호가 맞지 않아요 — 잘못 친 숫자가 있을 수 있어요.\n그래도 저장할까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            partners.edit(self.lib, self.old, no, **v)
+        except ValueError as e:
+            QMessageBox.warning(self, "입력을 확인해 주세요", str(e))
+            return
+        except OSError as e:
+            QMessageBox.warning(self, "저장하지 못했어요", f"거래처 기록을 저장하지 못했어요.\n\n({e.strerror or e})")
+            return
+        self.accept()
+
+
+class PartnersDialog(QDialog):
+    """거래처 목록 — 자동으로 쌓인 사업자 정보를 찾고, 고치고, 지우고, 엑셀로 주고받는다."""
+    COLS = ["상호", "사업자등록번호", "대표자", "직함", "주소", "개업일자", "대표자 확인", "마지막 저장"]
+
+    def __init__(self, lib, parent=None):
+        super().__init__(parent)
+        self.lib = lib
+        self.picked = None                              # 고른 기록 — 닫힌 뒤 '한 건 만들기'에 채운다
+        self.shown: list[dict] = []
+        self.setWindowTitle("거래처 목록")
+        self.resize(1080, 560)
+        lay = QVBoxLayout(self)
+        self.find = QLineEdit()
+        self.find.setPlaceholderText("상호·사업자등록번호·대표자·주소로 찾기")
+        self.find.setClearButtonEnabled(True)
+        self.find.textChanged.connect(lambda *_: self.refresh())
+        lay.addWidget(self.find)
+        self.table = _ro_table(self.COLS)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        h = self.table.horizontalHeader()
+        for i in (1, 2, 3, 5, 6, 7):
+            h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(0, 200)
+        h.setSectionResizeMode(4, QHeaderView.Stretch)
+        self.table.doubleClicked.connect(lambda *_: self._edit())
+        lay.addWidget(self.table, 1)
+        self.summary = label("", "faint", wrap=True)
+        lay.addWidget(self.summary)
+        row = QHBoxLayout()
+        self.buttons: dict[str, QPushButton] = {}
+        for text, fn, tip in (
+                ("계약서에 넣기", self._pick, "고른 거래처를 '한 건 만들기'의 실시권자 칸에 채워요"),
+                ("추가…", self._add, "거래처를 직접 넣어요"),
+                ("고치기…", self._edit, "고른 거래처를 고쳐요 (줄을 두 번 눌러도 돼요)"),
+                ("선택한 줄 지우기", self._remove, "여러 줄은 Ctrl·Shift 를 누른 채 골라요"),
+                (None, None, ""),
+                ("엑셀에서 가져오기…", self._import, "내보낸 엑셀(또는 같은 머리글의 표)을 이 목록에 합쳐요"),
+                ("엑셀로 내보내기…", self._export, "찾기로 좁혔으면 보이는 줄만 내보내요"),
+                ("닫기", self.accept, "")):
+            if text is None:
+                row.addStretch(1)
+                continue
+            b = QPushButton(text)
+            b.setAutoDefault(False)                      # 찾기 칸에서 Enter 를 쳐도 단추가 눌리지 않게
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, f=fn: f())
+            self.buttons[text] = b
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.table.itemSelectionChanged.connect(self._buttons)
+        self.refresh()
+
+    def refresh(self, select: str = ""):
+        recs = partners.records(self.lib)
+        word = self.find.text().strip().lower()
+        num = re.sub(r"[\s-]", "", word)
+        self.shown = [r for r in recs if not word
+                      or word in " ".join(str(r.get(k) or "") for k in ("company", "bizno", "ceo", "ceo_verified", "address")).lower()
+                      or (num.isdigit() and num in re.sub(r"\D", "", r["bizno"]))]
+        t = self.table
+        t.setRowCount(0)
+        for row, r in enumerate(self.shown):
+            t.insertRow(row)
+            seen = r.get("verified") or ""
+            for c, v in enumerate([r.get("company"), r["bizno"], r.get("ceo_verified") or r.get("ceo"), r.get("ceo_title"),
+                                   r.get("address"), r.get("start_date"), f"✔ {_iso_text(seen)}" if seen else "",
+                                   _iso_text(r.get("updated") or "")]):
+                cell = QTableWidgetItem(str(v or ""))
+                if c in (0, 4):
+                    cell.setToolTip(str(v or ""))
+                if c == 6 and seen:
+                    cell.setForeground(QBrush(QColor(GREEN)))
+                    cell.setToolTip("국세청 진위확인으로 확인한 현행 대표자예요")
+                t.setItem(row, c, cell)
+            if select and r["bizno"] == select:
+                t.selectRow(row)
+        self.summary.setText(
+            f"거래처 {len(recs)}곳" + (f" · 보이는 줄 {len(self.shown)}곳" if len(self.shown) != len(recs) else "")
+            + " — 계약서를 만들거나 사업자를 조회·진위확인하면 자동으로 쌓여요 (이 PC에만)." if recs else
+            "아직 거래처가 없어요. 계약서를 만들거나 사업자를 조회하면 자동으로 쌓이고, [추가…]로 직접 넣을 수도 있어요.")
+        self._buttons()
+
+    def _selected(self) -> list[dict]:
+        return [self.shown[r] for r in sorted({i.row() for i in self.table.selectedIndexes()}) if r < len(self.shown)]
+
+    def _buttons(self):
+        n = len(self._selected())
+        self.buttons["계약서에 넣기"].setEnabled(n == 1)
+        self.buttons["고치기…"].setEnabled(n == 1)
+        self.buttons["선택한 줄 지우기"].setEnabled(n > 0)
+        self.buttons["엑셀로 내보내기…"].setEnabled(bool(self.shown))
+
+    def _pick(self):
+        sel = self._selected()
+        if len(sel) == 1:
+            self.picked = sel[0]
+            self.accept()
+
+    def _add(self):
+        self._edit_dialog(None)
+
+    def _edit(self):
+        sel = self._selected()
+        if len(sel) == 1:
+            self._edit_dialog(sel[0])
+
+    def _edit_dialog(self, rec: dict | None):
+        dlg = PartnerEditDialog(self.lib, rec, self)
+        if dlg.exec() == QDialog.Accepted:
+            d = re.sub(r"\D", "", dlg.edits["bizno"].text())
+            self.refresh(select=f"{d[:3]}-{d[3:5]}-{d[5:]}")
+
+    def _remove(self):
+        sel = self._selected()
+        if not sel:
+            return
+        names = ", ".join(r.get("company") or r["bizno"] for r in sel[:3]) + (f" 외 {len(sel) - 3}곳" if len(sel) > 3 else "")
+        if QMessageBox.question(self, "거래처 지우기", f"{names}\n\n고른 {len(sel)}곳을 목록에서 지울까요? 되돌릴 수 없어요.\n"
+                                "(만든 계약서와 '만든 계약' 목록은 그대로예요)",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            partners.forget(self.lib, *(r["bizno"] for r in sel))
+        except OSError as e:
+            QMessageBox.warning(self, "지우지 못했어요", f"거래처 기록을 저장하지 못했어요.\n\n({e.strerror or e})")
+        self.refresh()
+
+    def _export(self):
+        if not self.shown:
+            return
+        base = Path(self.lib.config().get("save_dir") or Path.home()) / f"거래처목록_{_dt.date.today():%Y%m%d}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(self, "거래처 목록 저장", str(base), "엑셀 (*.xlsx)")
+        if path and _save_bytes(self, path, write_xlsx({"거래처": partners.rows(self.shown)},
+                                                       {"거래처": [26, 16, 12, 13, 50, 14, 14, 14]})):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def _import(self):
+        start = self.lib.config().get("save_dir") or str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "거래처 엑셀 고르기", start, "엑셀 (*.xlsx)")
+        if not path:
+            return
+        try:
+            sheets = read_sheets(Path(path).read_bytes())
+            table = next((r for name, r in sheets if name.strip() == "거래처"), sheets[0][1] if sheets else [])
+            new, changed, notes = partners.import_rows(self.lib, table)
+        except Exception as e:  # noqa: BLE001 — 깨진 파일·열린 파일 등
+            QMessageBox.warning(self, "가져오지 못했어요", str(e))
+            return
+        self.find.clear()
+        self.refresh()
+        more = f"\n· … 외 {len(notes) - 12}가지" if len(notes) > 12 else ""
+        QMessageBox.information(self, "거래처 가져오기", f"새로 {new}곳을 넣고, 있던 {changed}곳을 고쳤어요."
+                                + ("\n\n확인할 점\n· " + "\n· ".join(notes[:12]) + more if notes else ""))
 
 
 # ---------------------------------------------------------------- 특허 상세

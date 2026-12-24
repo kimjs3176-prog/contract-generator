@@ -266,10 +266,14 @@ class ContractDialog(QDialog):
         self.ledger_btn = QPushButton("만든 계약…")
         self.ledger_btn.setToolTip("만든 계약 목록 — 파일을 열거나, 내용을 다시 불러와 고쳐 만들어요")
         self.ledger_btn.clicked.connect(lambda: self._open_ledger())
+        self.partners_btn = QPushButton("거래처 목록…")
+        self.partners_btn.setToolTip("자동으로 쌓인 거래처(상호·대표자·주소 등)를 찾고 고치거나, 계약서에 넣고, 엑셀로 주고받아요")
+        self.partners_btn.clicked.connect(lambda: self._open_partners())
         laws_btn = QPushButton("법령 바로가기…")
         laws_btn.setToolTip("특허법·국가공무원 직무발명 규정 등 관련 법령의 현행 본문을 국가법령정보센터에서 열어요")
         laws_btn.clicked.connect(self._open_laws)
         head.addWidget(self.ledger_btn, 0, Qt.AlignTop)
+        head.addWidget(self.partners_btn, 0, Qt.AlignTop)
         head.addWidget(laws_btn, 0, Qt.AlignTop)
         head.addWidget(self.update_btn, 0, Qt.AlignTop)
         head.addWidget(keys, 0, Qt.AlignTop)
@@ -584,6 +588,20 @@ class ContractDialog(QDialog):
         dlg.exec()
         if dlg.picked:
             self.load_from_ledger(dlg.picked)
+
+    def _open_partners(self):
+        from .extras_gui import PartnersDialog
+        dlg = PartnersDialog(self.lib, self)
+        dlg.exec()
+        self._fill_partner_completer()                  # 고치거나 지운 것을 상호 자동완성에도
+        if dlg.picked:
+            self.use_partner(dlg.picked)
+
+    def use_partner(self, rec: dict) -> None:
+        """거래처 목록에서 고른 거래처를 '한 건 만들기'의 실시권자 칸에 채운다 (특허·제품 등은 그대로)."""
+        self._partner_values({k: v or "" for k, v in rec.items()})
+        self.tabs.setCurrentIndex(0)
+        self.biz_status.setText(f"거래처 목록에서 채웠어요 ({rec.get('updated') or ''} 기록) — 바뀐 것이 없는지 확인하세요.")
 
     def load_from_ledger(self, rec: dict) -> bool:
         """만든 계약 목록의 계약을 '한 건 만들기'에 불러온다."""
