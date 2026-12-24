@@ -14,10 +14,12 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 from . import laws, ledger, partners
 from .contract import DEAD_STATUS, PatentRow, bizno_ok, date_text
 from .keystore import get_secret
-from .ui import GREEN, WARN, Worker, label
+from .lookup import kipris_page
+from .ui import BLUE_DARK, GREEN, WARN, Worker, label
 from .xlsx import read_sheets, write_xlsx
 
 ROW = 30
+KIPRIS_TIP = "KIPRIS 누리집의 이 특허 화면(공보 원문)을 브라우저로 열어요. 아직 공개되지 않은 출원은 열리지 않아요"
 
 
 def _save_bytes(parent, path: str, data: bytes) -> bool:
@@ -413,6 +415,15 @@ def patent_detail_text(p) -> str:
     return text + "\n\n[요약]\n" + (p.abstract or "요약이 없어요 (번호로 조회한 특허는 요약을 받아오지 않아요).")
 
 
+def open_kipris(parent, patent) -> None:
+    """KIPRIS 누리집의 특허 상세 화면(공보 원문)을 브라우저로 연다."""
+    url = kipris_page(patent.application_number)
+    if not url:
+        QMessageBox.information(parent, "KIPRIS 원문", "출원번호가 없어 KIPRIS 원문을 열 수 없어요.")
+    elif not QDesktopServices.openUrl(QUrl(url)):
+        QMessageBox.warning(parent, "브라우저를 열지 못했어요", f"아래 주소를 브라우저에 넣어 주세요.\n\n{url}")
+
+
 class PatentDetailDialog(QDialog):
     """검색한 특허 한 건을 한 화면으로 — 복사하거나 계약서에 넣는다."""
 
@@ -430,6 +441,10 @@ class PatentDetailDialog(QDialog):
         copy = QPushButton("복사")
         copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
         row.addWidget(copy)
+        self.kipris_btn = QPushButton("KIPRIS 원문 보기")
+        self.kipris_btn.setToolTip(KIPRIS_TIP)
+        self.kipris_btn.clicked.connect(lambda: open_kipris(self, patent))
+        row.addWidget(self.kipris_btn)
         row.addStretch(1)
         add = QPushButton("계약서에 넣기")
         add.setObjectName("primary")
@@ -671,6 +686,7 @@ class PatentPickDialog(QDialog):
 class PatentSearchTab(QWidget):
     """계약서와 상관없이 특허만 찾아본다 — 번호(여러 건)나 낱말(발명의 명칭·출원인)로."""
     COLS = ["출원번호", "등록번호", "발명의 명칭", "상태", "출원인·권리자", "출원일", "존속기간 만료 예정"]
+    LINK = len(COLS)                       # 화면에만 있는 '상세보기' 칸 (복사·엑셀에는 넣지 않는다)
     MODES = ["자동 (번호면 번호 조회)", "전체", "발명의 명칭", "출원인"]
 
     def __init__(self, win):
@@ -712,15 +728,16 @@ class PatentSearchTab(QWidget):
         row.addWidget(self.go)
         row.addWidget(clear)
         cl.addLayout(row)
-        self.table = _ro_table(self.COLS)
+        self.table = _ro_table(self.COLS + ["KIPRIS 원문"])
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.verticalHeader().setDefaultSectionSize(34)
         h = self.table.horizontalHeader()
-        for i in (0, 1, 3, 5, 6):
+        for i in (0, 1, 3, 5, 6, self.LINK):
             h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         h.setSectionResizeMode(2, QHeaderView.Stretch)
         self.table.setColumnWidth(4, 200)
-        self.table.doubleClicked.connect(lambda ix: self._detail(ix.row()))
+        self.table.doubleClicked.connect(lambda ix: ix.column() != self.LINK and self._detail(ix.row()))
+        self.table.cellClicked.connect(self._cell_clicked)
         self.table.setToolTip("줄을 두 번 누르면 요약·출원인·날짜를 한 화면으로 봐요")
         self.empty = label("", "faint", wrap=True)
         self.empty.setAlignment(Qt.AlignCenter)
@@ -889,6 +906,14 @@ class PatentSearchTab(QWidget):
                     if exp < _dt.date.today():
                         cell.setForeground(QBrush(QColor(WARN)))
                 t.setItem(r, c, cell)
+            link = QTableWidgetItem("상세보기")
+            link.setTextAlignment(Qt.AlignCenter)
+            link.setForeground(QBrush(QColor(BLUE_DARK)))
+            font = link.font()
+            font.setUnderline(True)
+            link.setFont(font)
+            link.setToolTip(KIPRIS_TIP)
+            t.setItem(r, self.LINK, link)
         has = bool(self.results)
         t.setVisible(has)
         self.empty.setVisible(not has)
@@ -897,6 +922,10 @@ class PatentSearchTab(QWidget):
             "번호는 여러 건을 한꺼번에 넣을 수 있고, 찾은 특허는 고른 뒤 계약서에 바로 넣을 수 있어요." if self._key() else
             "KIPRIS Plus 인증키가 있어야 검색할 수 있어요. 위의 [인증키 설정…]에서 키를 넣으세요.")
         self.add_btn.setEnabled(has)
+
+    def _cell_clicked(self, row: int, col: int):
+        if col == self.LINK and 0 <= row < len(self.results):
+            open_kipris(self, self.results[row])
 
     def _detail(self, row: int):
         if not 0 <= row < len(self.results):

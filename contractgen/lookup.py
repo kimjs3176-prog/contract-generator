@@ -52,6 +52,13 @@ def format_registration(no: str) -> str:
     return f"{d[:2]}-{d[2:]}" if len(d) == 9 else (no or "").strip()
 
 
+def kipris_page(application_number: str) -> str:
+    """KIPRIS 누리집의 특허 상세(원문) 주소 — 특허 DOI(10.8080/출원번호)로 연다 (인증키 필요 없음). 출원번호 13자리가 아니면 빈 글.
+    아직 공개되지 않은 출원은 DOI 가 없어 열리지 않는다."""
+    d = digits(application_number)
+    return f"https://doi.org/10.8080/{d}" if len(d) == 13 else ""
+
+
 def kipris_register_number(no: str) -> str:
     """KIPRIS 등록번호 꼴(13자리): 10-2345678 → 1023456780000"""
     d = digits(no)

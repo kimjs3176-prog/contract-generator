@@ -350,3 +350,38 @@ def test_signature_lines_widened():
             assert {int(e.get("value")) for e in props[p.get("paraPrIDRef")].iter() if etree.QName(e).localname == "prev"} == {SIGN_GAP}
         body = next(p for p in paras if "제1조" in text(p))
         assert all(int(e.get("value")) < SIGN_LINE for e in props[body.get("paraPrIDRef")].iter("{*}lineSpacing"))
+
+
+def test_open_kipris_page(win, monkeypatch):
+    """검색 결과의 [상세보기]·상세 창의 단추는 KIPRIS 누리집의 그 특허를 연다."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    import contractgen.extras_gui as eg
+    from contractgen.lookup import Patent, kipris_page
+    assert kipris_page("10-2010-0006820") == "https://doi.org/10.8080/1020100006820" and kipris_page("10-1234567") == ""
+    opened, said, details = [], [], []
+    monkeypatch.setattr(eg.QDesktopServices, "openUrl", staticmethod(lambda u: opened.append(u.toString()) or True))
+    monkeypatch.setattr(eg.QMessageBox, "information", staticmethod(lambda *a, **k: said.append(a[2])))
+    monkeypatch.setattr(eg.PatentDetailDialog, "exec", lambda self: details.append(self))
+    tab = win.search_tab
+    p = Patent("10-2010-0006820", "10-1234567", "발명", "등록", ["대한민국"])
+    tab.results = [p, Patent("", "10-7654321", "번호 없음", "등록")]
+    tab._show()
+    win.tabs.setCurrentWidget(tab)
+    win.resize(1536, 800)
+    win.show()
+
+    def click(row, col, fn=QTest.mouseClick):
+        fn(tab.table.viewport(), Qt.LeftButton, Qt.NoModifier, tab.table.visualItemRect(tab.table.item(row, col)).center())
+    click(0, 2)
+    assert not opened
+    click(0, tab.LINK)
+    assert opened == ["https://doi.org/10.8080/1020100006820"]
+    click(1, tab.LINK)
+    assert len(opened) == 1 and said
+    tab.table.doubleClicked.emit(tab.table.model().index(0, tab.LINK))
+    assert not details
+    tab.table.doubleClicked.emit(tab.table.model().index(0, 2))
+    details[0].kipris_btn.click()
+    assert len(details) == 1 and len(opened) == 2
+    assert len(tab._rows([p])[0]) == len(tab._rows([p])[1]) == len(tab.COLS)      # 복사·엑셀에는 넣지 않는다
