@@ -55,20 +55,26 @@ def remember(lib, bizno: str, verified: bool = False, **values) -> bool:
 
 
 def _merge(data: dict, d: str, vals: dict, verified: bool = False) -> None:
-    rec = dict(data.get(d) or {})
-    if verified and vals["ceo"]:
+    rec = data.get(d) or {}
+    changes = {k: v for k, v in vals.items() if v}
+    if not verified and rec.get("ceo_verified") and "ceo" in changes:
+        changes["ceo"] = rec["ceo_verified"]  # 날짜가 바뀌어 확인이 풀려도 이번 입력에서 이름은 지킨다
+    data[d] = _updated_record(rec, d, changes, verified=verified)
+
+
+def _updated_record(previous: dict, d: str, vals: dict, *, number_changed: bool = False, verified: bool = False) -> dict:
+    """빈 칸과 대표자 보호를 처리한 뒤 실제 저장할 값으로 국세청 확인의 유효성을 판단한다."""
+    rec = {**previous, **vals}
+    if verified and vals.get("ceo"):
         rec["ceo_verified"] = vals["ceo"]
         rec["verified"] = _dt.date.today().isoformat()
-    elif rec.get("ceo_verified") and vals["ceo"] and vals["ceo"] != rec["ceo_verified"]:
-        vals["ceo"] = rec["ceo_verified"]                    # 확인된 현행 대표자를 지킨다
-    rec.update({k: v for k, v in vals.items() if v})
-    _stamp(rec, d)
-    data[d] = rec
-
-
-def _stamp(rec: dict, d: str) -> None:
+    elif (number_changed or not previous.get("ceo_verified") or rec.get("ceo") != previous["ceo_verified"]
+          or _digits_of_day(rec.get("start_date")) != _digits_of_day(previous.get("start_date"))):
+        rec.pop("ceo_verified", None)
+        rec.pop("verified", None)
     rec["bizno"] = f"{d[:3]}-{d[3:5]}-{d[5:]}"
     rec["updated"] = _dt.date.today().isoformat()
+    return rec
 
 
 def forget(lib, *biznos: str) -> int:
@@ -104,21 +110,16 @@ def edit(lib, old_bizno: str, bizno: str, **values) -> None:
     data = load(lib)
     if d != old and d in data:
         raise ValueError(f"같은 사업자등록번호의 거래처가 이미 있어요: {data[d].get('company') or '(상호 없음)'}")
-    rec = dict(data.get(old) or {})
-    if d != old or vals["ceo"] != (rec.get("ceo_verified") or "") or \
-            _digits_of_day(vals["start_date"]) != _digits_of_day(rec.get("start_date")):
-        rec.pop("ceo_verified", None)
-        rec.pop("verified", None)
-    rec.update(vals)
-    _stamp(rec, d)
+    rec = _updated_record(data.get(old) or {}, d, vals, number_changed=d != old)
     data.pop(old, None)
     data[d] = rec
     _save(lib, data)
 
 
 def _digits_of_day(text) -> str:
-    day = date_value(text or "")
-    return day.isoformat() if day else (text or "").strip()
+    text = str(text or "").strip()
+    day = date_value(text)
+    return day.isoformat() if day else text
 
 
 def rows(recs: list[dict]) -> list[list]:
@@ -140,7 +141,7 @@ def import_rows(lib, table: list[list[str]]) -> tuple[int, int, list[str]]:
         if squash(c) in names:
             cols.setdefault(names[squash(c)], i)
     data = load(lib)
-    before, new, changed, notes = set(data), set(), set(), []
+    before, new, changed, notes = data.copy(), set(), set(), []
     for n, row in enumerate(table[at + 1:], start=at + 2):
         v = {k: row[i].strip() if i < len(row) else "" for k, i in cols.items()}
         v = {k: "" if x.startswith("#") else x for k, x in v.items()}          # 수식 오류(#N/A 등)는 빈 칸으로
@@ -158,9 +159,11 @@ def import_rows(lib, table: list[list[str]]) -> tuple[int, int, list[str]]:
             if day is None:
                 notes.append(f"{n}행: 개업일자 '{vals['start_date']}'을(를) 날짜로 읽지 못해 뺐어요")
             vals["start_date"] = f"{day.year}. {day.month}. {day.day}." if day else ""
-        kept = (data.get(d) or {}).get("ceo_verified")
+        # 같은 번호가 여러 행이면 앞 행에서 개업일자가 바뀐 뒤에도 가져오기 전의 대표자를 지킨다.
+        kept = (before.get(d) or {}).get("ceo_verified")
         if kept and vals["ceo"] and vals["ceo"] != kept:
             notes.append(f"{n}행: 대표자는 국세청으로 확인된 '{kept}'을(를) 그대로 뒀어요 (엑셀: '{vals['ceo']}')")
+            vals["ceo"] = kept
         _merge(data, d, vals)
         (changed if d in before else new).add(d)
     if new or changed:
