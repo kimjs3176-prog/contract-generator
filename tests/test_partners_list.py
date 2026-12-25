@@ -101,6 +101,9 @@ def test_partners_dialog(lib, tmp_path, monkeypatch):
         win._open_partners()
         got = win._input()
         assert (got.company, got.ceo, got.ceo_title, got.bizno) == ("다른농장", "김철수", "대표", B) and win.tabs.currentIndex() == 0
+        win.ceo_title.setEditText("공동대표이사")                       # 직함이 빈 거래처에 앞 회사 직함이 남지 않는다
+        win.use_partner(partners.get(lib, "3333333336") | {"ceo_title": ""})
+        assert win._input().company == "새회사" and win._input().ceo_title == "대표이사"
         assert "새회사" in win._completer.model().stringList()
     finally:
         win.close()

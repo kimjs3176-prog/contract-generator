@@ -599,6 +599,8 @@ class ContractDialog(QDialog):
 
     def use_partner(self, rec: dict) -> None:
         """거래처 목록에서 고른 거래처를 '한 건 만들기'의 실시권자 칸에 채운다 (특허·제품 등은 그대로)."""
+        self.ceo_title.setCurrentIndex(0)               # 직함이 빈 기록이면 앞 회사의 직함이 남지 않게 처음 값으로
+        self.ceo_title.setEditText(self.ceo_title.itemText(0))
         self._partner_values({k: v or "" for k, v in rec.items()})
         self.tabs.setCurrentIndex(0)
         self.biz_status.setText(f"거래처 목록에서 채웠어요 ({rec.get('updated') or ''} 기록) — 바뀐 것이 없는지 확인하세요.")
