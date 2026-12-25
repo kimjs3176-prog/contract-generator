@@ -1,6 +1,9 @@
 """거래처 목록 화면: 찾기·추가·고치기·지우기·엑셀 주고받기."""
 from __future__ import annotations
 
+import datetime as dt
+import json
+
 import pytest
 
 from contractgen import partners
@@ -18,13 +21,21 @@ def lib(tmp_path):
     return lib
 
 
+def _assert_unverified(lib, bizno):
+    rec = partners.get(lib, bizno)
+    assert "ceo_verified" not in rec and "verified" not in rec
+    assert partners.current_ceo(lib, bizno) == ""
+    assert partners.rows([rec])[1][6] == ""
+
+
 def test_edit_record(lib):
     vals = dict(company="예시(주)", ceo="홍길동", ceo_title="대표이사", address="", start_date="2019-03-05")
     partners.edit(lib, A, A, **vals)                                   # 지운 칸은 지워지고, 확인은 남는다
     rec = partners.get(lib, A)
     assert rec["address"] == "" and rec["start_date"] == "2019. 3. 5." and rec["ceo_verified"] == "홍길동"
     partners.edit(lib, A, A, **dict(vals, ceo="이영희"))                 # 대표자를 고치면 확인 표시가 없어진다
-    assert partners.get(lib, A)["ceo"] == "이영희" and "verified" not in partners.get(lib, A)
+    assert partners.get(lib, A)["ceo"] == "이영희"
+    _assert_unverified(lib, A)
     for bad in (dict(bizno=B), dict(bizno="123"), dict(company=""), dict(start_date="작년")):
         with pytest.raises(ValueError):
             partners.edit(lib, A, **{"bizno": A, **vals, **bad})
@@ -37,17 +48,92 @@ def test_export_import(lib, tmp_path):
     [(_, table)] = read_sheets(write_xlsx({"거래처": partners.rows(partners.records(lib))}))
     other = Library(tmp_path / "other")
     assert partners.import_rows(other, table) == (2, 0, [])
-    assert partners.get(other, B)["address"] == "전북 익산" and "ceo_verified" not in partners.get(other, A)
+    assert partners.get(other, B)["address"] == "전북 익산"
+    _assert_unverified(other, A)
     new, changed, notes = partners.import_rows(lib, [
         ["거래처 모음"], [], ["사업자 등록번호", "상호", "대표자", "주소", "개업일자"],
         ["1234567891", "예시(주)", "옛대표", "", "43530"], ["12", "짧은번호"], ["3333333336", "새회사", "박", "#N/A", "언젠가"], ["", ""]])
     assert (new, changed) == (1, 1)
     rec = partners.get(lib, A)
     assert (rec["ceo"], rec["address"], rec["start_date"]) == ("홍길동", "서울", "2019. 3. 6.")
+    _assert_unverified(lib, A)
     assert "address" not in partners.get(lib, "3333333336")
     assert len(notes) == 3 and "4행" in notes[0] and "5행" in notes[1] and "언젠가" in notes[2]
     with pytest.raises(ValueError):
         partners.import_rows(lib, [["이름", "번호"], ["a", "b"]])
+
+
+@pytest.mark.parametrize("number, start", [("3333333336", "20190305"), (A, ""), (A, "20190306")])
+def test_edit_invalidates_verification(lib, number, start):
+    partners.edit(lib, A, number, company="예시", ceo="홍길동", start_date=start)
+    _assert_unverified(lib, number)
+
+
+@pytest.mark.parametrize("source", ["edit", "import", "remember"])
+def test_same_identity_keeps_original_verification(lib, source):
+    # 번호가 키에만 있는 예전 JSON에서도 추가 필드와 원래 확인일을 보존한다.
+    path = lib.home / "partners.json"
+    old = dict(ceo="홍길동", ceo_verified="홍길동", verified="2021-02-03", start_date="20190305", extra=7)
+    if source == "remember":
+        old["start_date"] = 20190305  # 숫자로 남은 날짜도 같은 날로 비교한다.
+    path.write_text(json.dumps({"1234567891": old}), encoding="utf-8")
+    vals = dict(company="변경상호", ceo="홍길동", address="전주", start_date="2019-03-05")
+    if source == "edit":
+        partners.edit(lib, A, "1234567891", **vals)
+    elif source == "import":
+        partners.import_rows(lib, [partners.HEAD, ["변경상호", A, "옛대표", "", "전주", "43529", "2099-01-01"]])
+    else:
+        partners.remember(lib, A, **dict(vals, ceo="옛대표"))
+    rec = partners.get(lib, A)
+    assert (rec["company"], rec["address"], rec["extra"]) == ("변경상호", "전주", 7)
+    assert (rec["ceo"], rec["ceo_verified"], rec["verified"]) == ("홍길동", "홍길동", "2021-02-03")
+
+
+def test_ignored_dates_keep_verification(lib):
+    before = partners.get(lib, A)
+    with pytest.raises(ValueError):
+        partners.edit(lib, A, A, company="예시", ceo="홍길동", start_date="20190230")
+    partners.remember(lib, A, company="예시", start_date=" ")
+    rows = [["예시", A, "", "", "", day] for day in ("", "#N/A", "20190230")]
+    _, _, notes = partners.import_rows(lib, [partners.HEAD, *rows])
+    assert len(notes) == 1 and "20190230" in notes[0]
+    rec = partners.get(lib, A)
+    for key in ("start_date", "ceo", "ceo_verified", "verified"):
+        assert rec[key] == before[key]
+
+
+@pytest.mark.parametrize("ceo", ["", "홍길동", "옛대표"])
+def test_autosave_changed_date(lib, ceo):
+    assert partners.remember(lib, A, company="예시", ceo=ceo, start_date="20190306")
+    rec = partners.get(lib, A)
+    assert (rec["ceo"], rec["start_date"], rec["address"]) == ("홍길동", "20190306", "서울")
+    _assert_unverified(lib, A)
+
+
+def test_reverification_requires_explicit_name(lib):
+    partners.remember(lib, A, company="예시", verified=True, ceo="새대표", start_date="20200101")
+    rec = partners.get(lib, A)
+    assert rec["ceo"] == partners.current_ceo(lib, A) == "새대표"
+    assert rec["verified"] == dt.date.today().isoformat() and rec["start_date"] == "20200101"
+    partners.remember(lib, A, company="예시", verified=True, ceo="", start_date="20200102")
+    assert partners.get(lib, A)["ceo"] == "새대표"
+    _assert_unverified(lib, A)
+
+
+def test_import_protects_name_across_duplicate_rows(lib):
+    result = partners.import_rows(lib, [partners.HEAD, ["예시", A, "", "", "", "43530"],
+                                       ["예시", A, "옛대표", "", "전주", "", "2099-01-01"]])
+    rec = partners.get(lib, A)
+    assert result[:2] == (0, 1) and "옛대표" in result[2][0]
+    assert (rec["ceo"], rec["start_date"], rec["address"]) == ("홍길동", "2019. 3. 6.", "전주")
+    _assert_unverified(lib, A)
+
+
+def test_first_date_on_legacy_record_requires_new_check(lib):
+    partners.remember(lib, B, company="다른농장", ceo="김철수", verified=True)
+    assert partners.current_ceo(lib, B) == "김철수"
+    partners.remember(lib, B, company="다른농장", start_date="20190305")
+    _assert_unverified(lib, B)
 
 
 def test_partners_dialog(lib, tmp_path, monkeypatch):
