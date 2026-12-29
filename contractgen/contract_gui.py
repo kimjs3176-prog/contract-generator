@@ -397,7 +397,7 @@ class ContractDialog(QDialog):
         single_lay.addWidget(area, 1)
 
         # ① 실시권자
-        c1, l1 = self._card("1", "실시권자", "서문·서명란·수의계약신청서에 들어가요")
+        c1, l1 = self._card("1", "실시권자", "아무 칸에나 일부만 적으면 전에 쓴 거래처를 찾아 줘요")
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
@@ -427,13 +427,13 @@ class ContractDialog(QDialog):
                                    "개인사업자처럼 조회로 정보를 찾을 수 없을 때 직접 넣은 값을 확인하는 데 좋아요.")
         self.verify_btn.clicked.connect(self._verify_business)
         self.biz_status = label("", "faint", wrap=True)
-        self._fill_partner_completer()
         self.phone = QLineEdit()
         self.phone.setPlaceholderText("063-000-0000")
         self.phone.setToolTip("계약서 앞의 수의계약신청서 '연락처' 칸에 들어가요")
         self.corp_no = QLineEdit()
         self.corp_no.setPlaceholderText("000000-0000000")
         self.corp_no.setToolTip("법인만 — 농림축산검역본부 서식의 서명란에 들어가요. 법인은 사업자 조회를 하면 채워져요")
+        self._build_partner_search()
         grid.addWidget(label("사업자등록번호", "field"), 0, 0)
         row = QHBoxLayout()
         row.addWidget(self.bizno, 1)
@@ -659,17 +659,16 @@ class ContractDialog(QDialog):
         from .extras_gui import PartnersDialog
         dlg = PartnersDialog(self.lib, self)
         dlg.exec()
-        self._fill_partner_completer()                  # 고치거나 지운 것을 상호 자동완성에도
         if dlg.picked:
             self.use_partner(dlg.picked)
 
-    def use_partner(self, rec: dict) -> None:
-        """거래처 목록에서 고른 거래처를 '한 건 만들기'의 실시권자 칸에 채운다 (특허·제품 등은 그대로)."""
+    def use_partner(self, rec: dict, where: str = "목록에서") -> None:
+        """고른 거래처를 '한 건 만들기'의 실시권자 칸에 채운다 (특허·제품 등은 그대로)."""
         self.ceo_title.setCurrentIndex(0)               # 직함이 빈 기록이면 앞 회사의 직함이 남지 않게 처음 값으로
         self.ceo_title.setEditText(self.ceo_title.itemText(0))
         self._partner_values({k: v or "" for k, v in rec.items()})
         self.tabs.setCurrentIndex(0)
-        self.biz_status.setText(f"거래처 목록에서 채웠어요 ({rec.get('updated') or ''} 기록) — 바뀐 것이 없는지 확인하세요.")
+        self.biz_status.setText(f"거래처 {where} 채웠어요 ({rec.get('updated') or ''} 기록) — 바뀐 것이 없는지 확인하세요.")
 
     def load_from_ledger(self, rec: dict) -> bool:
         """만든 계약 목록의 계약을 '한 건 만들기'에 불러온다."""
@@ -1696,7 +1695,6 @@ class ContractDialog(QDialog):
 
         def done(report):
             self._batch_ran = True
-            self._fill_partner_completer()
             for it in items:                             # 만든 계약은 목록에
                 if it.ok:
                     self._record_contract(it.data, str(Path(out) / it.output.split(", ")[0]),
@@ -2305,34 +2303,57 @@ class ContractDialog(QDialog):
             self.biz_status.setText(f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록) — 바뀐 것이 없는지 확인하세요.")
         return True
 
-    def _fill_partner_completer(self):
-        """상호 칸 자동완성: 거래처 기록의 상호를 고르면 나머지도 채운다."""
-        from PySide6.QtCore import QStringListModel
+    def _build_partner_search(self):
+        """실시권자 칸에 일부만 적어도 거래처 기록에서 맞는 곳을 아래에 보여 주고, 고르면 나머지 칸까지 채운다."""
+        from PySide6.QtCore import QModelIndex
+        from PySide6.QtGui import QStandardItemModel
         from PySide6.QtWidgets import QCompleter
-        from . import partners
-        recs = partners.by_company(self.lib)
-        if not hasattr(self, "_completer"):
-            self._completer = QCompleter(self)
-            self._completer.setCaseSensitivity(Qt.CaseInsensitive)
-            self._completer.setFilterMode(Qt.MatchContains)
-            self._completer.setModel(QStringListModel(self._completer))
-            self._completer.activated.connect(self._partner_chosen)
-            self.company.setCompleter(self._completer)
-        self._completer.model().setStringList(sorted(recs))
+        self._partner_search = {}
+        for ed, key in ((self.bizno, "bizno"), (self.company, "company"), (self.ceo, "ceo"), (self.address, "address"),
+                        (self.phone, "phone"), (self.corp_no, "corp_no")):
+            c = QCompleter(self)
+            c.setModel(QStandardItemModel(c))
+            c.setCompletionMode(QCompleter.UnfilteredPopupCompletion)      # 거르기는 partners.search 가 한다
+            c.setCompletionRole(Qt.UserRole)                               # 고르면 칸에 들어갈 값 (보이는 글은 한 줄 요약)
+            c.setMaxVisibleItems(8)
+            c.popup().setMinimumWidth(460)
+            c.activated[QModelIndex].connect(self._partner_chosen)
+            ed.textEdited.connect(lambda text, k=key: self._suggest_partners(k, text))   # setCompleter 보다 먼저 이어야 목록이 새것
+            ed.setCompleter(c)
+            self._partner_search[key] = c
 
-    def _partner_chosen(self, name: str):
+    def _suggest_partners(self, key: str, text: str):
+        from PySide6.QtCore import QModelIndex
+        from PySide6.QtGui import QStandardItem
         from . import partners
-        rec = partners.by_company(self.lib).get(name)
-        if rec:
-            self._partner_values(rec)
-            self.biz_status.setText(f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)")
+        c = self._partner_search[key]
+        recs = partners.search(self.lib, key, text)
+        c.model().clear()
+        for rec in recs:
+            row = QStandardItem(" · ".join(str(x) for x in (rec.get("company"), rec["bizno"], rec["ceo"], rec.get("address")) if x))
+            row.setData(str(rec.get(key) or ""), Qt.UserRole)
+            row.setData(rec, Qt.UserRole + 1)
+            row.setToolTip(row.text())
+            c.model().appendRow(row)
+        # 목록이 뜨면 Qt 가 첫 줄을 골라 두는데, 그러면 새 회사 이름을 치고 Enter 를 눌렀을 때 다른 회사로 바뀐다 → 고르지 않은
+        # 상태로 되돌린다. 사업자등록번호 일부에 맞는 곳이 하나뿐일 때만 골라 두어 Enter 만으로 채운다.
+        only = key == "bizno" and len(recs) == 1
+
+        def mark():
+            if c.popup().isVisible():
+                c.popup().setCurrentIndex(c.completionModel().index(0, 0) if only else QModelIndex())
+        QTimer.singleShot(0, self, mark)
+
+    def _partner_chosen(self, index):
+        rec = index.data(Qt.UserRole + 1)
+        if rec:                                          # 칸에 고른 값이 들어간 다음에 나머지를 채운다
+            QTimer.singleShot(0, self, lambda: self.use_partner(rec, "기록에서"))
 
     def _remember_partner(self, data=None):
         from . import partners
         d = data or self._input()
-        if partners.remember(self.lib, d.bizno, company=d.company, ceo=d.ceo, ceo_title=d.ceo_title,
-                             address=d.address, start_date=self.start_date.text(), phone=d.phone, corp_no=d.corp_no):
-            self._fill_partner_completer()
+        partners.remember(self.lib, d.bizno, company=d.company, ceo=d.ceo, ceo_title=d.ceo_title,
+                          address=d.address, start_date=self.start_date.text(), phone=d.phone, corp_no=d.corp_no)
 
     # ---------------------------------------------------------------- 국세청 진위확인
     def _verify_business(self):
@@ -2350,7 +2371,6 @@ class ContractDialog(QDialog):
                                   ceo_title=d.ceo_title, address=d.address, start_date=self.start_date.text(),
                                   phone=d.phone, corp_no=d.corp_no)
                 self._filled_ceo = d.ceo
-                self._fill_partner_completer()
 
         def fail(msg):
             self.biz_status.setText("")

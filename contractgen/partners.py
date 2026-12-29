@@ -173,13 +173,28 @@ def import_rows(lib, table: list[list[str]]) -> tuple[int, int, list[str]]:
     return len(new), len(changed), notes
 
 
-def by_company(lib) -> dict[str, dict]:
-    """상호 → 기록 (자동완성용). 같은 상호가 여럿이면 가장 최근 것."""
-    out: dict[str, dict] = {}
-    for rec in sorted(load(lib).values(), key=lambda r: r.get("updated", "")):
-        if rec.get("company"):
-            out[rec["company"]] = rec
-    return out
+def _plain(text) -> str:
+    """상호·이름·주소를 견줄 꼴: 띄어쓰기·대소문자·'주식회사'·'(주)'·'㈜' 차이는 없는 것으로."""
+    return re.sub(r"\s|주식회사|\(주\)|㈜", "", str(text or "")).lower()
+
+
+def search(lib, field: str, text: str, limit: int = 12) -> list[dict]:
+    """한 칸(field)에 일부만 적은 글로 거래처 기록 찾기 — 그 글로 시작하는 것 먼저, 그다음 최근 기록부터.
+    번호 칸(사업자등록번호·연락처·법인등록번호)은 숫자만 보고 두 자리부터, 주소도 두 글자부터 찾는다."""
+    number = field in ("bizno", "phone", "corp_no")
+    flat = _digits if number else _plain
+    word = flat(text)
+    if len(word) < (2 if number or field == "address" else 1):
+        return []
+    hits = []
+    for rec in records(lib):
+        rec["ceo"] = rec.get("ceo_verified") or rec.get("ceo") or ""        # 국세청으로 확인된 현행 대표자가 먼저
+        value = flat(rec.get(field))
+        if word in value:
+            hits.append((value.startswith(word), rec.get("updated") or "", rec))
+    hits.sort(key=lambda h: h[1], reverse=True)
+    hits.sort(key=lambda h: not h[0])
+    return [rec for _, _, rec in hits[:limit]]
 
 
 def current_ceo(lib, bizno: str) -> str:

@@ -520,7 +520,7 @@ def test_partners_records(tmp_path):
     partners.remember(lib, "1234567891", company="그린상회", ceo="", address="전주시 덕진구")
     rec = partners.get(lib, "1234567891")
     assert rec["ceo"] == "홍길동" and rec["address"] == "전주시 덕진구" and rec["bizno"] == "123-45-67891"
-    assert "그린상회" in partners.by_company(lib)
+    assert "그린상회" in [r["company"] for r in partners.search(lib, "company", "그린")]
     d = ContractInput(bizno="123-45-67891", ceo="직접 적은 대표")
     assert partners.fill(lib, d) == ["상호", "주소"] and d.ceo == "직접 적은 대표" and d.company == "그린상회"
     partners.forget(lib, "123-45-67891")
@@ -593,7 +593,9 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
     d._reset_business()
     d.company.setText("개인 그린상회")
-    d._partner_chosen("개인 그린상회")                                        # 상호 자동완성으로 고르면
+    d._suggest_partners("company", "그린")                                  # 일부만 적어 찾은 곳을 고르면
+    d._partner_chosen(d._partner_search["company"].model().index(0, 0))
+    app.processEvents()
     assert d.bizno.text() == "111-22-33332" and d.ceo.text() == "홍길동"
 
 

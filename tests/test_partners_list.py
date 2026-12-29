@@ -190,6 +190,84 @@ def test_partners_dialog(lib, tmp_path, monkeypatch):
         win.ceo_title.setEditText("공동대표이사")                       # 직함이 빈 거래처에 앞 회사 직함이 남지 않는다
         win.use_partner(partners.get(lib, "3333333336") | {"ceo_title": ""})
         assert win._input().company == "새회사" and win._input().ceo_title == "대표이사"
-        assert "새회사" in win._completer.model().stringList()
+        assert [r["company"] for r in partners.search(lib, "company", "새회")] == ["새회사"]
     finally:
         win.close()
+
+
+def test_search_by_part_of_any_field(tmp_path):
+    lib = Library(tmp_path)
+    partners.remember(lib, "111-22-33332", company="주식회사 그린 바이오", ceo="홍길동", address="전주시 덕진구", phone="063-111-2222")
+    partners.remember(lib, "222-22-22227", company="새그린", ceo="김길동", address="서울시", corp_no="110111-1234567")
+    find = lambda k, t: [r["company"] for r in partners.search(lib, k, t)]      # noqa: E731
+    assert find("company", "그린") == ["주식회사 그린 바이오", "새그린"]          # 그 글로 시작하는 곳이 먼저
+    assert find("company", "(주)그린바") == ["주식회사 그린 바이오"] and find("company", "주식회사") == []
+    assert find("bizno", "111-2") == find("phone", "1112222") == find("address", "덕진") == ["주식회사 그린 바이오"]
+    assert find("corp_no", "110111") == ["새그린"] and len(find("ceo", "길동")) == 2
+    assert find("bizno", "1") == find("company", "") == find("company", "없는곳") == []
+
+
+def test_typing_part_fills_the_rest(tmp_path, monkeypatch):
+    """실제로 글자를 쳐서: 후보가 뜨고, 고르면 모든 칸이 채워진다. 같은 상호 두 곳도 가려진다."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QInputMethodEvent
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication
+    import contractgen.contract_gui as cg
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(cg, "get_secret", lambda lib, name: "")
+    lib = Library(tmp_path / "lib")
+    partners.remember(lib, "111-22-33332", company="그린", ceo="홍길동", ceo_title="대표", address="전주시", phone="063-1")
+    partners.remember(lib, "222-22-22227", company="그린", ceo="김철수", address="서울시")
+    w = cg.ContractDialog(lib)
+    w.show()
+    w.activateWindow()
+
+    def settle():
+        for _ in range(4):
+            app.processEvents()
+
+    def hangul(ed, text):                                                    # 한글 입력기처럼 한 글자씩 확정
+        for ch in text:
+            e = QInputMethodEvent()
+            e.setCommitString(ch)
+            app.sendEvent(ed, e)
+    try:
+        settle()
+        w.bizno.setFocus()
+        QTest.keyClicks(w.bizno, "1112")
+        settle()
+        popup = w._partner_search["bizno"].popup()
+        assert popup.isVisible() and popup.currentIndex().row() == 0           # 하나뿐이면 Enter 만으로
+        QTest.keyClick(popup, Qt.Key_Return)
+        settle()
+        d = w._input()
+        assert (d.bizno, d.company, d.ceo, d.ceo_title, d.address, d.phone) == \
+            ("111-22-33332", "그린", "홍길동", "대표", "전주시", "063-1")
+        w._reset_business()
+        w.company.setFocus()
+        hangul(w.company, "그린")
+        settle()
+        popup = w._partner_search["company"].popup()
+        assert popup.isVisible() and popup.model().rowCount() == 2 and not popup.currentIndex().isValid()
+        QTest.keyClick(popup, Qt.Key_Return)                                   # 고르지 않고 Enter 면 적은 그대로
+        settle()
+        assert w._input().bizno == "" and w._input().company == "그린"
+        w.company.clear()
+        hangul(w.company, "그린")
+        settle()
+        row = next(i for i in range(2) if "김철수" in popup.model().index(i, 0).data())
+        for _ in range(row + 1):
+            QTest.keyClick(popup, Qt.Key_Down)
+        QTest.keyClick(popup, Qt.Key_Return)
+        settle()
+        d = w._input()
+        assert (d.bizno, d.company, d.ceo, d.ceo_title, d.phone) == ("222-22-22227", "그린", "김철수", "대표이사", "")
+        w._reset_business()
+        w.company.setFocus()
+        hangul(w.company, "처음 보는 회사")                            # 기록에 없으면 적은 그대로
+        settle()
+        assert not popup.isVisible() and w._input().company == "처음 보는 회사"
+    finally:
+        w.close()
