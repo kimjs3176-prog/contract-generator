@@ -19,7 +19,7 @@ import copy
 import datetime as _dt
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from pathlib import Path
 
@@ -104,6 +104,7 @@ class Product:
     share: float = 0.0           # 점유율 %
     base_rate: float = 3.0       # 기본율 %
     gov_share: float = 100.0     # 국가지분율 %
+    patent_no: int = 0           # 특허마다 계약서를 따로 만들 때: 몇 번째 특허의 제품인지 (0 이면 모든 계약서에)
 
     def invalid_rates(self) -> list[str]:
         return [name for name, value in (("점유율", self.share), ("기본율", self.base_rate), ("국가지분율", self.gov_share))
@@ -328,6 +329,22 @@ class ContractInput:
             for name in p.invalid_rates() if rates else ():
                 out.append(f"제품 {i}: {name}은(는) 0% 초과 100% 이하의 숫자로 입력하세요.")
         return out
+
+
+def split_problems(data: ContractInput) -> list[str]:
+    """특허마다 따로 만들기 전에 고쳐야 할 입력 — 제품이 가리키는 특허가 없거나, 같은 특허가 두 줄인 것."""
+    n = len(data.patents)
+    return [f"제품 {i}({p.name or '이름 없음'}): '특허' 칸에는 몇 번째 특허의 제품인지 1~{n} 중 하나로 적으세요. "
+            "비우면 모든 계약서에 들어가요." for i, p in enumerate(data.products, 1) if not 0 <= p.patent_no <= n] + data.twice_notes()
+
+
+def split_by_patent(data: ContractInput) -> list[ContractInput]:
+    """특허가 여럿인 계약 → 특허마다 계약 하나씩. 제품은 그 특허의 것과 특허를 정하지 않은 것(patent_no 0)이 들어간다."""
+    if len(data.patents) < 2:
+        return [data]
+    return [replace(data, patents=[replace(p)],
+                    products=[replace(x, patent_no=0) for x in data.products if x.patent_no in (0, i)])
+            for i, p in enumerate(data.patents, 1)]
 
 
 _AMOUNT_FIELDS = {"수량", "단가", "예정실시료", "예정실시료숫자", "예정실시료한글",

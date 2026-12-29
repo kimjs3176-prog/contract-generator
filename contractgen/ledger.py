@@ -61,7 +61,7 @@ def _dump(data) -> dict:
                          "status": p.status}
                         for p in data.patents],
             "products": [{"name": p.name, "quantity": p.quantity, "unit": p.unit, "price": p.price, "share": p.share,
-                          "base_rate": p.base_rate, "gov_share": p.gov_share} for p in data.products]}
+                          "base_rate": p.base_rate, "gov_share": p.gov_share, "patent_no": p.patent_no} for p in data.products]}
 
 
 def _day(s) -> _dt.date | None:
@@ -99,7 +99,8 @@ def to_input(rec: dict):
             for p in src.get("patents") or [] if isinstance(p, dict)]
     prods = [Product(name=str(p.get("name") or ""), quantity=num(p.get("quantity"), int, 0), unit=str(p.get("unit") or "개"),
                      price=num(p.get("price"), int, 0), share=num(p.get("share"), float, 0.0),
-                     base_rate=num(p.get("base_rate"), float, 3.0), gov_share=num(p.get("gov_share"), float, 100.0))
+                     base_rate=num(p.get("base_rate"), float, 3.0), gov_share=num(p.get("gov_share"), float, 100.0),
+                     patent_no=num(p.get("patent_no"), int, 0))
              for p in src.get("products") or [] if isinstance(p, dict)]
     return ContractInput(company=str(src.get("company") or ""), ceo=str(src.get("ceo") or ""),
                          ceo_title=str(src.get("ceo_title") or "대표이사"), bizno=str(src.get("bizno") or ""),
