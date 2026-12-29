@@ -43,10 +43,20 @@ SINGLE_FIELDS = [
     ("총예정실시료", "금 90,000원(금구만원)"), ("총예정실시료숫자", "90,000"), ("총예정실시료한글", "구만"),
     ("계약일", "2026년 1월 2일 (안 넣으면 '      년      월      일')"),
     ("특약사항", "특약 내용 (없으면 '없음')"),
+    ("연락처", "063-000-0000"), ("법인등록번호", "110111-1234567"),
+    ("제품명목록", "제품1, 제품2"), ("발명의명칭목록", "예시 발명 / 예시 발명 2 (셋부터는 '예시 발명 외 2건')"),
+    ("신청특허번호", "10-2345678호 (등록번호, 등록 전이면 출원번호 — 여럿이면 쉼표로)"),
+    ("동의함표시", "√ (행정정보 공동이용에 '동의함'을 골랐을 때)"), ("동의안함표시", "√ ('동의하지 않음'을 골랐을 때)"),
+    ("신청일", "2026년 1월 2일"), ("수의계약근거", "수의계약의 근거로 적은 글"),
+    ("실시료율", "점유율 30% × 기본율 3% × 국가지분율 100%"), ("최소실시료", "금 90,000원(금구만원)"),
+    ("특약없을때", "(값 없음) 이 표시가 든 문단은 특약사항이 없을 때만 남아요"),
+    ("서식모양그대로", "(값 없음) 이 표시가 있는 서식은 '글꼴·크기·여백 하나로 맞추기'를 켜도 모양을 바꾸지 않아요"),
 ]
 PATENT_FIELDS = [
     ("특허번호", "특허등록 제10-2345678호(제10-2020-0123456호)"), ("출원번호", "10-2020-0123456"),
     ("등록번호", "10-2345678"), ("발명의명칭", "예시 발명"), ("특허순번", "1"),
+    ("계약특허번호", "특허 제10-2345678호(출원 제10-2020-0123456호)"),
+    ("번호줄순번", "1 (특허마다 두 줄일 때 1·3·5…)"), ("명칭줄순번", "2 (2·4·6…)"),
 ]
 PRODUCT_FIELDS = [
     ("제품명", "제품1"), ("수량", "1,000"), ("단위", "개"), ("단가", "10,000"), ("점유율", "30%"),
@@ -56,6 +66,7 @@ PRODUCT_FIELDS = [
 ]
 _PATENT_KEYS = {k for k, _ in PATENT_FIELDS}
 _PRODUCT_KEYS = {k for k, _ in PRODUCT_FIELDS}
+KEEP_LOOK = "서식모양그대로"
 KNOWN = {k for k, _ in SINGLE_FIELDS} | _PATENT_KEYS | _PRODUCT_KEYS
 
 
@@ -84,8 +95,34 @@ def fields_in(root) -> list[str]:
     return out
 
 
+def _rates_text(products) -> str:
+    """전용실시권 등 '실시료율' 자리: 제품마다 비율이 같으면 한 번만, 다르면 제품 이름과 함께."""
+    from .contract import pct
+    each = [(p.name, f"점유율 {pct(p.share)} × 기본율 {pct(p.base_rate)} × 국가지분율 {pct(p.gov_share)}") for p in products]
+    if len({t for _, t in each}) <= 1:
+        return each[0][1] if each else ""
+    return ", ".join(f"{n}: {t}" for n, t in each)
+
+
+def _titles_text(patents) -> str:
+    titles = [p.title for p in patents if p.title]
+    return " / ".join(titles) if len(titles) <= 2 else f"{titles[0]} 외 {len(titles) - 1}건"
+
+
+def _numbers_text(patents) -> str:
+    """신청서 한 줄에 들어갈 번호: '10-2345678, 10-2020-0123456호' (다섯부터는 셋만 적고 '외 n건')."""
+    nos = [n for n in (p.register_number or p.application_number for p in patents) if n]
+    if not nos:
+        return ""
+    return ", ".join(nos) + "호" if len(nos) <= 4 else ", ".join(nos[:3]) + f"호 외 {len(nos) - 3}건"
+
+
+def _day_text(d) -> str:
+    return f"{d.year}년 {d.month}월 {d.day}일" if d else ""
+
+
 def _single_values(data) -> dict[str, str]:
-    from .contract import date_text, won
+    from .contract import CONSENT, date_text, won
     end = data.end
     lines = [ln.strip() for ln in (data.special or "").splitlines() if ln.strip()]
     cd = data.contract_date
@@ -97,14 +134,22 @@ def _single_values(data) -> dict[str, str]:
         "실시기간": f"{date_text(data.start)} ~ {date_text(end)}({data.years}년간)" if data.start and end else "",
         "총예정실시료": won(data.total_royalty), "총예정실시료숫자": f"{data.total_royalty:,}",
         "총예정실시료한글": hangul_amount(data.total_royalty),
-        "계약일": f"{cd.year}년 {cd.month}월 {cd.day}일" if cd else "",
+        "계약일": _day_text(cd), "신청일": _day_text(data.apply_date),
+        "연락처": data.phone, "법인등록번호": data.corp_no, "수의계약근거": data.basis,
+        "제품명목록": ", ".join(p.name for p in data.products if p.name),
+        "발명의명칭목록": _titles_text(data.patents),
+        "신청특허번호": _numbers_text(data.patents),
+        "실시료율": _rates_text(data.products), "최소실시료": won(data.min_royalty) if data.min_royalty else "",
+        "동의함표시": "√" if data.consent == CONSENT[0] else " ", "동의안함표시": "√" if data.consent == CONSENT[1] else " ",
+        "특약없을때": "", KEEP_LOOK: "",
         "특약사항": lines[0] if lines else "",              # 둘째 줄부터는 _fill_special 이 문단을 더한다
     }
 
 
 def _patent_values(pat, n: int) -> dict[str, str]:
     return {"특허번호": pat.number_text(), "출원번호": pat.application_number, "등록번호": pat.register_number,
-            "발명의명칭": pat.title, "특허순번": str(n)}
+            "발명의명칭": pat.title, "특허순번": str(n), "계약특허번호": pat.contract_text(),
+            "번호줄순번": str(2 * n - 1), "명칭줄순번": str(2 * n)}
 
 
 def _product_values(prod, n: int) -> dict[str, str]:
@@ -225,12 +270,19 @@ def fill_placeholders(root, data) -> list[str]:
     """root(구역 XML) 의 자리표시를 채운다. 채우지 못한 자리(모르는 이름) 목록을 돌려준다."""
     names = fields_in(root)
     notes = []
-    if "출원번호" in names and not {"특허번호", "등록번호"} & set(names):        # 출원 중 직무발명 서식
+    if "출원번호" in names and not {"특허번호", "등록번호", "계약특허번호"} & set(names):        # 출원 중 직무발명 서식
         notes += [f"{p.application_number}은(는) 등록된 특허입니다 — 출원 중 직무발명 양식이 맞는지 확인하세요"
                   for p in data.patents if p.register_number]
     if len(data.products) > 1 and set(names) & _PRODUCT_KEYS and \
             not {"예정실시료", "예정실시료숫자", "제품순번"} & set(names):
         notes.append("제품이 여럿인데 이 서식에는 제품별 예정 실시료 자리가 없습니다 (제품 여러 개 서식을 고르세요)")
+    if "연락처" in names and not data.phone:
+        notes.append("수의계약신청서의 연락처 — 입력하지 않아 빈칸이에요")
+    if "최소실시료" in names and not data.min_royalty:
+        notes.append("최소실시료 — 입력하지 않아 빈칸이에요")
+    if (data.special or "").strip():                  # 특약이 있으면 양식의 남는 빈 번호 줄은 뺀다
+        for p in [p for p in root.iter(f"{{{HP}}}p") if _own_text_has(p, {"특약없을때"})]:
+            p.getparent().remove(p)
     if len(data.products) <= 1:                       # 제품이 하나면 '제품이 여럿일 때만' 문단은 뺀다
         for p in [p for p in root.iter(f"{{{HP}}}p") if _own_text_has(p, {"제품여럿일때"})]:
             p.getparent().remove(p)

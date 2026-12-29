@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayo
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, fill_contract, parse_percent, summary_text, to_number, won
+from .contract import CONSENT, DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, document_title, fill_contract, parse_percent, summary_text, \
+    template_fields, to_number, uses_amounts, won
 from .contract_batch import STOPPED, pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -96,12 +97,28 @@ def check_key(name: str, key: str, opener=None, post=None, get=None) -> str:
     return "✔ KIPRIS Plus 키가 돼요"
 
 
+# 1.12.1 까지의 기본 서식 이름 → 지금의 기본 서식 (예전에 적어 둔 엑셀·만든 계약 목록이 그대로 쓰이게)
+OLD_BUILTIN = {
+    "“국가직무발명특허권”의 통상실시권 실시계약서(회사명)": "01_통상실시권 실시 계약서(농촌진흥청)_개정",
+    "“출원 중 직무발명”의 통상실시권 실시계약서(회사명)": "04_출원중 직무발명 통상실시권 실시 계약서_개정",
+    "검역본부_계약서_제품갯수 단일": "05_통상실시권 실시 계약서(농림축산검역본부)_개정",
+    "검역본부_계약서_제품갯수 여러개": "05_통상실시권 실시 계약서(농림축산검역본부)_개정",
+}
+
+
 def template_aliases(lib) -> dict[str, str]:
-    """엑셀 '서식' 칸에 적을 수 있는 이름 → 파일. 기본 서식은 바꾸기 전 원래 이름(파일 이름)으로도 찾는다."""
+    """엑셀 '서식' 칸에 적을 수 있는 이름 → 파일. 기본 서식은 바꾸기 전 원래 이름(파일 이름)과
+    예전 버전의 기본 서식 이름으로도 찾는다."""
     out = {t["name"]: t["path"] for t in templates(lib)}
     for t in templates(lib):
         if t.get("builtin"):
             out.setdefault(t["stem"], t["path"])
+    renamed = lib.config().get("builtin_names") or {}
+    for old, new in OLD_BUILTIN.items():              # 예전 기본 서식 이름과, 그때 사용자가 바꿔 붙인 이름
+        path = next((t["path"] for t in templates(lib) if t.get("stem") == new), None)
+        for name in (old, renamed.get(old)):
+            if name and path:
+                out.setdefault(name, path)
     return out
 
 
@@ -254,7 +271,7 @@ class ContractDialog(QDialog):
         trow.addWidget(self.version_label, 0, Qt.AlignBottom)
         trow.addStretch(1)
         htxt.addLayout(trow)
-        self.head_sub = label("통상실시권 실시계약서 양식의 서문·제1조·제2조·서명란을 채워요. 나머지 조항은 양식 그대로예요.", "sub")
+        self.head_sub = label("통상실시권 실시계약서 양식과 수의계약신청서를 입력한 값으로 채워요. 나머지 조항은 양식 그대로예요.", "sub")
         htxt.addWidget(self.head_sub)
         head.addLayout(htxt, 1)
         keys = QPushButton("인증키 설정…")
@@ -297,7 +314,8 @@ class ContractDialog(QDialog):
         tcard, tl = self._card("서식", "계약서 서식 (HWPX)",
                                "눌러서 고른 서식으로 계약서를 만들어요 · 두 번 누르면 서식 파일 열기 · 오른쪽 클릭하면 이름 바꾸기·복사 등")
         self.unify = QCheckBox("글꼴·크기·여백 하나로 맞추기")
-        self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt)")
+        self.unify.setToolTip("서식마다 다른 글꼴·글자 크기·쪽 여백을 하나로 맞춰요 (함초롬바탕, 본문 10pt, 제목 17pt).\n"
+                              "기본 서식(개정 표준 양식)은 모양이 정해져 있어 이 선택과 상관없이 그대로 둬요")
         self.unify.setChecked(cfg.get("contract_unify", True))
         self.unify.toggled.connect(lambda v: self.lib.set_config(contract_unify=v))
         thead = tl.itemAt(0).layout()
@@ -329,7 +347,7 @@ class ContractDialog(QDialog):
         self.tpl_list.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.tpl_list.horizontalHeader().setFixedHeight(26)
-        self.tpl_list.setFixedHeight(26 + 24 * 4 + 4)  # 기본 서식 4줄이 꼭 맞게 (머리 26 + 줄 24 × 4 + 테두리)
+        self.tpl_list.setFixedHeight(26 + 24 * 5 + 4)  # 기본 서식 5줄이 꼭 맞게 (머리 26 + 줄 24 × 5 + 테두리)
         self.tpl_list.itemChanged.connect(self._template_edited)
         self.tpl_list.itemSelectionChanged.connect(self._template_selected)
         trow.addWidget(self.tpl_list, 1)
@@ -379,12 +397,12 @@ class ContractDialog(QDialog):
         single_lay.addWidget(area, 1)
 
         # ① 실시권자
-        c1, l1 = self._card("1", "실시권자", "서문·서명란에 들어가요")
+        c1, l1 = self._card("1", "실시권자", "아무 칸에나 일부만 적으면 전에 쓴 거래처를 찾아 줘요")
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
         self.bizno = QLineEdit()
-        self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요")
+        self.bizno.setPlaceholderText("000-00-00000 (Enter 조회)")
         self.bizno.setMaxLength(20)
         self.bizno.returnPressed.connect(self._bizno_enter)
         self.bizno.editingFinished.connect(self._bizno_done)
@@ -409,11 +427,20 @@ class ContractDialog(QDialog):
                                    "개인사업자처럼 조회로 정보를 찾을 수 없을 때 직접 넣은 값을 확인하는 데 좋아요.")
         self.verify_btn.clicked.connect(self._verify_business)
         self.biz_status = label("", "faint", wrap=True)
-        self._fill_partner_completer()
+        self.phone = QLineEdit()
+        self.phone.setPlaceholderText("063-000-0000")
+        self.phone.setToolTip("계약서 앞의 수의계약신청서 '연락처' 칸에 들어가요")
+        self.corp_no = QLineEdit()
+        self.corp_no.setPlaceholderText("000000-0000000")
+        self.corp_no.setToolTip("법인만 — 농림축산검역본부 서식의 서명란에 들어가요. 법인은 사업자 조회를 하면 채워져요")
+        self._build_partner_search()
         grid.addWidget(label("사업자등록번호", "field"), 0, 0)
         row = QHBoxLayout()
         row.addWidget(self.bizno, 1)
         row.addWidget(self.biz_btn)
+        row.addSpacing(6)
+        row.addWidget(label("법인등록번호", "field"))
+        row.addWidget(self.corp_no, 1)
         self.biz_reset = QPushButton("초기화")
         self.biz_reset.setObjectName("soft")
         self.biz_reset.setToolTip("사업자등록번호·상호·대표자·주소를 비워요")
@@ -421,7 +448,12 @@ class ContractDialog(QDialog):
         row.addWidget(self.biz_reset)
         grid.addLayout(row, 0, 1)
         grid.addWidget(label("상호", "field"), 1, 0)
-        grid.addWidget(self.company, 1, 1)
+        r1 = QHBoxLayout()                                # 연락처는 상호 줄에 함께 (줄을 늘리면 특허 표가 좁아진다)
+        r1.addWidget(self.company, 5)
+        r1.addSpacing(6)
+        r1.addWidget(label("연락처", "field"))
+        r1.addWidget(self.phone, 3)
+        grid.addLayout(r1, 1, 1)
         grid.addWidget(label("대표자", "field"), 2, 0)
         r2 = QHBoxLayout()
         r2.addWidget(self.ceo, 3)
@@ -444,7 +476,7 @@ class ContractDialog(QDialog):
         left.addWidget(c1)
 
         # ② 특허
-        c2, l2 = self._card("2", "계약 특허", "제1조 — 특허가 여럿이면 줄을 더하세요")
+        c2, l2 = self._card("2", "계약 특허", "특허가 여럿이면 줄을 더하세요")
         prow = QHBoxLayout()
         self.pat_no = QLineEdit()
         self.pat_no.setPlaceholderText("출원번호·등록번호")
@@ -490,7 +522,7 @@ class ContractDialog(QDialog):
         left.addWidget(c2, 1)
 
         # ③ 실시기간·실시료
-        c3, l3 = self._card("3", "실시기간·실시료", "제2조 — 제품마다 한 줄")
+        c3, l3 = self._card("3", "실시기간·실시료", "제품마다 한 줄")
         drow = QHBoxLayout()
         self.start = QDateEdit(QDate.currentDate())
         self.start.setCalendarPopup(True)
@@ -516,11 +548,20 @@ class ContractDialog(QDialog):
             self.products, ["", "", "개", "", "", "3", "100", ""])))
         self.total = label("", "total")
         self.total.setToolTip("예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (원 단위 아래 버림)")
-        l3.addWidget(self.total)
+        self.min_royalty = QLineEdit()                    # 전용실시권 서식에만 쓴다
+        self.min_royalty.setPlaceholderText("원")
+        self.min_royalty.setFixedWidth(110)
+        self.min_royalty.setToolTip("전용실시권 서식의 '최소실시료' (다른 서식에서는 쓰지 않아요)")
+        trow3 = QHBoxLayout()
+        trow3.addWidget(self.total, 1)
+        trow3.addSpacing(6)
+        trow3.addWidget(label("최소실시료(전용)", "field"))
+        trow3.addWidget(self.min_royalty)
+        l3.addLayout(trow3)
         right.addWidget(c3, 1)
 
         # ④ 계약일
-        c4, l4 = self._card("4", "계약일·특약사항", "비워 두면 양식 그대로 (날짜 빈칸, 특약 '없음')")
+        c4, l4 = self._card("4", "계약일·특약사항·신청서", "모두 선택 — 비워 두면 서식 그대로")
         crow = QHBoxLayout()
         self.use_date = QCheckBox("계약일 넣기")
         self.cdate = QDateEdit(QDate.currentDate())
@@ -530,8 +571,33 @@ class ContractDialog(QDialog):
         self.use_date.toggled.connect(self.cdate.setEnabled)
         crow.addWidget(self.use_date)
         crow.addWidget(self.cdate)
+        crow.addSpacing(14)
+        self.use_apply = QCheckBox("신청일 넣기")
+        self.use_apply.setToolTip("계약서 앞의 수의계약신청서에 적는 날짜예요")
+        self.adate = QDateEdit(QDate.currentDate())
+        self.adate.setCalendarPopup(True)
+        self.adate.setDisplayFormat("yyyy년 M월 d일")
+        self.adate.setEnabled(False)
+        self.use_apply.toggled.connect(self.adate.setEnabled)
+        crow.addWidget(self.use_apply)
+        crow.addWidget(self.adate)
         crow.addStretch(1)
         l4.addLayout(crow)
+        arow = QHBoxLayout()
+        self.basis = QLineEdit()
+        self.basis.setPlaceholderText("비우면 직무발명 처분 규정 제11조제1항")
+        self.basis.setToolTip("수의계약신청서의 '수의계약의 근거' 칸. 비우면 서식에 적힌 기본 근거가 들어가요:\n"
+                              "「국가공무원 등 직무발명의 처분ㆍ관리 및 보상 등에 관한 규정」 제11조제1항")
+        arow.addWidget(label("수의계약의 근거", "field"))
+        arow.addWidget(self.basis, 3)
+        self.consent = QComboBox()
+        self.consent.addItems(["표시 안 함", *CONSENT])
+        self.consent.setToolTip("수의계약신청서의 '행정정보 공동이용 사전동의' 칸에 √ 를 넣어요. 신청인이 답한 대로 고르세요.\n"
+                                "'표시 안 함'이면 두 칸을 비워 두고 신청인이 직접 표시해요")
+        arow.addSpacing(6)
+        arow.addWidget(label("행정정보 동의", "field"))
+        arow.addWidget(self.consent)
+        l4.addLayout(arow)
         l4.addWidget(label("특약사항 — 여러 줄이면 줄마다 한 문단으로 들어가요", "field"))
         self.special = QPlainTextEdit()
         self.special.setPlaceholderText("예) 1. 실시권자는 계약 후 3개월 안에 기술지도를 1회 받는다.\n    2. 실시료는 두 번에 나누어 낸다.")
@@ -557,7 +623,7 @@ class ContractDialog(QDialog):
         self.single_auto = QCheckBox("특허·보유기관에 맞춰 서식 자동 선택")
         self.single_auto.setToolTip("특허가 등록인지 출원 중인지, 권리자(보유기관)가 어디인지, 제품이 몇 개인지에 맞춰\n"
                                     "위 서식 목록에서 서식을 골라요. 서식 이름 맨 앞 '기관명_'(예: 검역본부_…)이 권리자에\n"
-                                    "들어 있으면 그 기관 서식, 아니면 기관 표시 없는 서식. 직접 다른 서식을 눌러도 돼요.")
+                                    "들어 있으면 그 기관 서식, 아니면 기관 표시 없는 서식. 무상·전용실시권 서식은 직접 고르세요. 직접 다른 서식을 눌러도 돼요.")
         self.single_auto.setChecked(cfg.get("single_auto_template", True))
         self.single_auto.toggled.connect(lambda v: (self.lib.set_config(single_auto_template=v), self._auto_template()))
         btns.addWidget(self.single_auto)
@@ -593,17 +659,16 @@ class ContractDialog(QDialog):
         from .extras_gui import PartnersDialog
         dlg = PartnersDialog(self.lib, self)
         dlg.exec()
-        self._fill_partner_completer()                  # 고치거나 지운 것을 상호 자동완성에도
         if dlg.picked:
             self.use_partner(dlg.picked)
 
-    def use_partner(self, rec: dict) -> None:
-        """거래처 목록에서 고른 거래처를 '한 건 만들기'의 실시권자 칸에 채운다 (특허·제품 등은 그대로)."""
+    def use_partner(self, rec: dict, where: str = "목록에서") -> None:
+        """고른 거래처를 '한 건 만들기'의 실시권자 칸에 채운다 (특허·제품 등은 그대로)."""
         self.ceo_title.setCurrentIndex(0)               # 직함이 빈 기록이면 앞 회사의 직함이 남지 않게 처음 값으로
         self.ceo_title.setEditText(self.ceo_title.itemText(0))
         self._partner_values({k: v or "" for k, v in rec.items()})
         self.tabs.setCurrentIndex(0)
-        self.biz_status.setText(f"거래처 목록에서 채웠어요 ({rec.get('updated') or ''} 기록) — 바뀐 것이 없는지 확인하세요.")
+        self.biz_status.setText(f"거래처 {where} 채웠어요 ({rec.get('updated') or ''} 기록) — 바뀐 것이 없는지 확인하세요.")
 
     def load_from_ledger(self, rec: dict) -> bool:
         """만든 계약 목록의 계약을 '한 건 만들기'에 불러온다."""
@@ -621,11 +686,12 @@ class ContractDialog(QDialog):
         from .extras_gui import LawsDialog
         LawsDialog(self).exec()
 
-    def _record_contract(self, data, file: str, template: str, key: str = ""):
+    def _record_contract(self, data, file: str, template: str, key: str = "", fields=None):
         """만든 계약을 목록에 적는다 (못 적어도 계약서 만들기는 그대로)."""
         from . import ledger
         try:
-            ledger.add(self.lib, data, file, template, key)
+            ledger.add(self.lib, data, file, template, key, royalty=None if uses_amounts(fields) else
+                       data.min_royalty if "최소실시료" in fields else 0)
         except OSError:
             pass
 
@@ -708,7 +774,7 @@ class ContractDialog(QDialog):
         has_pat = bool(get_secret(self.lib, "kipris"))
         self.biz_btn.setVisible(has_biz)
         self.verify_btn.setVisible(has_biz)
-        self.bizno.setPlaceholderText("000-00-00000 — 숫자만 넣고 Enter 를 누르면 조회돼요" if has_biz else "000-00-00000")
+        self.bizno.setPlaceholderText("000-00-00000 (Enter 조회)" if has_biz else "000-00-00000")
         self.biz_status.setText("" if has_biz else
                                 "공공데이터포털 인증키가 없어 상호·대표자·주소를 직접 입력해요. "
                                 "[인증키 설정…]에서 키를 넣으면 사업자등록번호로 조회할 수 있어요.")
@@ -1474,7 +1540,8 @@ class ContractDialog(QDialog):
         if it.template and it.template not in names and not any(it.template in n for n in notes):
             notes.append(f"등록하지 않은 서식 '{it.template}'")
         if not it.output:
-            notes += [p for p in it.data.problems() if p not in notes and
+            it.fields = template_fields(template_aliases(self.lib).get(self._batch_template(it)[0], ""))
+            notes += [p for p in it.data.problems(it.fields) if p not in notes and
                       ("출원번호와 발명의 명칭" not in p or not self.batch_lookup.isChecked())]
             notes += [n for n in it.data.check_notes() if n not in notes and
                       (n != NO_ADDRESS or not self.batch_lookup.isChecked())]      # 주소도 조회로 채울 수 있다
@@ -1530,15 +1597,18 @@ class ContractDialog(QDialog):
                 parts.append(f"{label_} {n}")
         self.batch_summary.setText(" · ".join(parts))
 
+    def _batch_template(self, it) -> tuple[str, str]:
+        """이 계약에 쓸 서식 이름과 (자동으로 골랐으면) 그 까닭."""
+        sel = self._selected_template()
+        return pick_template(it, template_aliases(self.lib), sel["name"] if sel else "", self.batch_auto.isChecked())
+
     def _batch_template_text(self, it) -> tuple[str, str]:
         """목록의 '서식' 칸 글과 툴팁. 만든 뒤면 실제로 쓴 서식, 전이면 쓸 서식을 미리 보여 준다."""
         if it.used_template and (it.ok or self._batch_ran):
             return ("자동 · " if it.auto_reason else "") + it.used_template, it.auto_reason
         if it.template:
             return it.template, "엑셀 '서식' 칸에 적은 서식"
-        sel = self._selected_template()
-        default = sel["name"] if sel else ""
-        name, why = pick_template(it, template_aliases(self.lib), default, self.batch_auto.isChecked())
+        name, why = self._batch_template(it)
         tip = why or "고른 기본 서식"
         if self.batch_auto.isChecked() and self.batch_lookup.isChecked() and any(
                 not p.register_number for p in it.data.patents):
@@ -1625,11 +1695,10 @@ class ContractDialog(QDialog):
 
         def done(report):
             self._batch_ran = True
-            self._fill_partner_completer()
             for it in items:                             # 만든 계약은 목록에
                 if it.ok:
                     self._record_contract(it.data, str(Path(out) / it.output.split(", ")[0]),
-                                          it.used_template or it.template or default, it.key)
+                                          it.used_template or it.template or default, it.key, fields=it.fields)
             finish_ui()
             self.batch_open.show()
             self._show_batch()
@@ -1837,7 +1906,12 @@ class ContractDialog(QDialog):
                              start=_dt.date(d.year(), d.month(), d.day()), years=self.years.value(),
                              products=self._products(),
                              contract_date=_dt.date(cd.year(), cd.month(), cd.day()) if self.use_date.isChecked() else None,
-                             special=self.special.toPlainText().strip() if hasattr(self, "special") else "")
+                             special=self.special.toPlainText().strip() if hasattr(self, "special") else "",
+                             phone=self.phone.text().strip(), corp_no=self.corp_no.text().strip(),
+                             apply_date=self.adate.date().toPython() if hasattr(self, "adate") and self.use_apply.isChecked() else None,
+                             basis=self.basis.text().strip() if hasattr(self, "basis") else "",
+                             min_royalty=_num(self.min_royalty.text(), int) if hasattr(self, "min_royalty") else 0,
+                             consent=self.consent.currentText() if hasattr(self, "consent") and self.consent.currentIndex() else "")
 
     def _recalc(self):
         if not hasattr(self, "total"):
@@ -1901,6 +1975,20 @@ class ContractDialog(QDialog):
             rec = partners.get(self.lib, biz.bizno)
             notes = list(biz.notes)
             picked = None
+            before = getattr(self, "_filled_company", "")
+            if before or biz.source == "fsc":       # 앞 회사의 연락처·법인등록번호가 남지 않게 (직접 넣은 것은 그대로)
+                if before and before != biz.name:
+                    self.phone.clear()
+                    self.corp_no.clear()
+                corp = dict(biz.extra).get("법인등록번호", "") if biz.source == "fsc" else ""
+                if corp:
+                    self.corp_no.setText(corp)
+                tel = dict(biz.extra).get("전화", "") if biz.source == "fsc" and not (rec or {}).get("phone") else ""
+                if tel and not self.phone.text().strip():
+                    self.phone.setText(tel)
+            for ed, k in ((self.phone, "phone"), (self.corp_no, "corp_no")):
+                if rec and rec.get(k) and not ed.text().strip():
+                    ed.setText(rec[k])
             typed_ceo = self.ceo.text().strip()
             typed_ceo = typed_ceo if typed_ceo and typed_ceo != getattr(self, "_filled_ceo", "") else ""
             if biz.source == "fsc":         # 금융위 기업기본정보(법인) — 상호·주소는 그대로, 대표자는 현행인지 가린다
@@ -1957,7 +2045,8 @@ class ContractDialog(QDialog):
                 if self.company.text().strip():
                     partners.remember(self.lib, biz.bizno, verified=True, company=self.company.text(), ceo=biz.ceo,
                                       ceo_title=self.ceo_title.currentText(), address=self.address.text(),
-                                      start_date=self.start_date.text())
+                                      start_date=self.start_date.text(), phone=self.phone.text(),
+                                      corp_no=self.corp_no.text())
                 notes = [n for n in notes if not n.startswith(("조회된 대표자는", "직접 넣은"))]
             msg = [f"국세청: {biz.status or '알 수 없음'}" + (f" ({biz.tax_type})" if biz.tax_type else "")] + notes
             extra = biz.extra if biz.source in ("fsc", "nps") and not (rec and biz.source != "fsc") else []
@@ -2039,7 +2128,7 @@ class ContractDialog(QDialog):
         return cands[items.index(text)] if ok and text in items else None
 
     def _reset_business(self):
-        for ed in (self.bizno, self.company, self.ceo, self.address, self.start_date):
+        for ed in (self.bizno, self.company, self.ceo, self.address, self.start_date, self.phone, self.corp_no):
             ed.clear()
         self._partner_filled = ""
         self._filled_ceo = self._filled_company = ""
@@ -2090,6 +2179,11 @@ class ContractDialog(QDialog):
         self.use_date.setChecked(False)
         self.cdate.setDate(QDate.currentDate())
         self.special.clear()
+        self.use_apply.setChecked(False)
+        self.adate.setDate(QDate.currentDate())
+        self.basis.clear()
+        self.consent.setCurrentIndex(0)
+        self.min_royalty.clear()
         self._auto_why = ""
         self._update_using()
         self._recalc()
@@ -2183,7 +2277,7 @@ class ContractDialog(QDialog):
     # ---------------------------------------------------------------- 거래처 기록
     def _partner_values(self, rec: dict) -> None:
         for ed, k in ((self.company, "company"), (self.ceo, "ceo"), (self.address, "address"),
-                      (self.start_date, "start_date")):
+                      (self.start_date, "start_date"), (self.phone, "phone"), (self.corp_no, "corp_no")):
             ed.setText(rec.get(k, ""))
         if rec.get("ceo_title"):
             self.ceo_title.setCurrentText(rec["ceo_title"])
@@ -2209,34 +2303,57 @@ class ContractDialog(QDialog):
             self.biz_status.setText(f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록) — 바뀐 것이 없는지 확인하세요.")
         return True
 
-    def _fill_partner_completer(self):
-        """상호 칸 자동완성: 거래처 기록의 상호를 고르면 나머지도 채운다."""
-        from PySide6.QtCore import QStringListModel
+    def _build_partner_search(self):
+        """실시권자 칸에 일부만 적어도 거래처 기록에서 맞는 곳을 아래에 보여 주고, 고르면 나머지 칸까지 채운다."""
+        from PySide6.QtCore import QModelIndex
+        from PySide6.QtGui import QStandardItemModel
         from PySide6.QtWidgets import QCompleter
-        from . import partners
-        recs = partners.by_company(self.lib)
-        if not hasattr(self, "_completer"):
-            self._completer = QCompleter(self)
-            self._completer.setCaseSensitivity(Qt.CaseInsensitive)
-            self._completer.setFilterMode(Qt.MatchContains)
-            self._completer.setModel(QStringListModel(self._completer))
-            self._completer.activated.connect(self._partner_chosen)
-            self.company.setCompleter(self._completer)
-        self._completer.model().setStringList(sorted(recs))
+        self._partner_search = {}
+        for ed, key in ((self.bizno, "bizno"), (self.company, "company"), (self.ceo, "ceo"), (self.address, "address"),
+                        (self.phone, "phone"), (self.corp_no, "corp_no")):
+            c = QCompleter(self)
+            c.setModel(QStandardItemModel(c))
+            c.setCompletionMode(QCompleter.UnfilteredPopupCompletion)      # 거르기는 partners.search 가 한다
+            c.setCompletionRole(Qt.UserRole)                               # 고르면 칸에 들어갈 값 (보이는 글은 한 줄 요약)
+            c.setMaxVisibleItems(8)
+            c.popup().setMinimumWidth(460)
+            c.activated[QModelIndex].connect(self._partner_chosen)
+            ed.textEdited.connect(lambda text, k=key: self._suggest_partners(k, text))   # setCompleter 보다 먼저 이어야 목록이 새것
+            ed.setCompleter(c)
+            self._partner_search[key] = c
 
-    def _partner_chosen(self, name: str):
+    def _suggest_partners(self, key: str, text: str):
+        from PySide6.QtCore import QModelIndex
+        from PySide6.QtGui import QStandardItem
         from . import partners
-        rec = partners.by_company(self.lib).get(name)
-        if rec:
-            self._partner_values(rec)
-            self.biz_status.setText(f"거래처 기록에서 채웠어요 ({rec.get('updated', '')} 기록)")
+        c = self._partner_search[key]
+        recs = partners.search(self.lib, key, text)
+        c.model().clear()
+        for rec in recs:
+            row = QStandardItem(" · ".join(str(x) for x in (rec.get("company"), rec["bizno"], rec["ceo"], rec.get("address")) if x))
+            row.setData(str(rec.get(key) or ""), Qt.UserRole)
+            row.setData(rec, Qt.UserRole + 1)
+            row.setToolTip(row.text())
+            c.model().appendRow(row)
+        # 목록이 뜨면 Qt 가 첫 줄을 골라 두는데, 그러면 새 회사 이름을 치고 Enter 를 눌렀을 때 다른 회사로 바뀐다 → 고르지 않은
+        # 상태로 되돌린다. 사업자등록번호 일부에 맞는 곳이 하나뿐일 때만 골라 두어 Enter 만으로 채운다.
+        only = key == "bizno" and len(recs) == 1
+
+        def mark():
+            if c.popup().isVisible():
+                c.popup().setCurrentIndex(c.completionModel().index(0, 0) if only else QModelIndex())
+        QTimer.singleShot(0, self, mark)
+
+    def _partner_chosen(self, index):
+        rec = index.data(Qt.UserRole + 1)
+        if rec:                                          # 칸에 고른 값이 들어간 다음에 나머지를 채운다
+            QTimer.singleShot(0, self, lambda: self.use_partner(rec, "기록에서"))
 
     def _remember_partner(self, data=None):
         from . import partners
         d = data or self._input()
-        if partners.remember(self.lib, d.bizno, company=d.company, ceo=d.ceo, ceo_title=d.ceo_title,
-                             address=d.address, start_date=self.start_date.text()):
-            self._fill_partner_completer()
+        partners.remember(self.lib, d.bizno, company=d.company, ceo=d.ceo, ceo_title=d.ceo_title,
+                          address=d.address, start_date=self.start_date.text(), phone=d.phone, corp_no=d.corp_no)
 
     # ---------------------------------------------------------------- 국세청 진위확인
     def _verify_business(self):
@@ -2251,9 +2368,9 @@ class ContractDialog(QDialog):
                 from . import partners
                 d = self._input()
                 partners.remember(self.lib, d.bizno, verified=True, company=d.company, ceo=d.ceo,
-                                  ceo_title=d.ceo_title, address=d.address, start_date=self.start_date.text())
+                                  ceo_title=d.ceo_title, address=d.address, start_date=self.start_date.text(),
+                                  phone=d.phone, corp_no=d.corp_no)
                 self._filled_ceo = d.ceo
-                self._fill_partner_completer()
 
         def fail(msg):
             self.biz_status.setText("")
@@ -2304,6 +2421,8 @@ class ContractDialog(QDialog):
         self.company.setText(d.company)
         self.ceo.setText(d.ceo)
         self.address.setText(d.address)
+        self.phone.setText(d.phone)
+        self.corp_no.setText(d.corp_no)
         self.start_date.setText(start_date_text)
         if d.ceo_title:
             self.ceo_title.setCurrentText(d.ceo_title)
@@ -2326,10 +2445,16 @@ class ContractDialog(QDialog):
             self.use_date.setChecked(True)
             self.cdate.setDate(QDate(d.contract_date.year, d.contract_date.month, d.contract_date.day))
         self.special.setPlainText(d.special or "")
+        if d.apply_date:
+            self.use_apply.setChecked(True)
+            self.adate.setDate(QDate(d.apply_date.year, d.apply_date.month, d.apply_date.day))
+        self.basis.setText(d.basis)
+        self.consent.setCurrentIndex(CONSENT.index(d.consent) + 1 if d.consent in CONSENT else 0)
+        self.min_royalty.setText(f"{d.min_royalty:,}" if d.min_royalty else "")
         if template:                                   # 적어 둔 서식이 있으면 그 서식으로
-            for r in range(self.tpl_list.rowCount()):
-                cell = self.tpl_list.item(r, 0)
-                if cell is not None and cell.text() == template:
+            path = template_aliases(self.lib).get(template)       # 예전 버전의 기본 서식 이름으로 적혀 있어도 찾는다
+            for r, t in enumerate(self._tpl_rows):
+                if path and t["path"] == path:
                     self.tpl_list.selectRow(r)
         self._recalc()
         self.tabs.setCurrentIndex(0)
@@ -2513,8 +2638,10 @@ class ContractDialog(QDialog):
         data = self._input()
         sel = self._selected_template()
         tpl = sel["path"] if sel else ""
-        notes = data.problems() + data.check_notes()
-        can = not data.problems()
+        fields = template_fields(tpl) if tpl else None
+        problems = data.problems(fields)
+        notes = problems + data.check_notes()
+        can = not problems
         if not tpl or not Path(tpl).exists():
             notes.append("서식을 고르지 않았어요 — 위 서식 목록에서 서식을 누르세요.")
             can = False
@@ -2526,13 +2653,15 @@ class ContractDialog(QDialog):
             except Exception as e:  # noqa: BLE001
                 notes.append(f"서식을 읽지 못했어요: {e}")
                 can = False
-        dlg = PreviewDialog(summary_text(data, sel["name"] if sel else ""), notes, self, can_make=can)
+        dlg = PreviewDialog(summary_text(data, sel["name"] if sel else "", fields), notes, self, can_make=can)
         if dlg.exec() == QDialog.Accepted:
             self._make(confirmed=True)
 
     def _make(self, confirmed: bool = False):
         data = self._input()
-        problems = data.problems()
+        sel = self._selected_template()
+        fields = template_fields(sel["path"]) if sel else None
+        problems = data.problems(fields)
         if problems:
             QMessageBox.warning(self, "입력을 확인해 주세요", "\n".join(problems))
             return
@@ -2541,7 +2670,6 @@ class ContractDialog(QDialog):
                 self, "사업자등록번호를 확인해 주세요" if data.bizno_notes() else "특허를 확인해 주세요" if data.status_notes() else "만들기 전에 확인해 주세요", "\n".join(over) + "\n\n그래도 이대로 만들까요?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        sel = self._selected_template()
         tpl = sel["path"] if sel else ""
         if not tpl or not Path(tpl).exists():
             QMessageBox.warning(self, "서식을 골라 주세요", "위 서식 목록에서 계약서를 만들 서식을 눌러 고르세요. "
@@ -2555,7 +2683,7 @@ class ContractDialog(QDialog):
         problems = verify(out)
         who = re.sub(r'[\\/:*?"<>|\s]+', " ", data.company).strip(" .")      # 파일 이름에 못 쓰는 글자는 빈칸으로
         default = Path(self.lib.config().get("save_dir") or Path.home()) / \
-            f"통상실시권_실시계약서_{who or '실시권자'}.hwpx"
+            f"{document_title(sel['name'])}_{who or '실시권자'}.hwpx"
         path, _ = QFileDialog.getSaveFileName(self, "계약서 저장", str(default), "한글 문서 (*.hwpx)")
         if not path:
             return
@@ -2563,7 +2691,7 @@ class ContractDialog(QDialog):
             return
         self.lib.set_config(save_dir=str(Path(path).parent))
         self._remember_partner(data)                  # 다음에 같은 사업자번호면 자동으로 채운다
-        self._record_contract(data, path, sel["name"] if sel else "")
+        self._record_contract(data, path, sel["name"] if sel else "", fields=fields)
         self._draft_settled()
         msg = f"{Path(path).name} 로 저장했어요."
         if missing:

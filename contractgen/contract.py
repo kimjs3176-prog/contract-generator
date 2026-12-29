@@ -26,7 +26,8 @@ from pathlib import Path
 from .hwpxio import HP, HwpxPackage, cell_paragraphs, iter_cells, local, para_text, parse_xml, run_texts, set_t, \
     t_text, tables_in, to_bytes
 from .korean import hangul_amount
-from .placeholders import fields_in, fill_placeholders
+from .fit import fit_cells, value_cells
+from .placeholders import KEEP_LOOK, PH, fields_in, fill_placeholders
 
 
 def _dec(v) -> Decimal:
@@ -155,6 +156,13 @@ class PatentRow:
             return f"특허등록 제{self.register_number}호(제{self.application_number}호)"
         return f"특허출원 제{self.application_number}호"
 
+    def contract_text(self) -> str:
+        """2026년 개정 계약서 제2조의 번호 꼴: '특허 제…호(출원 제…호)' / 등록 전이면 '특허 출원 제…호'."""
+        kind = "실용신안" if re.sub(r"\D", "", self.register_number or self.application_number or "")[:2] == "20" else "특허"
+        if not self.register_number:
+            return f"{kind} 출원 제{self.application_number}호"
+        return f"{kind} 제{self.register_number}호" + (f"(출원 제{self.application_number}호)" if self.application_number else "")
+
     def expiry(self) -> tuple[_dt.date | None, bool]:
         """(존속기간 만료 예정일, 출원일로 정확히 셌는지). 특허는 출원일 후 20년(특허법 제88조), 실용신안은 10년
         (실용신안법 제22조)이 되는 날까지. 출원일을 모르면 출원번호의 연도로 가장 늦은 날(그해 12. 31. 출원)을 잡는다.
@@ -166,6 +174,21 @@ class PatentRow:
         if len(d) == 13 and 1947 <= int(d[2:6]) <= 2200:
             return _dt.date(int(d[2:6]) + years, 12, 31), False
         return None, False
+
+
+CONSENT = ("동의함", "동의하지 않음")     # 수의계약신청서의 행정정보 공동이용 사전동의
+
+
+def parse_consent(text: str) -> str | None:
+    """엑셀 칸 글 → CONSENT 의 하나. 빈 칸이면 "", 알 수 없으면 None."""
+    t = re.sub(r"\s", "", text or "")
+    if not t:
+        return ""
+    if t in ("동의함", "동의", "예", "Y", "y", "O", "o", "○"):
+        return CONSENT[0]
+    if t in ("동의하지않음", "동의안함", "미동의", "비동의", "아니오", "아니요", "N", "n", "X", "x", "×"):
+        return CONSENT[1]
+    return None
 
 
 @dataclass
@@ -181,6 +204,12 @@ class ContractInput:
     products: list[Product] = field(default_factory=list)
     contract_date: _dt.date | None = None
     special: str = ""                # 특약사항 (비우면 양식의 '없음' 그대로, 여러 줄이면 줄마다 한 문단)
+    phone: str = ""                  # 연락처 (수의계약신청서)
+    corp_no: str = ""                # 법인등록번호 (검역본부 서식의 서명란, 법인만)
+    apply_date: _dt.date | None = None   # 수의계약신청서의 신청일 (비우면 빈칸)
+    basis: str = ""                  # 수의계약의 근거 (비우면 서식에 적힌 기본 근거)
+    min_royalty: int = 0             # 최소실시료 (전용실시권 서식)
+    consent: str = ""                # 행정정보 공동이용 동의: "" 표시 안 함 / CONSENT 의 하나
 
     @property
     def end(self) -> _dt.date | None:
@@ -272,8 +301,10 @@ class ContractInput:
             return []
         return [f"사업자등록번호 {self.bizno}: 검증번호가 맞지 않아요 — 잘못 친 숫자가 있는지 확인하세요."]
 
-    def problems(self) -> list[str]:
-        """채우기 전에 사람이 고쳐야 할 입력."""
+    def problems(self, fields: set[str] | None = None) -> list[str]:
+        """채우기 전에 사람이 고쳐야 할 입력. fields: 고른 서식의 자리표시 이름들(template_fields) —
+        수량·단가·비율을 쓰지 않는 서식(무상·전용실시권)이면 그 값은 없어도 된다."""
+        amounts, rates = uses_amounts(fields), fields is None or bool(fields & _RATE_FIELDS)
         out = []
         if not self.company.strip():
             out.append("실시권자 상호를 입력하세요.")
@@ -290,11 +321,44 @@ class ContractInput:
         if not self.products:
             out.append("제품을 하나 이상 입력하세요.")
         for i, p in enumerate(self.products, 1):
-            if not p.name or p.quantity <= 0 or p.price <= 0:
+            if amounts and (not p.name or p.quantity <= 0 or p.price <= 0):
                 out.append(f"제품 {i}: 제품명·수량·단가를 모두 입력하세요.")
-            for name in p.invalid_rates():
+            elif not p.name:
+                out.append(f"제품 {i}: 제품명을 입력하세요.")
+            for name in p.invalid_rates() if rates else ():
                 out.append(f"제품 {i}: {name}은(는) 0% 초과 100% 이하의 숫자로 입력하세요.")
         return out
+
+
+_AMOUNT_FIELDS = {"수량", "단가", "예정실시료", "예정실시료숫자", "예정실시료한글",
+                  "총예정실시료", "총예정실시료숫자", "총예정실시료한글"}
+_RATE_FIELDS = _AMOUNT_FIELDS | {"점유율", "기본율", "국가지분율", "실시료율"}
+
+
+def uses_amounts(fields: set[str] | None) -> bool:
+    """서식이 수량·단가로 셈한 예정 실시료를 쓰는지 (자리표시 없는 서식은 쓰는 것으로 본다)."""
+    return fields is None or bool(fields & _AMOUNT_FIELDS) or not fields & {"제품명", "제품명목록"}
+
+
+_FIELDS_CACHE: dict[tuple, set[str] | None] = {}
+
+
+def template_fields(path: str | Path) -> set[str] | None:
+    """서식에 적힌 자리표시 이름들. 자리표시가 없거나 읽지 못하면 None."""
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_mtime, st.st_size)
+        if key not in _FIELDS_CACHE:
+            pkg = HwpxPackage.open(path)
+            _FIELDS_CACHE[key] = {n for sp in pkg.section_paths() for n in fields_in(parse_xml(pkg.files[sp]))} or None
+        return _FIELDS_CACHE[key]
+    except Exception:  # noqa: BLE001 — 못 읽는 서식은 만들 때 까닭을 알린다
+        return None
+
+
+def document_title(template: str) -> str:
+    """저장할 파일 이름에 쓸 문서 이름 (서식 이름으로 가린다)."""
+    return "전용실시권_설정계약서" if "전용실시권" in template else "통상실시권_실시계약서"
 
 
 def won(n: int) -> str:
@@ -735,16 +799,17 @@ def fill_contract(template: str | Path | bytes, data: ContractInput, unify: bool
     return _finish(pkg, {sec_path: root}, unify), missing
 
 
-def _finish(pkg, roots: dict, unify: bool) -> bytes:
+def _finish(pkg, roots: dict, unify: bool, keep_look: bool = False) -> bytes:
     """채운 구역들을 패키지에 넣는다 (줄 배치 정보 지우기·서식 통일·미리보기 글)."""
     files = dict(pkg.files)
     for sp, root in roots.items():
         for e in list(root.iter(f"{{{HP}}}linesegarray")):   # 옛 줄 배치 정보는 모두 지운다 (한글이 열 때 다시 계산)
             e.getparent().remove(e)
     first = roots[pkg.section_paths()[0]]
-    if unify:
-        unify_style(files, first)
-    widen_signature(files, roots[pkg.section_paths()[-1]])
+    if not keep_look:                                        # 모양을 그대로 둘 서식(개정 표준 양식)은 건드리지 않는다
+        if unify:
+            unify_style(files, first)
+        widen_signature(files, roots[pkg.section_paths()[-1]])
     for sp, root in roots.items():
         files[sp] = to_bytes(root)
     text = "\r\n".join(para_text(p).strip() for p in first.iter(f"{{{HP}}}p") if para_text(p).strip())
@@ -756,9 +821,13 @@ def _finish(pkg, roots: dict, unify: bool) -> bytes:
 def _fill_by_placeholders(pkg, data: ContractInput, unify: bool) -> tuple[bytes, list[str]]:
     roots = {sp: parse_xml(pkg.files[sp]) for sp in pkg.section_paths()}
     missing = []
+    keep = any(KEEP_LOOK in fields_in(root) for root in roots.values())
+    cells = [c for root in roots.values() for c in value_cells(root, PH)] if keep else []
     for root in roots.values():
         missing += [m for m in fill_placeholders(root, data) if m not in missing]
-    return _finish(pkg, roots, unify), missing
+    if not fit_cells(pkg.files, cells):
+        missing.append("수의계약신청서의 칸보다 긴 값이 있어요 — 한글에서 신청서가 한 쪽에 들어가는지 확인하세요")
+    return _finish(pkg, roots, unify, keep), missing
 
 
 def template_report(template, data: ContractInput) -> tuple[str, list[str]]:
@@ -768,13 +837,15 @@ def template_report(template, data: ContractInput) -> tuple[str, list[str]]:
     return mode, fill_contract(template, data, unify=False)[1]
 
 
-def summary_text(data: ContractInput, template_name: str = "") -> str:
+def summary_text(data: ContractInput, template_name: str = "", fields: set[str] | None = None) -> str:
     """만들기 전에 보여 줄 '계약서에 들어갈 값' (사람이 읽는 글)."""
     lines = []
     if template_name:
         lines += [f"[서식] {template_name}", ""]
     lines += ["[실시권자]", f"  상호: {data.company}", f"  대표자: {data.ceo_title} {data.ceo}".rstrip(),
-              f"  사업자등록번호: {data.bizno}", f"  주소: {data.address}", "", f"[계약 특허] {len(data.patents)}건"]
+              f"  사업자등록번호: {data.bizno}", f"  주소: {data.address}",
+              *([f"  연락처: {data.phone}"] if data.phone else []),
+              *([f"  법인등록번호: {data.corp_no}"] if data.corp_no else []), "", f"[계약 특허] {len(data.patents)}건"]
     for p in data.patents:
         exp, exact = p.expiry()
         tail = f"  (존속기간 만료 예정 {date_text(exp)})" if exp and exact else ""
@@ -782,11 +853,26 @@ def summary_text(data: ContractInput, template_name: str = "") -> str:
     lines += ["", "[실시기간]"]
     if data.start and data.end:
         lines.append(f"  {date_text(data.start)} ~ {date_text(data.end)} ({data.years}년간)")
-    lines += ["", f"[실시료] 총예정실시료 {won(data.total_royalty)}"]
+    if uses_amounts(fields):
+        lines += ["", f"[실시료] 총예정실시료 {won(data.total_royalty)}"]
+    elif "실시료율" in fields:
+        lines += ["", "[최소실시료] " + (won(data.min_royalty) if data.min_royalty else "넣지 않음 (서식의 빈칸 그대로)")]
+    else:
+        lines += ["", "[실시료] 무상 (이 서식에는 실시료가 들어가지 않아요)"]
     for i, p in enumerate(data.products, 1):
+        if not uses_amounts(fields):
+            lines.append(f"  〈제품 {i}〉 {p.name}" + (
+                f": 점유율 {pct(p.share)} × 기본율 {pct(p.base_rate)} × 국가지분율 {pct(p.gov_share)}" if "실시료율" in fields else ""))
+            continue
         lines.append(f"  〈제품 {i}〉 {p.name}: {p.quantity:,}{p.unit} × {p.price:,}원 × 점유율 {pct(p.share)} × "
                      f"기본율 {pct(p.base_rate)} × 국가지분율 {pct(p.gov_share)} = {p.royalty:,}원")
     lines += ["", "[계약일] " + (f"{data.contract_date.year}년 {data.contract_date.month}월 {data.contract_date.day}일"
                                 if data.contract_date else "넣지 않음 (서식의 빈칸 그대로)"),
               "[특약사항] " + (data.special.strip() or "없음 (서식 그대로)")]
+    if fields and "신청특허번호" in fields:
+        lines += ["", "[수의계약신청서] 위 값으로 함께 채워요",
+                  "  신청일: " + (f"{data.apply_date.year}년 {data.apply_date.month}월 {data.apply_date.day}일"
+                              if data.apply_date else "넣지 않음 (서식의 빈칸 그대로)"),
+                  f"  수의계약의 근거: {data.basis or '서식에 적힌 기본 근거 그대로'}",
+                  f"  행정정보 공동이용: {data.consent or '표시하지 않음 (신청인이 직접 표시)'}"]
     return "\n".join(lines)

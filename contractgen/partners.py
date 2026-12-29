@@ -1,4 +1,4 @@
-"""거래처 기록: 한 번 넣은 사업자 정보(상호·대표자·직함·주소·개업일자)를 이 PC에 남겨 다음에 자동으로 채운다.
+"""거래처 기록: 한 번 넣은 사업자 정보(상호·대표자·직함·주소·개업일자·연락처·법인등록번호)를 이 PC에 남겨 다음에 자동으로 채운다.
 
 개인사업자는 공공 API 로 상호·대표자·주소를 찾을 수 없으므로, 직접 입력하거나 조회한 값을 사업자등록번호별로 기억한다.
 파일: <설정 폴더>/partners.json  { "1234567891": {"bizno", "company", "ceo", "ceo_title", "address", "start_date", "updated"} }
@@ -13,8 +13,9 @@ from .contract import bizno_ok
 from .store import read_json, write_json
 from .xlsx import date_value
 
-FIELDS = ("company", "ceo", "ceo_title", "address", "start_date")
-HEAD = ["상호", "사업자등록번호", "대표자", "대표자 직함", "주소", "개업일자", "대표자 확인일", "마지막 저장일"]      # 엑셀 머리행
+FIELDS = ("company", "ceo", "ceo_title", "address", "start_date", "phone", "corp_no")
+HEAD = ["상호", "사업자등록번호", "대표자", "대표자 직함", "주소", "개업일자", "대표자 확인일", "마지막 저장일",
+        "연락처", "법인등록번호"]      # 엑셀 머리행
 
 
 def _digits(s: str) -> str:
@@ -125,14 +126,15 @@ def _digits_of_day(text) -> str:
 def rows(recs: list[dict]) -> list[list]:
     """엑셀로 내보낼 행 (머리행 포함). 그대로 다시 가져올 수 있다."""
     return [list(HEAD)] + [[r.get(k) or "" for k in ("company", "bizno", "ceo", "ceo_title", "address", "start_date",
-                                                    "verified", "updated")] for r in recs]
+                                                    "verified", "updated", "phone", "corp_no")] for r in recs]
 
 
 def import_rows(lib, table: list[list[str]]) -> tuple[int, int, list[str]]:
     """엑셀 행들을 거래처 기록에 합친다 → (새로 넣은 수, 고친 수, 확인할 점).
     빈 칸은 있던 값을 지우지 않고, 국세청으로 확인된 대표자는 그대로 둔다. '대표자 확인일'은 가져오지 않는다 (확인은 이 PC에서)."""
     squash = lambda s: re.sub(r"\s", "", s or "")       # noqa: E731
-    names = {squash(h): k for h, k in zip(HEAD, ("company", "bizno", "ceo", "ceo_title", "address", "start_date"))}
+    names = {squash(h): k for h, k in zip(HEAD, ("company", "bizno", "ceo", "ceo_title", "address", "start_date",
+                                                         None, None, "phone", "corp_no")) if k}
     at = next((i for i, r in enumerate(table) if {"상호", "사업자등록번호"} <= {squash(c) for c in r}), None)
     if at is None:
         raise ValueError("'상호'와 '사업자등록번호' 머리글이 있는 줄을 찾지 못했어요. [엑셀로 내보내기]로 만든 파일의 꼴로 적어 주세요.")
@@ -171,13 +173,28 @@ def import_rows(lib, table: list[list[str]]) -> tuple[int, int, list[str]]:
     return len(new), len(changed), notes
 
 
-def by_company(lib) -> dict[str, dict]:
-    """상호 → 기록 (자동완성용). 같은 상호가 여럿이면 가장 최근 것."""
-    out: dict[str, dict] = {}
-    for rec in sorted(load(lib).values(), key=lambda r: r.get("updated", "")):
-        if rec.get("company"):
-            out[rec["company"]] = rec
-    return out
+def _plain(text) -> str:
+    """상호·이름·주소를 견줄 꼴: 띄어쓰기·대소문자·'주식회사'·'(주)'·'㈜' 차이는 없는 것으로."""
+    return re.sub(r"\s|주식회사|\(주\)|㈜", "", str(text or "")).lower()
+
+
+def search(lib, field: str, text: str, limit: int = 12) -> list[dict]:
+    """한 칸(field)에 일부만 적은 글로 거래처 기록 찾기 — 그 글로 시작하는 것 먼저, 그다음 최근 기록부터.
+    번호 칸(사업자등록번호·연락처·법인등록번호)은 숫자만 보고 두 자리부터, 주소도 두 글자부터 찾는다."""
+    number = field in ("bizno", "phone", "corp_no")
+    flat = _digits if number else _plain
+    word = flat(text)
+    if len(word) < (2 if number or field == "address" else 1):
+        return []
+    hits = []
+    for rec in records(lib):
+        rec["ceo"] = rec.get("ceo_verified") or rec.get("ceo") or ""        # 국세청으로 확인된 현행 대표자가 먼저
+        value = flat(rec.get(field))
+        if word in value:
+            hits.append((value.startswith(word), rec.get("updated") or "", rec))
+    hits.sort(key=lambda h: h[1], reverse=True)
+    hits.sort(key=lambda h: not h[0])
+    return [rec for _, _, rec in hits[:limit]]
 
 
 def current_ceo(lib, bizno: str) -> str:
@@ -191,7 +208,8 @@ def fill(lib, data) -> list[str]:
     if not rec:
         return []
     done = []
-    for attr, key, label in (("company", "company", "상호"), ("ceo", "ceo", "대표자"), ("address", "address", "주소")):
+    for attr, key, label in (("company", "company", "상호"), ("ceo", "ceo", "대표자"), ("address", "address", "주소"),
+                             ("phone", "phone", "연락처"), ("corp_no", "corp_no", "법인등록번호")):
         if not getattr(data, attr) and rec.get(key):
             setattr(data, attr, rec[key])
             done.append(label)

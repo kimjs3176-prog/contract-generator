@@ -12,14 +12,15 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contract import DEAD_STATUS, ContractInput, PatentRow, Product, fill_contract, parse_percent, to_number
+from .contract import DEAD_STATUS, ContractInput, PatentRow, Product, document_title, fill_contract, parse_consent, parse_percent, \
+    template_fields, to_number, uses_amounts
 from .xlsx import date_value, read_sheets, write_xlsx
 
 COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소",
            "출원번호", "등록번호", "발명의 명칭", "실시 시작일", "실시기간(년)", "계약일",
            "실시제품명", "총판매예정수량", "단위", "제품판매단가(원)", "점유율(%)", "기본율(%)", "국가지분율(%)", "특약사항",
-           "개업일자", "권리자"]
-WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40, 13, 24]
+           "개업일자", "권리자", "연락처", "법인등록번호", "신청일", "수의계약의 근거", "최소실시료(원)", "행정정보 동의"]
+WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 9, 11, 40, 13, 24, 15, 16, 13, 34, 14, 13]
 GUIDE = [
     ["엑셀로 계약서 여러 건 만들기 — 작성 방법"],
     [""],
@@ -34,9 +35,13 @@ GUIDE = [
     ["· 특약사항은 비우면 서식의 '없음' 그대로입니다. 한 칸 안에서 Alt+Enter 로 줄을 바꾸면 줄마다 한 문단이 됩니다."],
     ["· 상호·대표자·주소가 비어 있으면 이 PC의 거래처 기록(전에 계약서를 만든 사업자)으로 채웁니다. 개인사업자도 됩니다."],
     ["· 개업일자(사업자등록증의 개업연월일, 선택)를 적으면 인증키가 있을 때 사업자번호·대표자·개업일자가 국세청 자료와 맞는지 확인합니다."],
+    ["· 연락처·신청일·수의계약의 근거는 계약서 앞의 수의계약신청서에 들어갑니다 (모두 선택). 근거가 비면 서식에 적힌 기본 근거를 씁니다."],
+    ["· 행정정보 동의는 신청인이 답한 대로 '동의함' 또는 '동의하지 않음'으로 적습니다. 비우면 신청서에 표시하지 않습니다."],
+    ["· 법인등록번호는 농림축산검역본부 서식의 서명란에, 최소실시료는 전용실시권 서식에 들어갑니다 (선택)."],
+    ["· 무상·전용실시권 서식은 자동으로 고르지 않으니 '서식' 칸에 이름을 적으세요. 무상 서식은 수량·단가·비율을, 전용실시권 서식은 수량·단가를 비워도 됩니다."],
 ]
 EXAMPLE = ["2026-001", "", "주식회사 예시바이오", "홍길동", "대표이사", "123-45-67891", "○○도 ○○시 ○○로 123",
-           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", "", ""]
+           "10-2020-0123456", "", "", "2026. 1. 1.", 3, "", "예시 제품", 1000, "개", 10000, 30, 3, 100, "", "", "", "063-000-0000", "", "", "", "", ""]
 
 
 def template_xlsx(template_names: list[str] | None = None) -> bytes:
@@ -56,10 +61,13 @@ class BatchItem:
     ok: bool = False
     used_template: str = ""                               # 실제로 쓴 서식 (자동 선택이면 그 결과)
     start_date: str = ""                                  # 개업일자 (국세청 진위확인용, 선택)
+    fields: set[str] | None = None                        # 쓴(쓸) 서식의 자리표시 이름들
     auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
 
     @property
     def royalty_for_display(self) -> int | str:
+        if not uses_amounts(self.fields):                 # 무상 0원 · 전용실시권 최소실시료
+            return self.data.min_royalty if self.fields and "최소실시료" in self.fields else 0
         return "" if any(p.invalid_rates() for p in self.data.products) else self.data.total_royalty
 
 
@@ -82,21 +90,22 @@ def _num(t: str, kind=float, bad: list | None = None, label: str = ""):
 
 
 # 한 계약에 하나뿐인 칸 — 첫 줄(처음 적은 줄)의 값을 쓴다. 뒤 줄에 다른 값이 있으면 계약번호를 잘못 적었을 수 있다
-ONE_PER_CONTRACT = ["서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "실시 시작일", "실시기간(년)", "계약일", "특약사항"]
+ONE_PER_CONTRACT = ["서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "실시 시작일", "실시기간(년)", "계약일", "특약사항",
+                    "연락처", "법인등록번호", "신청일", "수의계약의 근거", "최소실시료(원)", "행정정보 동의"]
 
 
 def _same_key(name: str, text: str) -> str:
     """값이 같은지 볼 때 쓰는 꼴 — 띄어쓰기, 번호의 하이픈, 날짜 적는 법 차이는 같은 것으로."""
-    if name == "사업자등록번호":
+    if name in ("사업자등록번호", "법인등록번호", "연락처", "최소실시료(원)"):
         return re.sub(r"[^0-9]", "", text)
-    if name in ("실시 시작일", "계약일"):
+    if name in ("실시 시작일", "계약일", "신청일"):
         return str(date_value(text) or text)
     return re.sub(r"\s", "", text)
 
 
 HEAD_ROWS = 20                                            # 머리행을 찾아볼 줄 수
 TEXT_COLUMNS = ["계약번호", "서식", "상호", "대표자", "대표자 직함", "사업자등록번호", "주소", "출원번호", "등록번호", "발명의 명칭",
-                "실시제품명", "단위", "특약사항", "개업일자", "권리자"]
+                "실시제품명", "단위", "특약사항", "개업일자", "권리자", "연락처", "법인등록번호", "수의계약의 근거", "행정정보 동의"]
 _XL_ERROR = re.compile(r"#(N/A|REF!|VALUE!|NAME\?|DIV/0!|NULL!|NUM!|SPILL!|CALC!)")
 
 
@@ -182,6 +191,20 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
             d.contract_date = date_value(g("계약일"))
             if d.contract_date is None:
                 it.notes.append(f"{n}행: 계약일 '{g('계약일')}'을 날짜로 읽지 못해 계약일을 비워 만들어요.")
+        d.phone = d.phone or re.sub(r"^(10)(\d{4})(\d{4})$", r"0\1-\2-\3", g("연락처"))    # 엑셀이 숫자로 읽어 앞의 0 이 빠진 휴대전화
+        d.corp_no = d.corp_no or g("법인등록번호")
+        d.basis = d.basis or g("수의계약의 근거")
+        if "신청일" in fresh:
+            d.apply_date = date_value(g("신청일"))
+            if d.apply_date is None:
+                it.notes.append(f"{n}행: 신청일 '{g('신청일')}'을 날짜로 읽지 못해 신청일을 비워 만들어요.")
+        if "행정정보 동의" in fresh:
+            answer = parse_consent(g("행정정보 동의"))
+            if answer is None:
+                it.notes.append(f"{n}행: 행정정보 동의 '{g('행정정보 동의')}'을(를) 읽지 못해 표시하지 않아요. '동의함' 또는 '동의하지 않음'으로 적으세요.")
+            d.consent = answer or ""
+        if "최소실시료(원)" in fresh:
+            d.min_royalty = _num(g("최소실시료(원)"), int, bad, "최소실시료")
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
         if app or reg or title:
             same = next((p for p in d.patents if _same_patent(p, app, reg, title)), None)
@@ -357,6 +380,8 @@ def enrich(item: BatchItem, kipris_key: str = "", data_key: str = "", patent_loo
                 item.start_date = item.start_date or biz.start_date
             d.ceo = d.ceo or biz.ceo
             d.address = d.address or biz.address
+            if biz.source == "fsc":
+                d.corp_no = d.corp_no or dict(biz.extra).get("법인등록번호", "")
             item.notes += [n for n in biz.notes if n not in item.notes]
         except LookupError as e:
             item.notes.append(f"사업자 조회 실패: {e}")
@@ -384,7 +409,7 @@ def template_kind(path: str | Path) -> str | None:
         roots = [parse_xml(pkg.files[sp]) for sp in pkg.section_paths()]
         names = {n for r in roots for n in fields_in(r)}
         if names:
-            if names & {"특허번호", "등록번호"}:
+            if names & {"특허번호", "등록번호", "계약특허번호"}:
                 kind = "등록"
             elif "출원번호" in names:
                 kind = "출원"
@@ -406,14 +431,26 @@ def patent_kind(data: ContractInput) -> str:
 
 
 def template_holder(name: str, path: str | Path = "") -> str:
-    """서식의 보유기관 표시 — 이름(또는 파일 이름) 맨 앞 '기관명_' (예: '검역본부_계약서…' → '검역본부'). 없으면 빈 글."""
+    """서식의 보유기관 표시 — 이름(또는 파일 이름) 맨 앞 '기관명_' (예: '검역본부_계약서…' → '검역본부').
+    '05_계약서(농림축산검역본부)_개정'처럼 번호로 시작하면 괄호 안의 기관. 농촌진흥청 서식은 다른 기관 특허에도 쓰는
+    일반 서식이라 표시가 없는 것으로 본다. 없으면 빈 글."""
     for n in (name or "", Path(path).stem if path else ""):
         n = n.strip("“”\" ")
-        if "_" in n:
+        if re.match(r"\d+_", n):
+            m = re.search(r"\(([^()]*(?:청|본부|원|부|처|소|센터))\)", n)
+            if m and m.group(1) != "농촌진흥청":
+                return m.group(1)
+        elif "_" in n:
             head = n.split("_", 1)[0].strip()
             if len(head) >= 2:
                 return head
     return ""
+
+
+def special_kind(name: str, path: str | Path = "") -> str:
+    """사람이 정해서만 쓰는 서식: '무상' / '전용' (특허만 보고는 알 수 없어 자동으로 고르지 않는다). 아니면 빈 글."""
+    text = f"{name} {Path(path).stem if path else ''}"
+    return "무상" if "무상" in text else "전용" if "전용실시" in text else ""
 
 
 def choose_template(templates: dict[str, str], kind: str, holders, n_products: int,
@@ -422,13 +459,15 @@ def choose_template(templates: dict[str, str], kind: str, holders, n_products: i
     - 종류: 서식 안의 자리표시·문구로 가린 등록용/출원용 (template_kind)
     - 보유기관: 서식 이름 맨 앞 '기관명_'이 특허 권리자·출원인 글에 들어 있으면 그 서식, 없으면 기관 표시 없는 서식
     - 제품 수: 같은 조건이면 제품이 여럿일 때 '여러' 서식, 하나일 때 '여러'가 아닌 서식"""
+    if special_kind(default, templates.get(default, "")):           # 무상·전용실시권을 골라 두었으면 그대로
+        return default, ""
     holder_text = " ".join(h for h in holders if h)
     seen, cands = set(), []
     for name, path in templates.items():
         if path in seen or not Path(path).exists():
             continue
         seen.add(path)
-        if template_kind(path) == kind:
+        if template_kind(path) == kind and not special_kind(name, path):
             cands.append((name, path, template_holder(name, path)))
     if not cands:
         return default, ""
@@ -563,7 +602,9 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
     if not path or not Path(path).exists():
         it.notes.append(f"서식 '{name}'을(를) 찾지 못했습니다. 등록한 서식 이름을 확인하세요.")
         return
-    problems = it.data.problems()
+    fields = template_fields(path)
+    it.fields = fields
+    problems = it.data.problems(fields)
     if problems:
         it.notes += problems
         return
@@ -573,7 +614,7 @@ def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify,
         it.notes.append(f"만들지 못했습니다: {e}")
         return
     it.notes += missing + verify(data) + [n for n in it.data.check_notes() if n not in it.notes]
-    f = out_dir / f"{_safe(it.key)}_{_safe(it.data.company)}_통상실시권_실시계약서.hwpx"
+    f = out_dir / f"{_safe(it.key)}_{_safe(it.data.company)}_{document_title(name)}.hwpx"
     try:
         f = _write_unique(f, data, paired_pdf=pdf)
     except OSError as e:                             # 한글에서 열어 둔 파일 등 — 이 계약만 못 만들고 나머지는 계속

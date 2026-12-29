@@ -14,7 +14,7 @@ from contractgen.store import Library
 from contractgen.verify import verify
 
 ROOT = Path(__file__).resolve().parent.parent
-TPL = ROOT / "assets" / "contract_templates"
+TPL = ROOT / "tests" / "forms"          # 1.12.1 까지의 기본 서식 — 직접 등록해 쓰는 사람이 있어 계속 채워져야 한다
 FORMS = {"many": str(TPL / "검역본부_계약서_제품갯수 여러개.hwpx"), "single": str(TPL / "검역본부_계약서_제품갯수 단일.hwpx"),
          "para": str(TPL / "“국가직무발명특허권”의 통상실시권 실시계약서(회사명).hwpx"),
          "pending": str(TPL / "“출원 중 직무발명”의 통상실시권 실시계약서(회사명).hwpx")}
@@ -164,11 +164,14 @@ def test_builtin_contract_templates(tmp_path):
     data = ContractInput(company="주식회사 가", ceo="김가", bizno="123-45-67891", address="서울시 1",
                          patents=[PatentRow("10-2020-0123456", "", "키트")], start=dt.date(2026, 1, 1), years=1,
                          products=[Product("제품1", 10, "개", 1000, 10, 3, 100)])
+    data.phone, data.min_royalty = "063-000-0000", 1000
+    assert len(built) == 5
     for t in built:
         out, missing = fill_contract(t["path"], data)
         assert missing == [] and verify(out) == [], t["name"]
-        src = parse_xml(HwpxPackage.open(t["path"]).files["Contents/section0.xml"])
-        text = " ".join(para_text(p) for p in src.iter("{http://www.hancom.co.kr/hwpml/2011/paragraph}p"))
+        pkg = HwpxPackage.open(t["path"])
+        text = " ".join(para_text(p) for sp in pkg.section_paths() for p in parse_xml(pkg.files[sp]).iter(
+            "{http://www.hancom.co.kr/hwpml/2011/paragraph}p"))
         assert not re.search(r"[1-9]\d{0,2},\d{3},\d{3}원|20\d{2}\.\s*[1-9]\d?\.\s*[1-9]\d?\.\s*~", text), t["name"]   # 실제 금액·날짜 없음
 
 
@@ -242,14 +245,10 @@ def test_builtin_many_products_beyond_template(tmp_path):
     import re
     import zipfile
     from contractgen.contract import ContractInput, PatentRow, Product, fill_contract
-    from contractgen.contract_gui import builtin_templates
-    many = [t for t in builtin_templates() if "여러" in t["name"]]
-    if not many:
-        pytest.skip("제품 여러 개 서식이 없음")
     data = ContractInput(company="주식회사 가", ceo="김가", bizno="123-45-67891", address="서울시 1",
                          patents=[PatentRow("10-2020-0123456", "", "키트")], start=dt.date(2026, 1, 1), years=2,
                          products=[Product(f"제품{i}", 10, "개", 1000, 10, 3, 100) for i in range(1, 6)])
-    out, missing = fill_contract(many[0]["path"], data)
+    out, missing = fill_contract(FORMS["many"], data)
     assert missing == []
     xml = zipfile.ZipFile(io.BytesIO(out)).read("Contents/section0.xml").decode()
     text = re.sub(r"<[^>]+>", "", xml)
@@ -265,10 +264,7 @@ def test_contract_special_terms(tmp_path):
     import zipfile
     from contractgen.contract import ContractInput, PatentRow, Product, fill_contract
     from contractgen.contract_batch import COLUMNS, parse_rows
-    from contractgen.contract_gui import builtin_templates
-    built = builtin_templates()
-    if not built:
-        pytest.skip("기본 계약서 서식이 없음")
+    built = [{"name": k, "path": f} for k, f in FORMS.items()]
 
     def lines(out):
         x = zipfile.ZipFile(io.BytesIO(out)).read("Contents/section0.xml").decode()
@@ -286,8 +282,7 @@ def test_contract_special_terms(tmp_path):
         assert "없음" not in L[i]
     row = ["2026-001", "", "주식회사 가", "김가", "", "123-45-67891", "서울", "10-2020-0123456", "", "키트",
            "2026. 1. 1.", "1", "", "제품", "10", "개", "1000", "10", "3", "100", "기술지도 1회", "", ""]
-    assert len(row) == len(COLUMNS)
-    assert parse_rows([COLUMNS, row])[0].data.special == "기술지도 1회"
+    assert parse_rows([COLUMNS[:len(row)], row])[0].data.special == "기술지도 1회"
 
 
 def test_business_lookup_ignores_stale_name_hint():
@@ -525,7 +520,7 @@ def test_partners_records(tmp_path):
     partners.remember(lib, "1234567891", company="그린상회", ceo="", address="전주시 덕진구")
     rec = partners.get(lib, "1234567891")
     assert rec["ceo"] == "홍길동" and rec["address"] == "전주시 덕진구" and rec["bizno"] == "123-45-67891"
-    assert "그린상회" in partners.by_company(lib)
+    assert "그린상회" in [r["company"] for r in partners.search(lib, "company", "그린")]
     d = ContractInput(bizno="123-45-67891", ceo="직접 적은 대표")
     assert partners.fill(lib, d) == ["상호", "주소"] and d.ceo == "직접 적은 대표" and d.company == "그린상회"
     partners.forget(lib, "123-45-67891")
@@ -598,7 +593,9 @@ def test_gui_fills_from_partner_records(tmp_path, monkeypatch):
     assert d.company.text() == "개인 그린상회" and "거래처 기록" in d.biz_status.text()
     d._reset_business()
     d.company.setText("개인 그린상회")
-    d._partner_chosen("개인 그린상회")                                        # 상호 자동완성으로 고르면
+    d._suggest_partners("company", "그린")                                  # 일부만 적어 찾은 곳을 고르면
+    d._partner_chosen(d._partner_search["company"].model().index(0, 0))
+    app.processEvents()
     assert d.bizno.text() == "111-22-33332" and d.ceo.text() == "홍길동"
 
 
@@ -1032,7 +1029,7 @@ def test_gui_auto_selects_template(tmp_path):
     import contractgen.contract_gui as cg
     app = QApplication.instance() or QApplication([])
     d = cg.ContractDialog(Library(tmp_path / "lib"))
-    stem = lambda k: Path(FORMS[k]).stem
+    names = {t["stem"][:2]: t["name"] for t in cg.templates(d.lib)}
 
     def settle():
         for _ in range(3):
@@ -1041,17 +1038,22 @@ def test_gui_auto_selects_template(tmp_path):
     d.products.setRowCount(0)
     d._add_row(d.products, ["제품A", "10", "개", "1000", "10", "3", "100", ""])
     settle()
-    assert d._selected_template()["name"] == stem("single") and "검역본부" in d.tpl_using.text()
+    assert d._selected_template()["name"] == names["05"] and "검역본부" in d.tpl_using.text()
     d._add_row(d.products, ["제품B", "10", "개", "1000", "10", "3", "100", ""])
     settle()
-    assert d._selected_template()["name"] == stem("many")
+    assert d._selected_template()["name"] == names["05"]
     d.patents.item(0, 1).setText("")                                        # 등록번호를 지우면 출원 중
     settle()
-    assert d._selected_template()["name"] == stem("pending")
+    assert d._selected_template()["name"] == names["04"]
+    d.tpl_list.selectRow([t["name"] for t in d._tpl_rows].index(names["02"]))   # 직접 고른 무상 서식은 바꾸지 않는다
+    d.patents.item(0, 2).setText("다른 발명")
+    settle()
+    assert d._selected_template()["name"] == names["02"]
+    d.tpl_list.selectRow([t["name"] for t in d._tpl_rows].index(names["04"]))
     d.single_auto.setChecked(False)                                         # 끄면 그대로 둔다
     d.patents.item(0, 1).setText("10-2345678")
     settle()
-    assert d._selected_template()["name"] == stem("pending")
+    assert d._selected_template()["name"] == names["04"]
     d.close()
 
 
