@@ -176,6 +176,21 @@ class PatentRow:
         return None, False
 
 
+CONSENT = ("동의함", "동의하지 않음")     # 수의계약신청서의 행정정보 공동이용 사전동의
+
+
+def parse_consent(text: str) -> str | None:
+    """엑셀 칸 글 → CONSENT 의 하나. 빈 칸이면 "", 알 수 없으면 None."""
+    t = re.sub(r"\s", "", text or "")
+    if not t:
+        return ""
+    if t in ("동의함", "동의", "예", "Y", "y", "O", "o", "○"):
+        return CONSENT[0]
+    if t in ("동의하지않음", "동의안함", "미동의", "비동의", "아니오", "아니요", "N", "n", "X", "x", "×"):
+        return CONSENT[1]
+    return None
+
+
 @dataclass
 class ContractInput:
     company: str = ""                # 실시권자 상호
@@ -194,6 +209,7 @@ class ContractInput:
     apply_date: _dt.date | None = None   # 수의계약신청서의 신청일 (비우면 빈칸)
     basis: str = ""                  # 수의계약의 근거 (비우면 서식에 적힌 기본 근거)
     min_royalty: int = 0             # 최소실시료 (전용실시권 서식)
+    consent: str = ""                # 행정정보 공동이용 동의: "" 표시 안 함 / CONSENT 의 하나
 
     @property
     def end(self) -> _dt.date | None:
@@ -858,5 +874,5 @@ def summary_text(data: ContractInput, template_name: str = "", fields: set[str] 
                   "  신청일: " + (f"{data.apply_date.year}년 {data.apply_date.month}월 {data.apply_date.day}일"
                               if data.apply_date else "넣지 않음 (서식의 빈칸 그대로)"),
                   f"  수의계약의 근거: {data.basis or '서식에 적힌 기본 근거 그대로'}",
-                  "  행정정보 공동이용 동의(동의함·동의하지 않음)와 서명은 신청인이 직접 표시해요"]
+                  f"  행정정보 공동이용: {data.consent or '표시하지 않음 (신청인이 직접 표시)'}"]
     return "\n".join(lines)

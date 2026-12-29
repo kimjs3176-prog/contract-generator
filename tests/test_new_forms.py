@@ -68,6 +68,24 @@ def test_application_blank_day_and_own_basis():
     assert re.fullmatch(r"년 월 일", a[15, 0]) and a[13, 2] == "수의계약의 근거 같은 규정 제11조제2항제1호"
 
 
+@pytest.mark.parametrize("no", ["01", "02", "04", "05"])
+def test_consent_mark(no):
+    for answer, want in (("", "[ ] 동의함 [ ] 동의하지 않음"), ("동의함", "[√] 동의함 [ ] 동의하지 않음"),
+                         ("동의하지 않음", "[ ] 동의함 [√] 동의하지 않음")):
+        out, _ = fill_contract(FORMS[no], _data(consent=answer))
+        assert _app(out)[25, 0] == want and verify(out) == []
+
+
+def test_consent_from_excel():
+    def read(text):
+        row = dict(zip(COLUMNS, map(str, EXAMPLE)))
+        row["행정정보 동의"] = text
+        return parse_rows([COLUMNS, [row[c] for c in COLUMNS]])[0]
+    assert [read(t).data.consent for t in ("", "동의", "동의 안함", "동의하지않음")] == ["", "동의함", "동의하지 않음", "동의하지 않음"]
+    it = read("글쎄")
+    assert it.data.consent == "" and any("행정정보 동의" in n for n in it.notes)
+
+
 def test_contract_body_and_blank_special():
     out, _ = fill_contract(FORMS["01"], _data())
     b = _body(out)
@@ -172,7 +190,7 @@ def test_excel_new_columns_and_old_excel(tmp_path):
 
 def test_saved_with_ledger_and_partners(tmp_path):
     lib = Library(tmp_path)
-    d = _data(apply_date=dt.date(2026, 12, 30), basis="근거")
+    d = _data(apply_date=dt.date(2026, 12, 30), basis="근거", consent="동의하지 않음")
     rec = ledger.add(lib, d, royalty=0)
     assert rec["royalty"] == 0 and ledger.to_input(rec) == d
     partners.remember(lib, d.bizno, company=d.company, phone=d.phone, corp_no=d.corp_no)
@@ -192,12 +210,12 @@ def test_gui_roundtrip_and_reset(tmp_path, monkeypatch):
     QApplication.instance() or QApplication([])
     monkeypatch.setattr(cg, "get_secret", lambda lib, name: "K")
     w = cg.ContractDialog(Library(tmp_path / "lib"))
-    d = _data(apply_date=dt.date(2026, 12, 30), basis="근거")
+    d = _data(apply_date=dt.date(2026, 12, 30), basis="근거", consent="동의함")
     w._load_input(d, "검역본부_계약서_제품갯수 단일")
     assert w._input() == d and w._selected_template()["path"] == FORMS["05"]
     w._reset_all(ask=False)
     e = w._input()
-    assert (e.phone, e.corp_no, e.apply_date, e.basis, e.min_royalty) == ("", "", None, "", 0)
+    assert (e.phone, e.corp_no, e.apply_date, e.basis, e.min_royalty, e.consent) == ("", "", None, "", 0, "")
     found = {"1": Business(bizno="123-45-67891", name="가", source="fsc", extra=[("법인등록번호", "110111-0000001"), ("전화", "02-1")]),
              "2": Business(bizno="222-22-22227", name="나", source="fsc")}
     monkeypatch.setattr(cg, "lookup_business", lambda no, *a, **k: found[no[0]])

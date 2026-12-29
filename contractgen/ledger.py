@@ -55,7 +55,7 @@ def _dump(data) -> dict:
             "address": data.address, "start": iso(data.start), "years": data.years,
             "contract_date": iso(data.contract_date), "special": data.special,
             "phone": data.phone, "corp_no": data.corp_no, "apply_date": iso(data.apply_date), "basis": data.basis,
-            "min_royalty": data.min_royalty,
+            "min_royalty": data.min_royalty, "consent": data.consent,
             "patents": [{"application_number": p.application_number, "register_number": p.register_number,
                          "title": p.title, "holder": p.holder, "application_date": iso(p.application_date),
                          "status": p.status}
@@ -108,7 +108,7 @@ def to_input(rec: dict):
                          contract_date=_day(src.get("contract_date")), special=str(src.get("special") or ""),
                          phone=str(src.get("phone") or ""), corp_no=str(src.get("corp_no") or ""),
                          apply_date=_day(src.get("apply_date")), basis=str(src.get("basis") or ""),
-                         min_royalty=num(src.get("min_royalty"), int, 0))
+                         min_royalty=num(src.get("min_royalty"), int, 0), consent=str(src.get("consent") or ""))
 
 
 def has_input(rec: dict) -> bool:

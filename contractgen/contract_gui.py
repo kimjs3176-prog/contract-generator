@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayo
                                QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from .contract import DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, document_title, fill_contract, parse_percent, summary_text, \
+from .contract import CONSENT, DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, document_title, fill_contract, parse_percent, summary_text, \
     template_fields, to_number, uses_amounts, won
 from .contract_batch import STOPPED, pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
@@ -548,7 +548,16 @@ class ContractDialog(QDialog):
             self.products, ["", "", "개", "", "", "3", "100", ""])))
         self.total = label("", "total")
         self.total.setToolTip("예정 실시료 = 총판매예정수량 × 제품판매단가 × 점유율 × 기본율 × 국가지분율 (원 단위 아래 버림)")
-        l3.addWidget(self.total)
+        self.min_royalty = QLineEdit()                    # 전용실시권 서식에만 쓴다
+        self.min_royalty.setPlaceholderText("원")
+        self.min_royalty.setFixedWidth(110)
+        self.min_royalty.setToolTip("전용실시권 서식의 '최소실시료' (다른 서식에서는 쓰지 않아요)")
+        trow3 = QHBoxLayout()
+        trow3.addWidget(self.total, 1)
+        trow3.addSpacing(6)
+        trow3.addWidget(label("최소실시료(전용)", "field"))
+        trow3.addWidget(self.min_royalty)
+        l3.addLayout(trow3)
         right.addWidget(c3, 1)
 
         # ④ 계약일
@@ -579,14 +588,15 @@ class ContractDialog(QDialog):
         self.basis.setPlaceholderText("비우면 직무발명 처분 규정 제11조제1항")
         self.basis.setToolTip("수의계약신청서의 '수의계약의 근거' 칸. 비우면 서식에 적힌 기본 근거가 들어가요:\n"
                               "「국가공무원 등 직무발명의 처분ㆍ관리 및 보상 등에 관한 규정」 제11조제1항")
-        self.min_royalty = QLineEdit()
-        self.min_royalty.setPlaceholderText("원")
-        self.min_royalty.setToolTip("전용실시권 서식의 '최소실시료' (다른 서식에서는 쓰지 않아요)")
         arow.addWidget(label("수의계약의 근거", "field"))
         arow.addWidget(self.basis, 3)
+        self.consent = QComboBox()
+        self.consent.addItems(["표시 안 함", *CONSENT])
+        self.consent.setToolTip("수의계약신청서의 '행정정보 공동이용 사전동의' 칸에 √ 를 넣어요. 신청인이 답한 대로 고르세요.\n"
+                                "'표시 안 함'이면 두 칸을 비워 두고 신청인이 직접 표시해요")
         arow.addSpacing(6)
-        arow.addWidget(label("최소실시료(전용)", "field"))
-        arow.addWidget(self.min_royalty, 1)
+        arow.addWidget(label("행정정보 동의", "field"))
+        arow.addWidget(self.consent)
         l4.addLayout(arow)
         l4.addWidget(label("특약사항 — 여러 줄이면 줄마다 한 문단으로 들어가요", "field"))
         self.special = QPlainTextEdit()
@@ -1902,7 +1912,8 @@ class ContractDialog(QDialog):
                              phone=self.phone.text().strip(), corp_no=self.corp_no.text().strip(),
                              apply_date=self.adate.date().toPython() if hasattr(self, "adate") and self.use_apply.isChecked() else None,
                              basis=self.basis.text().strip() if hasattr(self, "basis") else "",
-                             min_royalty=_num(self.min_royalty.text(), int) if hasattr(self, "min_royalty") else 0)
+                             min_royalty=_num(self.min_royalty.text(), int) if hasattr(self, "min_royalty") else 0,
+                             consent=self.consent.currentText() if hasattr(self, "consent") and self.consent.currentIndex() else "")
 
     def _recalc(self):
         if not hasattr(self, "total"):
@@ -2173,6 +2184,7 @@ class ContractDialog(QDialog):
         self.use_apply.setChecked(False)
         self.adate.setDate(QDate.currentDate())
         self.basis.clear()
+        self.consent.setCurrentIndex(0)
         self.min_royalty.clear()
         self._auto_why = ""
         self._update_using()
@@ -2417,6 +2429,7 @@ class ContractDialog(QDialog):
             self.use_apply.setChecked(True)
             self.adate.setDate(QDate(d.apply_date.year, d.apply_date.month, d.apply_date.day))
         self.basis.setText(d.basis)
+        self.consent.setCurrentIndex(CONSENT.index(d.consent) + 1 if d.consent in CONSENT else 0)
         self.min_royalty.setText(f"{d.min_royalty:,}" if d.min_royalty else "")
         if template:                                   # 적어 둔 서식이 있으면 그 서식으로
             path = template_aliases(self.lib).get(template)       # 예전 버전의 기본 서식 이름으로 적혀 있어도 찾는다

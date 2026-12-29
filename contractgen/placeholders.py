@@ -46,6 +46,7 @@ SINGLE_FIELDS = [
     ("연락처", "063-000-0000"), ("법인등록번호", "110111-1234567"),
     ("제품명목록", "제품1, 제품2"), ("발명의명칭목록", "예시 발명 / 예시 발명 2 (셋부터는 '예시 발명 외 2건')"),
     ("신청특허번호", "10-2345678호 (등록번호, 등록 전이면 출원번호 — 여럿이면 쉼표로)"),
+    ("동의함표시", "√ (행정정보 공동이용에 '동의함'을 골랐을 때)"), ("동의안함표시", "√ ('동의하지 않음'을 골랐을 때)"),
     ("신청일", "2026년 1월 2일"), ("수의계약근거", "수의계약의 근거로 적은 글"),
     ("실시료율", "점유율 30% × 기본율 3% × 국가지분율 100%"), ("최소실시료", "금 90,000원(금구만원)"),
     ("특약없을때", "(값 없음) 이 표시가 든 문단은 특약사항이 없을 때만 남아요"),
@@ -121,7 +122,7 @@ def _day_text(d) -> str:
 
 
 def _single_values(data) -> dict[str, str]:
-    from .contract import date_text, won
+    from .contract import CONSENT, date_text, won
     end = data.end
     lines = [ln.strip() for ln in (data.special or "").splitlines() if ln.strip()]
     cd = data.contract_date
@@ -139,6 +140,7 @@ def _single_values(data) -> dict[str, str]:
         "발명의명칭목록": _titles_text(data.patents),
         "신청특허번호": _numbers_text(data.patents),
         "실시료율": _rates_text(data.products), "최소실시료": won(data.min_royalty) if data.min_royalty else "",
+        "동의함표시": "√" if data.consent == CONSENT[0] else " ", "동의안함표시": "√" if data.consent == CONSENT[1] else " ",
         "특약없을때": "", KEEP_LOOK: "",
         "특약사항": lines[0] if lines else "",              # 둘째 줄부터는 _fill_special 이 문단을 더한다
     }
