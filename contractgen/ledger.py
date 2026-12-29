@@ -31,8 +31,9 @@ def _same(a: dict, b: dict) -> bool:
         (a.get("bizno") or a.get("company") == b.get("company"))
 
 
-def add(lib, data, file: str = "", template: str = "", key: str = "", today: _dt.date | None = None) -> dict:
-    """계약 한 건을 대장에 적는다 (data: ContractInput)."""
+def add(lib, data, file: str = "", template: str = "", key: str = "", today: _dt.date | None = None,
+        royalty: int | None = None) -> dict:
+    """계약 한 건을 대장에 적는다 (data: ContractInput). royalty: 무상·전용 서식이면 셈한 예정 실시료 대신 적을 금액."""
     end = data.end
     rec = {"id": uuid.uuid4().hex[:10], "made": (today or _dt.date.today()).isoformat(), "key": key,
            "company": data.company, "bizno": data.bizno, "ceo": data.ceo,
@@ -40,7 +41,7 @@ def add(lib, data, file: str = "", template: str = "", key: str = "", today: _dt
            "registers": [p.register_number for p in data.patents],
            "titles": [p.title for p in data.patents],
            "start": data.start.isoformat() if data.start else "", "end": end.isoformat() if end else "",
-           "years": data.years, "royalty": data.total_royalty, "template": template, "file": file,
+           "years": data.years, "royalty": data.total_royalty if royalty is None else royalty, "template": template, "file": file,
            "input": _dump(data)}                      # 입력 전체 — 대장에서 불러오거나 갱신 계약을 만들 때 쓴다
     records = [r for r in load(lib) if not _same(r, rec)]
     records.append(rec)
@@ -53,6 +54,8 @@ def _dump(data) -> dict:
     return {"company": data.company, "ceo": data.ceo, "ceo_title": data.ceo_title, "bizno": data.bizno,
             "address": data.address, "start": iso(data.start), "years": data.years,
             "contract_date": iso(data.contract_date), "special": data.special,
+            "phone": data.phone, "corp_no": data.corp_no, "apply_date": iso(data.apply_date), "basis": data.basis,
+            "min_royalty": data.min_royalty,
             "patents": [{"application_number": p.application_number, "register_number": p.register_number,
                          "title": p.title, "holder": p.holder, "application_date": iso(p.application_date),
                          "status": p.status}
@@ -102,7 +105,10 @@ def to_input(rec: dict):
                          ceo_title=str(src.get("ceo_title") or "대표이사"), bizno=str(src.get("bizno") or ""),
                          address=str(src.get("address") or ""), patents=pats, start=_day(src.get("start")),
                          years=max(1, num(src.get("years"), int, 1)), products=prods,
-                         contract_date=_day(src.get("contract_date")), special=str(src.get("special") or ""))
+                         contract_date=_day(src.get("contract_date")), special=str(src.get("special") or ""),
+                         phone=str(src.get("phone") or ""), corp_no=str(src.get("corp_no") or ""),
+                         apply_date=_day(src.get("apply_date")), basis=str(src.get("basis") or ""),
+                         min_royalty=num(src.get("min_royalty"), int, 0))
 
 
 def has_input(rec: dict) -> bool:

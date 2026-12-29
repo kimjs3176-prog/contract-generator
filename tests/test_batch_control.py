@@ -17,7 +17,7 @@ def _data(company="가"):
 
 def test_stop_keeps_finished_ones(tmp_path):
     from pathlib import Path
-    tpl = str(next(Path("assets/contract_templates").glob("*국가직무*.hwpx")))
+    tpl = str(next(Path("tests/forms").glob("*국가직무*.hwpx")))
     items = [BatchItem(str(i), data=_data()) for i in range(3)]
     done = []
     report = run_batch(items, {"t": tpl}, "t", tmp_path, progress=lambda k, n, key: done.append(k), stop=lambda: bool(done))

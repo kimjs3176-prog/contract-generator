@@ -334,7 +334,7 @@ def test_signature_lines_widened():
     import glob, io, zipfile
     from lxml import etree
     from contractgen.contract import SIGN_GAP, SIGN_LINE, fill_contract
-    for f in sorted(glob.glob("assets/contract_templates/*.hwpx")):
+    for f in sorted(glob.glob("tests/forms/*.hwpx")):
         out, _ = fill_contract(f, _data())
         z = zipfile.ZipFile(io.BytesIO(out))
         hdr, sec = etree.fromstring(z.read("Contents/header.xml")), etree.fromstring(z.read("Contents/section0.xml"))

@@ -195,7 +195,8 @@ class PartnerEditDialog(QDialog):
         self.edits: dict[str, QLineEdit | QComboBox] = {}
         for key, name, hint in (("company", "상호 *", ""), ("bizno", "사업자등록번호 *", "000-00-00000"), ("ceo", "대표자", ""),
                                 ("ceo_title", "대표자 직함", ""), ("address", "주소", ""),
-                                ("start_date", "개업일자", "2019. 3. 5. (사업자등록증의 개업연월일)")):
+                                ("start_date", "개업일자", "2019. 3. 5. (사업자등록증의 개업연월일)"),
+                                ("phone", "연락처", "063-000-0000"), ("corp_no", "법인등록번호", "000000-0000000 (법인만)")):
             lay.addWidget(label(name, "field"))
             if key == "ceo_title":
                 ed = QComboBox()
@@ -244,7 +245,7 @@ class PartnerEditDialog(QDialog):
 
 class PartnersDialog(QDialog):
     """거래처 목록 — 자동으로 쌓인 사업자 정보를 찾고, 고치고, 지우고, 엑셀로 주고받는다."""
-    COLS = ["상호", "사업자등록번호", "대표자", "직함", "주소", "개업일자", "대표자 확인", "마지막 저장"]
+    COLS = ["상호", "사업자등록번호", "대표자", "직함", "주소", "개업일자", "대표자 확인", "마지막 저장", "연락처"]
 
     def __init__(self, lib, parent=None):
         super().__init__(parent)
@@ -262,7 +263,7 @@ class PartnersDialog(QDialog):
         self.table = _ro_table(self.COLS)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         h = self.table.horizontalHeader()
-        for i in (1, 2, 3, 5, 6, 7):
+        for i in (1, 2, 3, 5, 6, 7, 8):
             h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         self.table.setColumnWidth(0, 200)
         h.setSectionResizeMode(4, QHeaderView.Stretch)
@@ -299,7 +300,7 @@ class PartnersDialog(QDialog):
         word = self.find.text().strip().lower()
         num = re.sub(r"[\s-]", "", word)
         self.shown = [r for r in recs if not word
-                      or word in " ".join(str(r.get(k) or "") for k in ("company", "bizno", "ceo", "ceo_verified", "address")).lower()
+                      or word in " ".join(str(r.get(k) or "") for k in ("company", "bizno", "ceo", "ceo_verified", "address", "phone")).lower()
                       or (num.isdigit() and num in re.sub(r"\D", "", r["bizno"]))]
         t = self.table
         t.setRowCount(0)
@@ -308,7 +309,7 @@ class PartnersDialog(QDialog):
             seen = r.get("verified") or ""
             for c, v in enumerate([r.get("company"), r["bizno"], r.get("ceo_verified") or r.get("ceo"), r.get("ceo_title"),
                                    r.get("address"), r.get("start_date"), f"✔ {_iso_text(seen)}" if seen else "",
-                                   _iso_text(r.get("updated") or "")]):
+                                   _iso_text(r.get("updated") or ""), r.get("phone")]):
                 cell = QTableWidgetItem(str(v or ""))
                 if c in (0, 4):
                     cell.setToolTip(str(v or ""))

@@ -17,7 +17,7 @@ def _item(key, product):
 
 def _templates():
     root = Path(__file__).resolve().parents[1]
-    return {"T": next((root / "assets" / "contract_templates").glob("*여러개*.hwpx"))}
+    return {"T": next((root / "tests" / "forms").glob("*여러개*.hwpx"))}
 
 
 def test_repeat_exports_keep_hwp_and_xlsx_with_distinct_names(tmp_path):

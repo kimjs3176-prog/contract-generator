@@ -65,7 +65,7 @@ def test_equivalent_excel_rate_formats(tmp_path, share, base, gov, styles):
 @pytest.mark.parametrize("bad_base", ["abc", "2~4%", "0%", "120%", "NaN", "-2%"])
 def test_invalid_rate_does_not_generate_contract(tmp_path, bad_base):
     [item] = _fixture(tmp_path, 30, bad_base)
-    default = str(next(Path("assets/contract_templates").glob("*여러개*")))
+    default = str(next(Path("tests/forms").glob("*여러개*")))
     run_batch([item], {"기본": default}, "기본", tmp_path)
     assert not item.ok
     assert not list(tmp_path.glob("*.hwpx"))
