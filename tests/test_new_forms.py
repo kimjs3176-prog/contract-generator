@@ -228,3 +228,22 @@ def test_gui_roundtrip_and_reset(tmp_path, monkeypatch):
     w._lookup_business()                                                    # 앞 회사의 값이 남지 않는다
     assert (w.phone.text(), w.corp_no.text()) == ("", "")
     w.close()
+
+
+@pytest.mark.parametrize("no,solid,dash", [("01", 3, 2), ("02", 3, 0), ("03", 1, 2), ("04", 3, 2), ("05", 3, 2)])
+def test_seal_boxes(no, solid, dash):
+    """기업이 날인할 자리에 주황 네모칸 — 계약할 때 찍는 곳은 실선, 나중에 제출할 서식은 점선. 농진원 자리엔 없다."""
+    out, _ = fill_contract(FORMS[no], _data(company="농업회사법인 주식회사 아주긴이름의예시바이오테크놀로지"))
+    pkg, roots = _roots(out)
+    head = parse_xml(pkg.files["Contents/header.xml"])
+    kinds = {b.get("id"): b.find(f"{{{HH}}}leftBorder") for b in head.iter(f"{{{HH}}}borderFill")}
+    box = {c.get("id"): kinds[c.get("borderFillIDRef")].get("type") for c in head.iter(f"{{{HH}}}charPr")
+           if c.get("borderFillIDRef") in kinds and kinds[c.get("borderFillIDRef")].get("color") == "#F28C28"}
+    got = []
+    for root in roots:
+        for r in root.iter(f"{{{HP}}}run"):
+            if r.get("charPrIDRef") in box and "".join(r.itertext()):
+                assert "".join(r.itertext()) in ("(인)", "(서명 또는 인)")
+                assert not para_text(r.getparent()).startswith("농진원")
+                got.append(box[r.get("charPrIDRef")])
+    assert (got.count("SOLID"), got.count("DASH")) == (solid, dash)
