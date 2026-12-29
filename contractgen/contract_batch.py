@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .contract import DEAD_STATUS, ContractInput, PatentRow, Product, document_title, fill_contract, parse_consent, parse_percent, \
+from .contract import split_by_patent, DEAD_STATUS, ContractInput, PatentRow, Product, document_title, fill_contract, parse_consent, parse_percent, \
     template_fields, to_number, uses_amounts
 from .xlsx import date_value, read_sheets, write_xlsx
 
@@ -24,9 +24,11 @@ WIDTHS = [10, 22, 22, 10, 11, 15, 34, 18, 13, 34, 13, 11, 13, 20, 13, 7, 15, 9, 
 GUIDE = [
     ["엑셀로 계약서 여러 건 만들기 — 작성 방법"],
     [""],
-    ["· '계약' 시트에 한 줄에 제품 하나씩 적습니다. 같은 계약번호 줄은 한 계약서로 묶입니다."],
+    ["· '계약' 시트에 한 줄에 제품 하나씩 적습니다. 같은 계약번호 줄은 한 계약으로 묶입니다."],
     ["· 계약 정보(상호·대표자·특허·기간 등)는 그 계약의 첫 줄에만 적어도 됩니다."],
-    ["· 특허가 여럿이면 줄마다 출원번호·발명의 명칭을 다르게 적으면 모두 제1조에 들어갑니다."],
+    ["· 한 계약번호에 특허가 여럿이면 줄마다 출원번호·발명의 명칭을 다르게 적습니다. 특허마다 계약서가 하나씩 따로 만들어집니다"],
+    ["  (화면의 '특허마다 계약서 따로'를 끄면 한 계약서에 모두 들어갑니다). 제품은 같은 줄의 특허 계약서에 들어가고, 특허 칸이 빈 줄의 제품은"],
+    ["  바로 위 특허의 것으로 봅니다. 제품을 한 특허에만 적으면 모든 계약서에 같은 제품·실시료가 들어갑니다."],
     ["· '서식'에는 프로그램에 등록한 서식 이름을 적습니다. 비우면 화면에서 고른 기본 서식을 쓰되, '특허 종류에 맞춰 서식 자동 선택'을"],
     ["  켜 두면 특허가 모두 출원 중인 계약은 출원 중 직무발명 서식으로, 등록 특허가 있으면 등록 특허 서식으로 만듭니다."],
     ["· 날짜는 2026. 1. 1. / 2026-01-01 / 엑셀 날짜 모두 됩니다. 기본율이 비면 3%, 단위가 비면 '개'입니다."],
@@ -62,6 +64,7 @@ class BatchItem:
     used_template: str = ""                               # 실제로 쓴 서식 (자동 선택이면 그 결과)
     start_date: str = ""                                  # 개업일자 (국세청 진위확인용, 선택)
     fields: set[str] | None = None                        # 쓴(쓸) 서식의 자리표시 이름들
+    group: str = ""                                       # 특허마다 나눈 계약이면 원래 계약번호
     auto_reason: str = ""                                 # 특허 종류로 서식을 바꿨으면 그 까닭
 
     @property
@@ -145,6 +148,7 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
     idx = {c: col(c) for c in COLUMNS}
     items: dict[str, BatchItem] = {}
     last_key = ""
+    patent_at: dict[str, int] = {}                        # 계약번호 → 마지막으로 적은 특허가 몇 번째인지
     first: dict[str, dict[str, str]] = {}                 # 계약번호 → 처음 적은 값
     for n, row in enumerate(rows[top + 1:], start=top + 2):
         broken = [c for c in TEXT_COLUMNS if idx[c] is not None and idx[c] < len(row) and _XL_ERROR.fullmatch(row[idx[c]].strip())]
@@ -206,22 +210,26 @@ def parse_rows(rows: list[list[str]]) -> list[BatchItem]:
         if "최소실시료(원)" in fresh:
             d.min_royalty = _num(g("최소실시료(원)"), int, bad, "최소실시료")
         app, reg, title = g("출원번호"), g("등록번호"), g("발명의 명칭")
+        mine_no = patent_at.get(key, 0)                       # 특허 칸이 빈 줄은 바로 위 특허의 제품
         if app or reg or title:
             same = next((p for p in d.patents if _same_patent(p, app, reg, title)), None)
             if same is None:
                 d.patents.append(PatentRow(app, reg, title, g("권리자")))
+                mine_no = len(d.patents)
             else:                                         # 같은 특허를 다시 적은 줄 — 앞줄에서 빈 칸만 채운다
+                mine_no = next(i for i, p in enumerate(d.patents, 1) if p is same)
                 same.application_number = same.application_number or app
                 same.register_number = same.register_number or reg
                 same.title = same.title or title
                 same.holder = same.holder or g("권리자")
+        patent_at[key] = mine_no
         if g("실시제품명") or g("총판매예정수량"):
             d.products.append(Product(g("실시제품명"), _num(g("총판매예정수량"), int, bad, "총판매예정수량"),
                                       g("단위") or "개",
                                       _num(g("제품판매단가(원)"), int, bad, "제품판매단가"),
                                       _rate(g("점유율(%)"), bad, "점유율"),
                                       _rate(g("기본율(%)"), bad, "기본율", default=3.0),
-                                      _rate(g("국가지분율(%)"), bad, "국가지분율")))
+                                      _rate(g("국가지분율(%)"), bad, "국가지분율"), mine_no))
         it.notes += [f"{n}행: {b}" for b in bad]
     return list(items.values())
 
@@ -231,6 +239,29 @@ def read_contracts(path: str | Path) -> list[BatchItem]:
                          header=lambda cells: _head_count(cells) >= 2)      # parse_rows 와 같은 줄을 머리행으로
     rows = next((r for name, r in sheets if name.strip() == "계약"), sheets[0][1] if sheets else [])
     return parse_rows(rows)
+
+
+def split_items(items: list[BatchItem]) -> list[BatchItem]:
+    """특허가 여럿인 계약을 특허마다 하나씩 나눈다 (계약번호 뒤에 -1, -2 …). 원래 목록은 그대로 둔다."""
+    from dataclasses import replace
+    out, keys = [], {it.key for it in items}
+    for it in items:
+        if len(it.data.patents) < 2:
+            out.append(it)
+            continue
+        data, notes = it.data, list(it.notes)
+        if len({p.patent_no for p in data.products} - {0}) <= 1:        # 제품을 한 특허 줄에만 적었다 → 함께 쓴다
+            data = replace(data, products=[replace(p, patent_no=0) for p in data.products])
+            if data.products:
+                notes.append(f"특허 {len(data.patents)}건의 계약서에 같은 제품·실시료가 각각 들어가요. "
+                             "특허마다 다르면 엑셀에서 그 특허 줄에 제품을 적으세요.")
+        for i, part in enumerate(split_by_patent(data), 1):
+            key = f"{it.key}-{i}"
+            while key in keys:
+                key += "'"
+            keys.add(key)
+            out.append(BatchItem(key, it.template, part, list(it.rows), list(notes), start_date=it.start_date, group=it.key))
+    return out
 
 
 def fill_from_partners(items: list[BatchItem], lib) -> None:
@@ -540,10 +571,11 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
               patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
               auto_kind: bool = False, partners_lib=None, validate=None, status_post=None,
-              stop=None) -> Path:
+              stop=None, report: bool = True) -> Path | None:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
     pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
     auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
+    report=False 면 결과 엑셀을 만들지 않고 None 을 돌려준다.
     stop() 이 참이 되면 만들던 계약까지만 끝내고 나머지는 만들지 않는다 (결과 엑셀에는 모두 적는다).
     partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
@@ -557,7 +589,7 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
     if patent_lookup is None:
         from .lookup import lookup_patent as patent_lookup
     patent_lookup = _cached(patent_lookup)
-    stack = contextlib.ExitStack()
+    stack, seen = contextlib.ExitStack(), set()
     maker = None
     with stack:
         for k, it in enumerate(items):
@@ -566,7 +598,7 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
                 it.notes.append(STOPPED)
                 continue
             _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-                 patent_lookup, business_lookup, verify, auto_kind, validate, pdf=pdf)
+                 patent_lookup, business_lookup, verify, auto_kind, validate, pdf=pdf, seen=seen)
             if it.ok and partners_lib is not None:
                 from . import partners
                 partners.remember(partners_lib, it.data.bizno, company=it.data.company, ceo=it.data.ceo,
@@ -585,16 +617,23 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
                     it.output += f", {p.name}"
                 except Exception as e:  # noqa: BLE001
                     it.notes.append(f"PDF 를 만들지 못했어요: {e}")
-    return _report(items, default, out_dir)
+    return _report(items, default, out_dir) if report else None
 
 
 def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
-         patent_lookup, business_lookup, verify, auto_kind=False, validate=None, *, pdf=False) -> None:
+         patent_lookup, business_lookup, verify, auto_kind=False, validate=None, *, pdf=False, seen=None) -> None:
     it.output, it.ok = "", False
     if progress:
         progress(k, len(items), it.key)
     if kipris_key or data_key:                       # 조회로 등록번호를 채운 뒤에 특허 종류를 본다
         enrich(it, kipris_key, data_key, patent_lookup, business_lookup)
+    if it.group and seen is not None and it.data.patents:      # 조회로 번호를 채우고 보니 같은 특허면 두 번 만들지 않는다
+        p = it.data.patents[0]
+        no = re.sub(r"[^0-9]", "", p.application_number or "")
+        if no and (it.group, no) in seen:
+            it.notes.append(f"{p.application_number}: 이 계약번호({it.group})에서 이미 다룬 특허라 또 만들지 않았어요.")
+            return
+        seen.add((it.group, no))
     verify_business(it, data_key, validate)
     name, why = pick_template(it, templates, default, auto_kind)
     it.used_template, it.auto_reason = name, why
