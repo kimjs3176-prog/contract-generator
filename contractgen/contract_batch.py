@@ -571,11 +571,13 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
               kipris_key: str = "", data_key: str = "", unify: bool = True, progress=None,
               patent_lookup=None, business_lookup=None, pdf: bool = False, pdf_maker=None,
               auto_kind: bool = False, partners_lib=None, validate=None, status_post=None,
-              stop=None, report: bool = True) -> Path | None:
+              stop=None, report: bool = True,
+              letters: dict | None = None) -> Path | None:
     """계약마다 HWPX 를 만들고 '생성결과.xlsx' 경로를 돌려준다. 하나가 실패해도 나머지는 만든다.
     pdf=True 면 만든 HWPX 마다 같은 이름의 PDF 도 만든다 (한글 한 번 띄워 차례로, pdf_maker 는 시험용).
     auto_kind=True 면 '서식' 칸이 빈 계약은 특허 종류(등록·출원)에 맞는 서식으로 만든다 (조회로 등록번호를 채운 뒤 판단).
     report=False 면 결과 엑셀을 만들지 않고 None 을 돌려준다.
+    letters 를 주면(담당자 연락처, 비어도 됨) 공동특허마다 공유자에게 보낼 동의요청 공문도 만든다.
     stop() 이 참이 되면 만들던 계약까지만 끝내고 나머지는 만들지 않는다 (결과 엑셀에는 모두 적는다).
     partners_lib 를 주면 빈 사업자 정보를 거래처 기록으로 채우고, 만든 계약의 사업자를 거래처 기록에 남긴다."""
     import contextlib
@@ -603,6 +605,8 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
                 from . import partners
                 partners.remember(partners_lib, it.data.bizno, company=it.data.company, ceo=it.data.ceo,
                                   ceo_title=it.data.ceo_title, address=it.data.address, start_date=it.start_date)
+            if letters is not None and it.ok:
+                _letters(it, out_dir, letters)
             if pdf and it.ok:
                 try:
                     if maker is None:
@@ -618,6 +622,18 @@ def run_batch(items: list[BatchItem], templates: dict[str, str], default: str, o
                 except Exception as e:  # noqa: BLE001
                     it.notes.append(f"PDF 를 만들지 못했어요: {e}")
     return _report(items, default, out_dir) if report else None
+
+
+def _letters(it: BatchItem, out_dir: Path, contact: dict) -> None:
+    """공동특허면 공유자마다 동의요청 공문. 못 만들어도 계약서는 그대로 둔다."""
+    from .consent_letter import fill_letter, letters_for
+    for x in letters_for(it.data):
+        try:
+            f = _write_unique(out_dir / f"{_safe(it.key)}_{x.file_name}", fill_letter(x, contact))
+            it.notes.append(f"공동특허({x.owner}) — 동의요청 공문 '{f.name}'도 만들었어요. 수신 '{x.to}'"
+                            + ("과 지분율을" if x.state_share else "을 확인하고 빈 지분율을") + (" 확인하세요." if x.state_share else " 채우세요."))
+        except Exception as e:  # noqa: BLE001
+            it.notes.append(f"공동특허({x.owner}) 동의요청 공문을 만들지 못했어요: {e}")
 
 
 def _one(it, k, items, templates, default, out_dir, kipris_key, data_key, unify, progress,
