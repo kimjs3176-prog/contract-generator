@@ -980,3 +980,119 @@ class PatentSearchTab(QWidget):
         self.status.setText(msg)
         if added:
             self.win.tabs.setCurrentIndex(0)
+
+
+class LettersDialog(QDialog):
+    """공동특허 동의요청 공문: 공유자마다 한 줄. 수신·부르는 말·지분율을 고치고 고른 것만 만든다."""
+
+    COLS = ["특허", "공유자", "수신", "부르는 말", "국가 지분%", "공유자 지분%"]
+
+    def __init__(self, lib, letters, parent=None):
+        from .consent_letter import CONTACT, HONORS
+        super().__init__(parent)
+        self.lib, self.letters = lib, letters
+        self.setWindowTitle("공동특허 동의요청 공문")
+        self.resize(940, 420)
+        lay = QVBoxLayout(self)
+        lay.addWidget(label("공유자에게 보낼 '실시허락 동의 알림 및 회신 요청' 공문이에요. 수신과 지분율을 확인하고 고치세요. "
+                            "문서번호·시행일·결재는 비워 두니 전자결재에서 넣으세요.", "sub", wrap=True))
+        t = self.table = QTableWidget(len(letters), len(self.COLS))
+        t.setHorizontalHeaderLabels(self.COLS)
+        t.verticalHeader().setVisible(False)
+        t.verticalHeader().setDefaultSectionSize(36)
+        for c, w in enumerate((190, 190, 210, 100, 90, 100)):
+            t.setColumnWidth(c, w)
+        t.horizontalHeader().setStretchLastSection(True)
+        for r, x in enumerate(letters):
+            for c, v in enumerate((x.number, x.owner, x.to, x.honor, x.state_share, x.owner_share)):
+                it = QTableWidgetItem(v)
+                if c == 0:
+                    it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsEditable)
+                    it.setCheckState(Qt.Checked)
+                    it.setToolTip(x.patent.title)
+                if c == 1:
+                    it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+                t.setItem(r, c, it)
+            box = QComboBox()
+            box.addItems(HONORS)
+            box.setCurrentText(x.honor)
+            t.setCellWidget(r, 3, box)
+        t.itemChanged.connect(self._changed)
+        lay.addWidget(t, 1)
+        if any(not x.state_share for x in letters):
+            lay.addWidget(label("지분율은 제품 표의 '국가지분%'에서 가져와요. 100%이거나 제품마다 다르면 비워 두니 직접 적으세요. "
+                                "계약서의 실시료에도 쓰이는 값이니 제품 표도 확인하세요.", "faint", wrap=True))
+        row = QHBoxLayout()
+        row.addWidget(label("담당자 (공문 아래에 들어가고 이 PC에 기억해요)", "field"))
+        saved = lib.config().get("letter_contact") or {}
+        self.contact = {}
+        for key, name in CONTACT:
+            ed = self.contact[key] = QLineEdit(saved.get(key, ""))
+            ed.setPlaceholderText(name)
+            row.addWidget(ed, 2 if key == "email" else 1)
+        lay.addLayout(row)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        close = QPushButton("닫기")
+        close.clicked.connect(self.reject)
+        self.make_btn = QPushButton("공문 만들기")
+        self.make_btn.setObjectName("primary")
+        self.make_btn.clicked.connect(self._make)
+        btns.addWidget(close)
+        btns.addWidget(self.make_btn)
+        lay.addLayout(btns)
+
+    def _changed(self, it) -> None:
+        """국가 지분을 적으면 공유자가 하나뿐인 특허는 나머지를 채운다."""
+        from .contract import parse_percent
+        r = it.row()
+        if it.column() != 4 or sum(x.patent is self.letters[r].patent for x in self.letters) != 1:
+            return
+        v = parse_percent(it.text())
+        if v and v < 100:
+            self.table.item(r, 5).setText(f"{round(100 - v, 6):g}")
+
+    def chosen(self) -> list:
+        """고른 줄의 공문 (화면에서 고친 값으로)."""
+        from dataclasses import replace
+        t, out = self.table, []
+        for r, x in enumerate(self.letters):
+            if t.item(r, 0).checkState() == Qt.Checked:
+                out.append(replace(x, to=t.item(r, 2).text().strip(), honor=t.cellWidget(r, 3).currentText(),
+                                   state_share=t.item(r, 4).text().strip().rstrip("%"),
+                                   owner_share=t.item(r, 5).text().strip().rstrip("%")))
+        return out
+
+    def _make(self) -> None:
+        from .consent_letter import fill_letter
+        from .contract import parse_percent
+        from .contract_batch import _write_unique
+        picked = self.chosen()
+        problems = [m for x in picked for m in x.problems()]
+        problems += [f"{x.owner}: 지분율 '{s}'은(는) 0보다 크고 100 이하인 숫자로 적으세요." for x in picked
+                     for s in (x.state_share, x.owner_share) if s and not parse_percent(s)]
+        if not picked:
+            problems = ["만들 공문을 하나 이상 고르세요."]
+        if problems:
+            QMessageBox.warning(self, "입력을 확인해 주세요", "\n".join(dict.fromkeys(problems)))
+            return
+        if any(not x.state_share or not x.owner_share for x in picked) and QMessageBox.question(
+                self, "지분율이 비어 있어요", "지분율을 빈칸으로 두고 만들까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        out = QFileDialog.getExistingDirectory(self, "공문을 저장할 폴더", self.lib.config().get("save_dir") or str(Path.home()))
+        if not out:
+            return
+        contact = {k: e.text().strip() for k, e in self.contact.items()}
+        self.lib.set_config(letter_contact=contact, save_dir=out)
+        made = []
+        try:
+            for x in picked:
+                made.append(_write_unique(Path(out) / x.file_name, fill_letter(x, contact)).name)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "공문을 만들지 못했어요", f"{e}" + ("\n\n만든 공문:\n" + "\n".join(made) if made else ""))
+            return
+        QMessageBox.information(self, f"공문 {len(made)}건을 만들었어요", "\n".join(made) +
+                                "\n\n수신·지분율을 한 번 더 확인하고, 문서번호·시행일·결재는 전자결재에서 넣으세요.")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(out))
+        self.accept()

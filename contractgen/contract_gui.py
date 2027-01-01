@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QStyle, QAbstractItemView, QApplication, QBoxLayo
 
 from .contract import CONSENT, DEAD_STATUS, MAX_YEARS, NO_ADDRESS, ContractInput, bizno_ok, PatentRow, Product, split_by_patent, split_problems, document_title, fill_contract, parse_percent, summary_text, \
     template_fields, to_number, uses_amounts, won
+from .consent_letter import co_owners, letters_for
 from .contract_batch import STOPPED, BatchItem, split_items, pick_template, read_contracts, run_batch, template_xlsx
 from .keystore import get_secret, secret_source, set_secret
 from .lookup import LookupError, format_bizno, lookup_business, lookup_patent, number_kind
@@ -501,8 +502,10 @@ class ContractDialog(QDialog):
         self.patents = self._table(PATENT_COLS, [140, 110, 260, 150])
         ph = self.patents.horizontalHeader()             # 발명의 명칭이 남는 폭을 받고, 번호·권리자·출원일은 글 폭만큼
         ph.setMinimumSectionSize(60)
-        for c in (0, 1, 3, 4):
+        for c in (0, 1, 4):
             ph.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        ph.setSectionResizeMode(3, QHeaderView.Interactive)      # 공동특허는 권리자가 길어 명칭을 밀어낸다 — 끌어서 넓힐 수 있다
+        self.patents.setColumnWidth(3, 140)
         ph.setSectionResizeMode(2, QHeaderView.Stretch)
         self._table_keys(self.patents, ["", "", "", "", ""])
         self.patents.setToolTip(PASTE_TIP)
@@ -528,6 +531,12 @@ class ContractDialog(QDialog):
         self._head_buttons(l2, prow2)
         self.pat_status = StatusLabel()
         l2.addWidget(self.pat_status)
+        self.letter_btn = QPushButton()                   # 공동특허가 있을 때만 보인다
+        self.letter_btn.setObjectName("soft")
+        self.letter_btn.setToolTip("권리자가 국가 말고 더 있는 특허예요. 공유자에게 보낼 '실시허락 동의 알림 및 회신 요청' 공문을 만들어요")
+        self.letter_btn.clicked.connect(self._open_letters)
+        self.letter_btn.hide()
+        l2.addWidget(self.letter_btn)
         left.addWidget(c2, 1)
 
         # ③ 실시기간·실시료
@@ -1420,6 +1429,12 @@ class ContractDialog(QDialog):
         row.addWidget(get)
         row.addWidget(pick)
         row.addWidget(self.batch_file, 1)
+        self.batch_letters = QCheckBox("공동특허면 동의요청 공문도")
+        self.batch_letters.setToolTip("권리자가 국가 말고 더 있는 특허는 공유자에게 보낼 동의요청 공문도 계약서와 같은 폴더에 만들어요.\n"
+                                      "'권리자' 칸이 비면 KIPRIS 조회로 채운 권리자를 봐요. 담당자 연락처는 한 건 만들기의 공문 창에서 적은 것을 써요")
+        self.batch_letters.setChecked(self.lib.config().get("batch_letters", True))
+        self.batch_letters.toggled.connect(lambda v: self.lib.set_config(batch_letters=v))
+        row.addWidget(self.batch_letters)
         row.addWidget(self.batch_reload)
         l2.addLayout(row)
         self.batch_summary = self._label("", "field")
@@ -1711,9 +1726,10 @@ class ContractDialog(QDialog):
         def progress(k, n, key):                   # 작업 스레드에서 부른다 — 값만 남기고 화면은 타이머가 그린다
             self._batch_progress = (k, n, key)
         auto = self.batch_auto.isChecked()
+        letters = (self.lib.config().get("letter_contact") or {}) if self.batch_letters.isChecked() else None
         w = self._Worker(lambda: run_batch(items, tpls, default, out, kipris or "", datak or "", unify,
                                            progress=progress, pdf=pdf, auto_kind=auto, partners_lib=self.lib,
-                                           stop=lambda: self._batch_stop))
+                                           stop=lambda: self._batch_stop, letters=letters))
         self.workers.append(w)
 
         def finish_ui():
@@ -1974,6 +1990,9 @@ class ContractDialog(QDialog):
         many = self.split.isChecked() and len(data.patents) > 1
         self.products.setColumnHidden(PATENT_NO_COL, not many)
         self.patents.verticalHeader().setVisible(many)       # 제품의 '특허' 칸에 적을 번호가 보이게
+        joint = sum(1 for p in data.patents if co_owners(p)[1])
+        self.letter_btn.setVisible(bool(joint))
+        self.letter_btn.setText(f"공동특허 {joint}건 — 공유자 동의요청 공문 만들기…")
         if hasattr(self, "make_btn"):
             self.make_btn.setText(f"계약서 {len(data.patents)}건 만들기" if many else "이 계약서 만들기")
         self.products.blockSignals(True)
@@ -2722,6 +2741,11 @@ class ContractDialog(QDialog):
         dlg = PreviewDialog(summary_text(data, sel["name"] if sel else "", fields), notes, self, can_make=can)
         if dlg.exec() == QDialog.Accepted:
             self._make(confirmed=True)
+
+    def _open_letters(self):
+        """공동특허의 공유자에게 보낼 동의요청 공문 (수신·지분율을 확인하고 만든다)."""
+        from .extras_gui import LettersDialog
+        LettersDialog(self.lib, letters_for(self._input()), self).exec()
 
     # -- 특허마다 계약서 따로
     def _is_split(self, data) -> bool:

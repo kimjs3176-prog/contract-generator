@@ -8,6 +8,7 @@ from PyInstaller.utils.hooks import collect_data_files
 
 NAME = "기술이전계약서 생성기"
 datas = [("assets/fonts/*", "assets/fonts")] + collect_data_files("hwpx")
+datas += [("assets/letters/*.hwpx", "assets/letters")]
 if glob.glob("assets/contract_templates/*.hwpx"):
     datas += [("assets/contract_templates/*.hwpx", "assets/contract_templates")]
 if os.path.exists("build/notices/THIRD_PARTY_NOTICES.txt"):

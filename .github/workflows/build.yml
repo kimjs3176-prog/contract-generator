@@ -58,6 +58,7 @@ jobs:
           if (-not (Test-Path $exe)) { throw "exe 가 없습니다" }
           $n = (Get-ChildItem "$app/_internal/assets/contract_templates" -Filter *.hwpx).Count
           if ($n -lt 5) { throw "기본 서식이 $n 개뿐입니다" }
+          if (-not (Get-ChildItem "$app/_internal/assets/letters" -Filter *.hwpx)) { throw "동의요청 공문 서식이 빠졌습니다" }
           python tools/check_bundle.py $exe --has win32com.client
           if ($LASTEXITCODE -ne 0) { throw "PDF 저장(pywin32)이 빠졌습니다" }
           # 배포 파일에는 조회용 인증키를 넣지 않는다 (저장소 공개) — 들어 있으면 빌드 실패
